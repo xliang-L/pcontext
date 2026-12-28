@@ -90,31 +90,42 @@ pcontext attach antigravity --scenes core,coding,indie-dev --vault metadata-only
 pcontext attach dsh         --scenes core,life-admin --vault ask
 ```
 
-## 快速开始（V0.1 可用）
+## 快速开始（V0.1 – V0.3 全部可用）
 
 ```bash
 git clone https://github.com/xliang-L/pcontext.git
 cd pcontext
+
+# 可选：编译纯 Rust Leptos WASM 前端界面（自动嵌进 pcontext-daemon）
+rustup target add wasm32-unknown-unknown
+(cd crates/pcontext-ui && trunk build --release)
+
+# 安装单二进制 Rust CLI（pcontext）
 cargo install --path crates/pcontext-cli
 
-# 初始化 ~/.pcontext（内置 core / coding / life-admin 三个基础场景）
+# 1. 初始化 ~/.pcontext 与 L0 加密保险库（系统钥匙串或口令）
 pcontext init
+pcontext vault init --keychain   # 或：--passphrase "<你的口令>"
 pcontext doctor
 
-# 录入个人方法论、长期记忆与按场景归类的 Skill
-pcontext methodology add --title "保持改动精准" --body "只修改当前任务直接相关的文件与代码。" --scenes coding --priority high
-pcontext memory add --title "开发环境" --body "Apple Silicon Mac，常用 Claude Code / Codex / Antigravity / dsh。" --scenes core
-pcontext skill add rust-ship --description "发版前执行 clippy 与测试校验" --scenes coding --body "# Rust Ship\nRun cargo clippy and cargo test."
+# 2. 加密录入身份字段与证件照（永不直接写进 Prompt）
+pcontext vault add-record cn-identity --kind identity --label "个人实名资料" --scenes life-admin --field full_name="..." --field phone="..."
+pcontext vault add-asset  cn-id-front ./id_front.jpg --label "身份证正面" --scenes life-admin
 
-# 先 dry-run 预览改动，再按场景选择性挂载到各 Harness
+# 3. 跨 Harness 自动采集脱敏并提炼候选记忆/方法论进入审阅收件箱
+pcontext sync --offline          # 零 API 离线模式（配置 DEEPSEEK_API_KEY / OPENAI_API_KEY 自动启用 LLM 提炼）
+pcontext inbox list
+
+# 4. 按场景选择性挂载到任意 Harness（支持 --dry-run 预览与 detach 干净回滚）
 pcontext attach claude-code --scenes core,coding --dry-run
 pcontext attach claude-code --scenes core,coding --vault deny
 pcontext attach codex       --scenes core,coding --vault deny
 pcontext attach antigravity --scenes core,coding --vault deny
 pcontext attach dsh         --scenes core,life-admin --vault ask-each-time
 
-# 随时干净卸载回滚，不伤原有配置
-pcontext detach claude-code
+# 5. 启动 Magpie 式本地 Web 控制台或 Tauri v2 原生菜单栏桌面应用
+pcontext web                                                   # 浏览器访问 http://127.0.0.1:4720
+cargo run --manifest-path apps/pcontext-desktop/Cargo.toml     # 原生菜单栏桌面应用
 ```
 
 ## 设计文档
@@ -126,13 +137,13 @@ pcontext detach claude-code
 
 - [x] **V0.0 · 架构与规范** — 完成架构 RFC、安全模型与四大 Harness 适配器规范。
 - [x] **V0.1 · Rust 核心 + 单向挂载 + 作用域 MCP** — 完成 Cargo Workspace（`pcontext-core` / `pcontext-adapters` / `pcontext-mcp` / `pcontext-cli`）、`~/.pcontext` 存储、Scene DAG 编译器、四大 Harness `attach`/`detach`/`--dry-run`、声明式 `adapter.toml`、SQLite FTS5 检索与场景隔离 MCP Server。
-- [ ] **V0.2 · 加密保险库 + 本地 Daemon + Magpie 式 Web/桌面应用** — 落地 L0 加密保险库（Keychain + XChaCha20-Poly1305 + 加密二进制证件库）、本地守护进程、统一 Rust Web UI、Tauri v2 菜单栏桌面应用及实时 JIT 授权弹窗与审计日志。
-- [ ] **V0.3 · 跨 Harness 自动提炼闭环 + Review Inbox** — 四大 Harness 增量日志采集（JSONL & zstd-JSONL）、确定性脱敏、LLM 结构化抽取（记忆/方法论/Skill/Vault Hint）、自动场景归类与可视化审阅收件箱。
+- [x] **V0.2 · 加密保险库 + 本地 Daemon + Magpie 式 Web/桌面应用** — 完成 `pcontext-vault`（XChaCha20-Poly1305 + Argon2id / OS Keychain + 加密证件二进制库 + TTL 自动擦除 + SQLite 审计日志）、`pcontext-daemon`（`127.0.0.1:4720` Axum REST + SSE 实时 JIT 授权调度）、纯 Rust Leptos 0.7 WASM Web 控制台（`pcontext-ui`）、Tauri v2 菜单栏桌面应用（`apps/pcontext-desktop`）以及 MCP JIT 授权工具（`pcontext_vault_list` / `pcontext_vault_request`）。
+- [x] **V0.3 · 跨 Harness 自动提炼闭环 + Review Inbox** — 完成 `pcontext-distill`（四大 Harness 增量游标日志采集含 `dsh` 原生 `zstd` 解码、确定性敏感信息脱敏、离线启发式 + OpenAI/DeepSeek 兼容 LLM 双模式提炼、去重与自动场景归类、可视化审阅收件箱）。
 - [ ] **V0.4 · 生态扩展** — 声明式 `adapter.toml` 社区市场、语义+全文混合检索、1Password/Bitwarden 桥接、端到端加密多设备同步。
 
 ## 项目状态
 
-🚧 **积极开发中** — V0.1（Rust 核心存储、四大 Harness 外科手术式接入、声明式 `adapter.toml`、SQLite FTS5 检索与场景隔离 MCP）已可用；下一步将推进 V0.2（L0 加密保险库、本地 Daemon 与 Magpie 式 Rust Web / Tauri v2 桌面应用）。欢迎交流想法与提交新 Harness 适配提案。
+🚀 **V0.1 – V0.3 已全部实现并通过验证** — 全 Rust 核心、L0 加密保险库与 JIT 按次审批、跨 Harness 自动提炼闭环、纯 Rust Leptos WASM Web 控制台与 Tauri v2 菜单栏桌面端均已跑通。欢迎交流想法与提交新 Harness 适配提案。
 
 ## 开源协议
 

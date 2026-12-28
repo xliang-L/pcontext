@@ -1,0 +1,142 @@
+use std::collections::HashSet;
+use std::path::Path;
+
+use pcontext_adapters::AdapterRegistry;
+use pcontext_core::{InboxCandidate, PContextStore};
+use serde::{Deserialize, Serialize};
+
+use crate::cursor::CursorStore;
+use crate::error::Result;
+use crate::extractor::{extract_heuristic, extract_via_llm, LlmDistillConfig};
+use crate::harvest::harvest_adapter_sessions;
+
+#[derive(Debug, Clone)]
+pub struct SyncOptions {
+    /// Specific harness IDs to harvest; empty means all registered harnesses.
+    pub harnesses: Vec<String>,
+    /// Force local offline heuristic extractor even if LLM env vars exist.
+    pub offline_only: bool,
+    /// Preview extracted candidates without writing to inbox or advancing cursors.
+    pub dry_run: bool,
+    /// Maximum recent sessions to inspect per harness per sync run.
+    pub max_sessions_per_harness: usize,
+    /// Optional explicit LLM config (otherwise checks env vars unless offline_only).
+    pub llm_config: Option<LlmDistillConfig>,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        Self {
+            harnesses: Vec::new(),
+            offline_only: false,
+            dry_run: false,
+            max_sessions_per_harness: 20,
+            llm_config: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub harnesses_scanned: Vec<String>,
+    pub sessions_scanned: usize,
+    pub turns_processed: usize,
+    pub secrets_scrubbed: usize,
+    pub candidates_queued: usize,
+    pub duplicates_skipped: usize,
+    pub used_llm: bool,
+    pub candidates: Vec<InboxCandidate>,
+}
+
+/// Run an incremental cross-harness harvest + secret scrub + distillation + Review Inbox enqueue.
+pub fn run_sync(
+    store: &PContextStore,
+    registry: &AdapterRegistry,
+    home_dir: &Path,
+    opts: &SyncOptions,
+) -> Result<SyncReport> {
+    store.ensure_initialized()?;
+    let scenes = store.list_scenes()?;
+    let cursors = CursorStore::open(&store.index_db_path())?;
+
+    // Collect existing titles/IDs across canonical store + inbox for deduplication
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for item in store.list_context_items(None)? {
+        seen_ids.insert(item.id);
+    }
+    for cand in store.list_inbox(false)? {
+        seen_ids.insert(cand.id);
+    }
+
+    let llm_cfg = if opts.offline_only {
+        None
+    } else {
+        opts.llm_config.clone().or_else(LlmDistillConfig::from_env)
+    };
+
+    let target_harnesses: Vec<String> = if opts.harnesses.is_empty() {
+        registry
+            .detect_all()
+            .into_iter()
+            .filter(|d| d.installed)
+            .map(|d| d.id)
+            .collect()
+    } else {
+        opts.harnesses.clone()
+    };
+
+    let mut report = SyncReport {
+        harnesses_scanned: target_harnesses.clone(),
+        sessions_scanned: 0,
+        turns_processed: 0,
+        secrets_scrubbed: 0,
+        candidates_queued: 0,
+        duplicates_skipped: 0,
+        used_llm: llm_cfg.is_some(),
+        candidates: Vec::new(),
+    };
+
+    for harness_id in &target_harnesses {
+        let spec = registry.get(harness_id)?;
+        let sessions =
+            harvest_adapter_sessions(spec, home_dir, &cursors, opts.max_sessions_per_harness)?;
+
+        for session in sessions {
+            report.sessions_scanned += 1;
+            report.turns_processed += session.turns.len();
+            report.secrets_scrubbed += session.redactions.iter().map(|r| r.count).sum::<usize>();
+
+            let extracted = if let Some(ref cfg) = llm_cfg {
+                match extract_via_llm(&session, &scenes, cfg) {
+                    Ok(cands) => cands,
+                    Err(_) => extract_heuristic(&session, &scenes),
+                }
+            } else {
+                extract_heuristic(&session, &scenes)
+            };
+
+            for cand in extracted {
+                if !seen_ids.insert(cand.id.clone()) {
+                    report.duplicates_skipped += 1;
+                    continue;
+                }
+                if !opts.dry_run {
+                    store.add_inbox_candidate(&cand)?;
+                }
+                report.candidates_queued += 1;
+                report.candidates.push(cand);
+            }
+
+            if !opts.dry_run {
+                cursors.upsert(
+                    &session.source_path,
+                    &session.harness,
+                    session.size_bytes,
+                    session.mtime_secs,
+                )?;
+            }
+        }
+    }
+
+    Ok(report)
+}

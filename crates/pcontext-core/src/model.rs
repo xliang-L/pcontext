@@ -19,7 +19,7 @@ pub fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Convert freeform text into a clean lowercase slug.
+/// Convert freeform text (ASCII or Unicode/CJK) into a deterministic, valid lowercase slug.
 pub fn slugify(input: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -31,13 +31,20 @@ pub fn slugify(input: &str) -> String {
             out.push('-');
             last_dash = true;
         }
-        if out.len() >= 48 {
+        if out.len() >= 44 {
             break;
         }
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
-        format!("item-{}", Utc::now().timestamp())
+        // Deterministic 64-bit FNV-1a hash for non-ASCII (e.g. Chinese) titles:
+        // prevents same-second timestamp collisions while preserving deduplication.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in input.trim().as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        format!("u-{hash:016x}")
     } else {
         trimmed
     }

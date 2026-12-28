@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "pcontext-desktop"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "PContext lightweight native Desktop & Menu Bar app (Tauri v2)"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+axum = "0.7"
+dirs = "5"
+pcontext-core = { path = "../../crates/pcontext-core" }
+pcontext-daemon = { path = "../../crates/pcontext-daemon" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["full"] }

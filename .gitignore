@@ -4,3 +4,8 @@
 !.env.example
 /target
 **/*.rs.bk
+crates/pcontext-daemon/ui-dist/*
+!crates/pcontext-daemon/ui-dist/.gitkeep
+crates/pcontext-ui/target
+crates/pcontext-ui/dist
+apps/pcontext-desktop/target

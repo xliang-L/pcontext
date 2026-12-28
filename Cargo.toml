@@ -2,32 +2,60 @@
 resolver = "2"
 members = [
     "crates/pcontext-core",
+    "crates/pcontext-vault",
     "crates/pcontext-adapters",
+    "crates/pcontext-distill",
     "crates/pcontext-mcp",
+    "crates/pcontext-daemon",
     "crates/pcontext-cli",
+]
+exclude = [
+    "crates/pcontext-ui",
+    "apps/pcontext-desktop",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/xliang-L/pcontext"
 
 [workspace.dependencies]
 anyhow = "1"
+argon2 = "0.5"
+axum = { version = "0.7", features = ["multipart"] }
+base64 = "0.22"
+chacha20poly1305 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
+futures-core = "0.3"
+glob = "0.3"
+keyring = "3"
+mime_guess = "2"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
 toml = "0.8"
 toml_edit = "0.22"
+tower-http = { version = "0.6", features = ["cors"] }
+uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
+zeroize = { version = "1", features = ["derive"] }
+zstd = "0.13"
 
 pcontext-core = { path = "crates/pcontext-core" }
+pcontext-vault = { path = "crates/pcontext-vault" }
 pcontext-adapters = { path = "crates/pcontext-adapters" }
+pcontext-distill = { path = "crates/pcontext-distill" }
 pcontext-mcp = { path = "crates/pcontext-mcp" }
+pcontext-daemon = { path = "crates/pcontext-daemon" }

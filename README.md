@@ -90,31 +90,42 @@ pcontext attach antigravity --scenes core,coding,indie-dev --vault metadata-only
 pcontext attach dsh         --scenes core,life-admin --vault ask
 ```
 
-## Quick Start (V0.1)
+## Quick Start (V0.1 – V0.3)
 
 ```bash
 git clone https://github.com/xliang-L/pcontext.git
 cd pcontext
+
+# Optional: build the pure-Rust Leptos WASM Web UI (embedded into pcontext-daemon)
+rustup target add wasm32-unknown-unknown
+(cd crates/pcontext-ui && trunk build --release)
+
+# Install the single Rust CLI binary (`pcontext`)
 cargo install --path crates/pcontext-cli
 
-# Initialize ~/.pcontext with starter scenes (core, coding, life-admin)
+# 1. Initialize ~/.pcontext + L0 encrypted vault (Keychain or passphrase)
 pcontext init
+pcontext vault init --keychain   # or: --passphrase "<your-passphrase>"
 pcontext doctor
 
-# Add a methodology, a memory, and a scene-scoped skill
-pcontext methodology add --title "Keep diffs surgical" --body "Only touch files required by the task." --scenes coding --priority high
-pcontext memory add --title "Workstation" --body "Apple Silicon Mac with Rust, Claude Code, Codex, Antigravity, and dsh." --scenes core
-pcontext skill add rust-ship --description "Check clippy and tests before shipping" --scenes coding --body "# Rust Ship\nRun cargo clippy and cargo test."
+# 2. Store encrypted identity fields & ID document photos (never injected into prompts)
+pcontext vault add-record cn-identity --kind identity --label "Legal Identity" --scenes life-admin --field full_name="..." --field phone="..."
+pcontext vault add-asset  cn-id-front ./id_front.jpg --label "ID Card Front" --scenes life-admin
 
-# Preview exact mutations first, then attach selectively by scene
+# 3. Harvest & distill recent sessions across harnesses (scrubs secrets first)
+pcontext sync --offline          # zero-API local extractor (or set DEEPSEEK_API_KEY / OPENAI_API_KEY)
+pcontext inbox list
+
+# 4. Selectively attach to harnesses by scene (with --dry-run preview & clean detach)
 pcontext attach claude-code --scenes core,coding --dry-run
 pcontext attach claude-code --scenes core,coding --vault deny
 pcontext attach codex       --scenes core,coding --vault deny
 pcontext attach antigravity --scenes core,coding --vault deny
 pcontext attach dsh         --scenes core,life-admin --vault ask-each-time
 
-# Cleanly roll back any harness anytime
-pcontext detach claude-code
+# 5. Launch Magpie-style Web Control Center or Native Desktop / Menu Bar App
+pcontext web                                                   # Browser Web UI at http://127.0.0.1:4720
+cargo run --manifest-path apps/pcontext-desktop/Cargo.toml     # Tauri v2 Desktop & Menu Bar App
 ```
 
 ## Architecture & Docs
@@ -126,13 +137,13 @@ pcontext detach claude-code
 
 - [x] **V0.0 · Design & RFC** — Core architecture RFC, security model, and 4-harness adapter specification.
 - [x] **V0.1 · Rust Core + Static Mounting + Scoped MCP** — Cargo workspace (`pcontext-core`, `pcontext-adapters`, `pcontext-mcp`, `pcontext-cli`), `~/.pcontext` store, Scene DAG compiler, surgical `attach`/`detach` + `--dry-run` for Claude Code, Codex, Antigravity, DeepSeek Harness (`dsh`), declarative `adapter.toml`, SQLite FTS5 search, and scoped stdio MCP server.
-- [ ] **V0.2 · Encrypted Vault + Daemon + Magpie-Style Web & Desktop App** — L0 encrypted vault (Keychain + XChaCha20-Poly1305 + encrypted binary blobs), local loopback daemon, shared Rust Web UI, Tauri v2 Desktop/Menu Bar app, and real-time JIT approval dialogs with audit logs.
-- [ ] **V0.3 · Cross-Harness Session Distiller + Review Inbox** — Incremental harvesters (JSONL & zstd-JSONL), deterministic secret scrubber, typed LLM distillation (Memory / Methodology / Skill / Vault Hint), auto scene tagging, and visual Review Inbox.
+- [x] **V0.2 · Encrypted Vault + Daemon + Magpie-Style Web & Desktop App** — `pcontext-vault` (XChaCha20-Poly1305 + Argon2id / OS Keychain + encrypted binary ID assets + TTL auto-zeroize + SQLite audit log), `pcontext-daemon` (`127.0.0.1:4720` Axum REST + SSE JIT Approval Broker), pure-Rust Leptos 0.7 WASM Web UI (`pcontext-ui`), Tauri v2 Menu Bar Desktop App (`apps/pcontext-desktop`), and MCP JIT vault tools (`pcontext_vault_list`, `pcontext_vault_request`).
+- [x] **V0.3 · Cross-Harness Session Distiller + Review Inbox** — `pcontext-distill` incremental SQLite-checkpointed harvesters for Claude Code, Codex, Antigravity, and DeepSeek Harness (`dsh` native Rust `zstd` decoder), deterministic secret & PII scrubber, dual offline-heuristic + OpenAI/DeepSeek-compatible LLM distillation, auto scene tagging, deduplication, and visual Review Inbox.
 - [ ] **V0.4 · Ecosystem & Extensibility** — Declarative `adapter.toml` registry, hybrid semantic + FTS retrieval, external vault bridges (1Password / Bitwarden), and optional end-to-end encrypted multi-device sync.
 
 ## Status
 
-🚧 **Active Development** — V0.1 (Rust Core, 4-Harness Surgical Adapters, Declarative `adapter.toml`, SQLite FTS5 Search & Scoped MCP) is live. V0.2 (Encrypted L0 Vault, Local Daemon, and Magpie-style Rust Web + Tauri v2 Desktop App) is up next. Contributions and harness adapter proposals are welcome!
+🚀 **V0.1 – V0.3 Implemented & Verified** — Full Rust workspace, L0 encrypted vault with JIT approvals, cross-harness session distiller, embedded Leptos WASM Web UI, and Tauri v2 Desktop & Menu Bar app are all live. Contributions and harness adapter proposals are welcome!
 
 ## License
 

@@ -110,6 +110,17 @@ mod tests {
     }
 
     #[test]
+    fn unicode_slugify_is_deterministic_and_collision_free() {
+        let a = slugify("永远不要把明文身份证号提交到仓库");
+        let b = slugify("以后统一使用 Rust 构建本地守护进程");
+        let a2 = slugify("永远不要把明文身份证号提交到仓库");
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        validate_id(&a).unwrap();
+        validate_id(&b).unwrap();
+    }
+
+    #[test]
     fn compiler_and_inbox_approval_roundtrip() {
         let dir = TempDir::new().unwrap();
         let store = PContextStore::new(dir.path().to_path_buf());

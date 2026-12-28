@@ -1,14 +1,20 @@
+use std::collections::BTreeMap;
 use std::io;
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pcontext_adapters::{AdapterRegistry, PlannedAction};
 use pcontext_core::{
     compile_for_binding, new_context_item, slugify, ContextKind, HarnessBinding, PContextStore,
     Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
 };
+use pcontext_distill::{run_sync, SyncOptions};
 use pcontext_mcp::McpServer;
+use pcontext_vault::{AuditLog, VaultItemKind, VaultStore};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -34,7 +40,7 @@ enum Commands {
     /// Initialize ~/.pcontext hub, starter scenes, and FTS5 index
     Init,
 
-    /// Show hub overview, scenes, items, skills, inbox, and harness bindings
+    /// Show hub overview, scenes, items, skills, inbox, vault status, and harness bindings
     Status,
 
     /// Inspect local environment, detect installed harnesses, and verify bindings
@@ -64,6 +70,15 @@ enum Commands {
         action: SkillAction,
     },
 
+    /// Manage L0 encrypted vault (accounts, passwords, identity fields, ID photos)
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
+    },
+
+    /// Harvest & distill recent sessions across harnesses into Review Inbox (scrubs secrets first)
+    Sync(SyncArgs),
+
     /// Review candidate memories/methodologies queued from harnesses
     Inbox {
         #[command(subcommand)]
@@ -84,6 +99,29 @@ enum Commands {
         /// Harness binding id
         #[arg(long)]
         binding: String,
+    },
+
+    /// Start the local loopback Rust daemon (127.0.0.1) serving API, SSE JIT approvals, and embedded Web UI
+    Daemon {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+
+    /// Open the PContext Web UI (starts local daemon if not already listening)
+    Web {
+        #[arg(long)]
+        port: Option<u16>,
+        /// Print URL and start daemon without launching the browser
+        #[arg(long)]
+        no_open: bool,
+    },
+
+    /// View immutable L0 Vault access audit trail
+    Audit {
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
     },
 }
 
@@ -161,6 +199,80 @@ enum SkillAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum VaultAction {
+    /// Initialize the encrypted L0 Vault using OS Keychain or a passphrase
+    Init {
+        #[arg(long)]
+        keychain: bool,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// List non-sensitive metadata catalog of stored encrypted vault items
+    List {
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Encrypt and store an account, identity record, or secret
+    AddRecord {
+        id: String,
+        #[arg(long, value_enum, default_value_t = VaultKindArg::Identity)]
+        kind: VaultKindArg,
+        #[arg(long)]
+        label: String,
+        #[arg(long, value_delimiter = ',', default_value = "life-admin")]
+        scenes: Vec<String>,
+        #[arg(long, value_enum, default_value_t = VaultArg::AskEachTime)]
+        policy: VaultArg,
+        /// Key=value field pairs (repeatable, e.g. --field phone=138...)
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Encrypt and store a binary identity/document image (ID card, passport, signature)
+    AddAsset {
+        id: String,
+        file: PathBuf,
+        #[arg(long)]
+        label: String,
+        #[arg(long, value_delimiter = ',', default_value = "life-admin")]
+        scenes: Vec<String>,
+        #[arg(long, value_enum, default_value_t = VaultArg::AskEachTime)]
+        policy: VaultArg,
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Delete and zeroize a stored vault item
+    Delete {
+        id: String,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct SyncArgs {
+    /// Comma-separated harness ids (default: all detected harnesses)
+    #[arg(long, value_delimiter = ',')]
+    from: Vec<String>,
+    /// Use offline deterministic extractor only (no LLM API calls)
+    #[arg(long)]
+    offline: bool,
+    /// Preview extracted candidates without queuing into Inbox or updating cursors
+    #[arg(long)]
+    dry_run: bool,
+    /// Max recent sessions to scan per harness
+    #[arg(long, default_value_t = 20)]
+    max_sessions: usize,
+}
+
+#[derive(Debug, Subcommand)]
 enum InboxAction {
     List {
         #[arg(long)]
@@ -212,6 +324,23 @@ impl From<VaultArg> for VaultAccess {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum VaultKindArg {
+    Account,
+    Identity,
+    Secret,
+}
+
+impl From<VaultKindArg> for VaultItemKind {
+    fn from(k: VaultKindArg) -> Self {
+        match k {
+            VaultKindArg::Account => VaultItemKind::Account,
+            VaultKindArg::Identity => VaultItemKind::Identity,
+            VaultKindArg::Secret => VaultItemKind::Secret,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum PriorityArg {
     Critical,
     High,
@@ -235,6 +364,37 @@ fn open_store(home_override: Option<PathBuf>) -> Result<PContextStore> {
         Some(path) => Ok(PContextStore::new(path)),
         None => Ok(PContextStore::open_default()?),
     }
+}
+
+fn parse_kv_fields(raw: &[String]) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for entry in raw {
+        let Some((k, v)) = entry.split_once('=') else {
+            bail!("invalid --field '{entry}': expected KEY=VALUE");
+        };
+        map.insert(k.trim().to_string(), v.to_string());
+    }
+    Ok(map)
+}
+
+fn resolve_home_dir() -> Result<PathBuf> {
+    dirs::home_dir().context("could not resolve user home directory")
+}
+
+fn current_bin_str() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "pcontext".to_string())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("xdg-open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
 }
 
 fn main() -> Result<()> {
@@ -274,6 +434,7 @@ fn main() -> Result<()> {
             let skills = store.list_skills()?;
             let inbox = store.list_inbox(true)?;
             let bindings = store.list_bindings()?;
+            let vault_init = VaultStore::is_initialized(&store);
             let registry = AdapterRegistry::load_default(&store)?;
             let detected = registry.detect_all();
 
@@ -287,6 +448,7 @@ fn main() -> Result<()> {
                         "methodologies": methodologies.len(),
                         "skills": skills.len(),
                         "pending_inbox": inbox.len(),
+                        "vault_initialized": vault_init,
                         "bindings": bindings,
                         "detected_harnesses": detected,
                     }))?
@@ -294,12 +456,13 @@ fn main() -> Result<()> {
             } else {
                 println!("PContext Hub: {}", store.root().display());
                 println!(
-                    "Assets: {} scenes · {} methodologies · {} memories · {} skills · {} pending inbox",
+                    "Assets: {} scenes · {} methodologies · {} memories · {} skills · {} pending inbox · L0 Vault: {}",
                     scenes.len(),
                     methodologies.len(),
                     memories.len(),
                     skills.len(),
-                    inbox.len()
+                    inbox.len(),
+                    if vault_init { "initialized" } else { "not initialized" }
                 );
                 println!("\nBindings:");
                 if bindings.is_empty() {
@@ -328,6 +491,7 @@ fn main() -> Result<()> {
 
         Commands::Doctor => {
             let initialized = store.is_initialized();
+            let vault_init = VaultStore::is_initialized(&store);
             let registry = AdapterRegistry::load_default(&store)?;
             let detected = registry.detect_all();
             let bindings = if initialized {
@@ -342,6 +506,7 @@ fn main() -> Result<()> {
                     serde_json::to_string_pretty(&serde_json::json!({
                         "home": store.root(),
                         "initialized": initialized,
+                        "vault_initialized": vault_init,
                         "bindings_count": bindings.len(),
                         "harnesses": detected,
                     }))?
@@ -352,9 +517,15 @@ fn main() -> Result<()> {
                     if initialized { "OK" } else { "WARN" },
                     store.root().display()
                 );
-                if !initialized {
-                    println!("     Run `pcontext init` to create the hub.");
-                }
+                println!(
+                    "[{}] L0 Encrypted Vault: {}",
+                    if vault_init { "OK" } else { "INFO" },
+                    if vault_init {
+                        "initialized"
+                    } else {
+                        "not initialized (run `pcontext vault init`)"
+                    }
+                );
                 for d in &detected {
                     let state = if d.installed { "FOUND" } else { "MISS " };
                     println!(
@@ -574,6 +745,177 @@ fn main() -> Result<()> {
             }
         },
 
+        Commands::Vault { action } => match action {
+            VaultAction::Init {
+                keychain,
+                passphrase,
+            } => {
+                let vault = if keychain {
+                    VaultStore::init_with_keychain(&store)?
+                } else {
+                    let pass = passphrase
+                        .or_else(|| std::env::var("PCONTEXT_VAULT_PASSPHRASE").ok())
+                        .context("provide --passphrase <PASS>, --keychain, or set PCONTEXT_VAULT_PASSPHRASE")?;
+                    VaultStore::init_with_passphrase(&store, &pass)?
+                };
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(vault.header())?);
+                } else {
+                    println!(
+                        "Initialized L0 Encrypted Vault (mode: {:?}, id: {})",
+                        vault.header().unlock_mode,
+                        vault.header().vault_id
+                    );
+                }
+            }
+            VaultAction::List { passphrase } => {
+                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let items = vault.list_metadata(None)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else if items.is_empty() {
+                    println!("(vault is empty)");
+                } else {
+                    for it in items {
+                        let blob = if it.has_blob {
+                            format!(" +blob({})", it.blob_filename.as_deref().unwrap_or("asset"))
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "- {:<20} [{}] ({}) scenes=[{}] fields=[{}]{}",
+                            it.id,
+                            it.kind,
+                            it.policy,
+                            it.scenes.join(","),
+                            it.field_names.join(","),
+                            blob
+                        );
+                    }
+                }
+            }
+            VaultAction::AddRecord {
+                id,
+                kind,
+                label,
+                scenes,
+                policy,
+                fields,
+                notes,
+                passphrase,
+            } => {
+                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let kv = parse_kv_fields(&fields)?;
+                let meta = vault.put_record(
+                    &id,
+                    kind.into(),
+                    &label,
+                    &scenes,
+                    policy.into(),
+                    kv,
+                    notes,
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                } else {
+                    println!(
+                        "Encrypted & stored '{}' ({}) in scenes [{}].",
+                        meta.id,
+                        meta.kind,
+                        meta.scenes.join(", ")
+                    );
+                }
+            }
+            VaultAction::AddAsset {
+                id,
+                file,
+                label,
+                scenes,
+                policy,
+                fields,
+                notes,
+                passphrase,
+            } => {
+                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let kv = parse_kv_fields(&fields)?;
+                let meta =
+                    vault.put_asset(&id, &label, &scenes, policy.into(), &file, kv, notes)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                } else {
+                    println!(
+                        "Encrypted binary asset '{}' ({}, {} bytes) into L0 Vault [scenes: {}].",
+                        meta.id,
+                        meta.blob_mime
+                            .as_deref()
+                            .unwrap_or("application/octet-stream"),
+                        meta.blob_size.unwrap_or(0),
+                        meta.scenes.join(", ")
+                    );
+                }
+            }
+            VaultAction::Delete { id, passphrase } => {
+                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let deleted = vault.delete_item(&id)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "id": id,
+                            "deleted": deleted,
+                        }))?
+                    );
+                } else if deleted {
+                    println!("Deleted and zeroized vault item '{id}'.");
+                } else {
+                    println!("Vault item '{id}' not found.");
+                }
+            }
+        },
+
+        Commands::Sync(args) => {
+            store.ensure_initialized()?;
+            let home_dir = resolve_home_dir()?;
+            let registry = AdapterRegistry::load(&store, home_dir.clone(), current_bin_str())?;
+            let opts = SyncOptions {
+                harnesses: args.from,
+                offline_only: args.offline,
+                dry_run: args.dry_run,
+                max_sessions_per_harness: args.max_sessions,
+                llm_config: None,
+            };
+            let report = run_sync(&store, &registry, &home_dir, &opts)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Sync complete (mode: {}, dry-run: {})",
+                    if report.used_llm {
+                        "llm"
+                    } else {
+                        "offline-heuristic"
+                    },
+                    args.dry_run
+                );
+                println!(
+                    "  Harnesses scanned:  {}",
+                    report.harnesses_scanned.join(", ")
+                );
+                println!("  Sessions scanned:   {}", report.sessions_scanned);
+                println!("  Turns processed:    {}", report.turns_processed);
+                println!("  Secrets scrubbed:   {}", report.secrets_scrubbed);
+                println!("  Candidates queued:  {}", report.candidates_queued);
+                println!("  Duplicates skipped: {}", report.duplicates_skipped);
+                if !report.candidates.is_empty() {
+                    println!("\nReview Inbox additions:");
+                    for c in &report.candidates {
+                        println!("  - [{}] ({}) {}", c.kind, c.scenes.join(","), c.title);
+                    }
+                    println!("\nRun `pcontext inbox list` or `pcontext web` to review & approve.");
+                }
+            }
+        }
+
         Commands::Inbox { action } => match action {
             InboxAction::List { all } => {
                 let items = store.list_inbox(!all)?;
@@ -735,6 +1077,81 @@ fn main() -> Result<()> {
             let stdin = io::stdin();
             let stdout = io::stdout();
             server.run_io(stdin.lock(), stdout.lock())?;
+        }
+
+        Commands::Daemon { host, port } => {
+            store.ensure_initialized()?;
+            let cfg = store.load_config()?;
+            let host = host.unwrap_or(cfg.daemon_host);
+            let port = port.unwrap_or(cfg.daemon_port);
+            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            let home_dir = resolve_home_dir()?;
+            println!("PContext daemon listening on http://{addr}");
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(pcontext_daemon::serve(
+                store,
+                home_dir,
+                current_bin_str(),
+                addr,
+            ))?;
+        }
+
+        Commands::Web { port, no_open } => {
+            store.ensure_initialized()?;
+            let cfg = store.load_config()?;
+            let host = cfg.daemon_host;
+            let port = port.unwrap_or(cfg.daemon_port);
+            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            let url = format!("http://{addr}");
+
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+                println!("PContext daemon already running at {url}");
+                if !no_open {
+                    open_in_browser(&url);
+                }
+                return Ok(());
+            }
+
+            println!("Starting PContext Web UI at {url}");
+            if !no_open {
+                let open_url = url.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(400));
+                    open_in_browser(&open_url);
+                });
+            }
+            let home_dir = resolve_home_dir()?;
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(pcontext_daemon::serve(
+                store,
+                home_dir,
+                current_bin_str(),
+                addr,
+            ))?;
+        }
+
+        Commands::Audit { limit } => {
+            store.ensure_initialized()?;
+            let audit = AuditLog::open(&store.runtime_dir().join("audit.sqlite"))?;
+            let events = audit.list_recent(limit)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else if events.is_empty() {
+                println!("(no vault audit events recorded yet)");
+            } else {
+                for ev in events {
+                    println!(
+                        "{}  [{:<17}]  {:<12} ({})  item={}  fields=[{}]  reason={}",
+                        ev.timestamp.to_rfc3339(),
+                        ev.outcome.to_string(),
+                        ev.harness,
+                        ev.scene,
+                        ev.item_id,
+                        ev.fields.join(","),
+                        ev.reason
+                    );
+                }
+            }
         }
     }
 

@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
+use std::time::Duration;
 
 use chrono::Utc;
 use pcontext_core::{
     resolve_scenes, slugify, CandidateStatus, ContextKind, HarnessBinding, InboxCandidate,
-    PContextStore, Priority, SearchIndex, WritePolicy,
+    PContextStore, Priority, SearchIndex, VaultAccess, WritePolicy,
 };
+use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -59,25 +61,32 @@ pub struct McpServer {
     store: PContextStore,
     binding: HarnessBinding,
     resolved_scenes: Vec<String>,
+    daemon_base_url: String,
 }
 
 impl McpServer {
     pub fn new(store: PContextStore, binding_name: &str) -> Result<Self> {
         let binding = store.get_binding(binding_name)?;
-        let resolved_scenes = resolve_scenes(&store, &binding.scenes)?;
-        Ok(Self {
-            store,
-            binding,
-            resolved_scenes,
-        })
+        let daemon_base_url = resolve_daemon_url(&store);
+        Self::from_binding_with_daemon(store, binding, daemon_base_url)
     }
 
     pub fn from_binding(store: PContextStore, binding: HarnessBinding) -> Result<Self> {
+        let daemon_base_url = resolve_daemon_url(&store);
+        Self::from_binding_with_daemon(store, binding, daemon_base_url)
+    }
+
+    pub fn from_binding_with_daemon(
+        store: PContextStore,
+        binding: HarnessBinding,
+        daemon_base_url: String,
+    ) -> Result<Self> {
         let resolved_scenes = resolve_scenes(&store, &binding.scenes)?;
         Ok(Self {
             store,
             binding,
             resolved_scenes,
+            daemon_base_url,
         })
     }
 
@@ -107,7 +116,6 @@ impl McpServer {
                 }
             };
 
-            // Notifications have no `id` and expect no reply.
             let Some(id) = req.id.clone() else {
                 continue;
             };
@@ -261,6 +269,39 @@ impl McpServer {
             }));
         }
 
+        if self.binding.vault.policy != VaultAccess::Deny {
+            tools.push(json!({
+                "name": "pcontext_vault_list",
+                "description": "List non-sensitive metadata (IDs, labels, field names, document filenames) of L0 Vault items allowed for this harness's scenes. Never returns secrets.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }));
+        }
+
+        if self.binding.vault.policy == VaultAccess::AskEachTime {
+            tools.push(json!({
+                "name": "pcontext_vault_request",
+                "description": "Request specific fields or an ephemeral decrypted document path from L0 Vault. Triggers a real-time Just-in-Time (JIT) human approval prompt in PContext Desktop/Web and logs an audit entry.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "item_id": { "type": "string", "description": "Vault item ID from pcontext_vault_list." },
+                        "fields": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Specific field names needed (least privilege)."
+                        },
+                        "include_blob": { "type": "boolean", "default": false, "description": "If true, request a TTL-bounded ephemeral decrypted path for a binary asset (e.g. ID photo)." },
+                        "reason": { "type": "string", "description": "Clear user-facing explanation of why this sensitive data is needed right now." }
+                    },
+                    "required": ["item_id", "reason"]
+                }
+            }));
+        }
+
         tools
     }
 
@@ -273,6 +314,7 @@ impl McpServer {
                 "mounted_scenes": self.resolved_scenes,
                 "write_policy": self.binding.write_policy,
                 "vault_policy": self.binding.vault.policy.to_string(),
+                "daemon_url": self.daemon_base_url,
             })),
             "pcontext_search" => {
                 let query = args
@@ -291,7 +333,6 @@ impl McpServer {
                     None => None,
                 };
 
-                // Hard server-side scene enforcement: intersect requested scenes with mounted scenes
                 let effective_scenes: Vec<String> =
                     match args.get("scenes").and_then(Value::as_array) {
                         Some(arr) if !arr.is_empty() => {
@@ -433,9 +474,126 @@ impl McpServer {
                     "message": "Queued in Review Inbox for human approval."
                 }))
             }
+            "pcontext_vault_list" => {
+                if self.binding.vault.policy == VaultAccess::Deny {
+                    return Err(format!(
+                        "vault access is denied for binding '{}'",
+                        self.binding.harness
+                    ));
+                }
+                let url = format!(
+                    "{}/api/vault/items?binding={}",
+                    self.daemon_base_url.trim_end_matches('/'),
+                    self.binding.harness
+                );
+                let client = Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .map_err(|e| format!("http client error: {e}"))?;
+                let resp = client.get(&url).send().map_err(|e| {
+                    format!(
+                        "cannot reach PContext daemon at {} ({e}); start `pcontext daemon` or open PContext Desktop",
+                        self.daemon_base_url
+                    )
+                })?;
+                let status = resp.status();
+                let payload: Value = resp
+                    .json()
+                    .map_err(|e| format!("invalid daemon response: {e}"))?;
+                if !status.is_success() {
+                    return Err(payload["error"]
+                        .as_str()
+                        .unwrap_or("daemon rejected vault_list")
+                        .to_string());
+                }
+                Ok(payload)
+            }
+            "pcontext_vault_request" => {
+                if self.binding.vault.policy != VaultAccess::AskEachTime {
+                    return Err(format!(
+                        "vault_request requires policy 'ask-each-time'; binding '{}' has '{}'",
+                        self.binding.harness, self.binding.vault.policy
+                    ));
+                }
+                let item_id = args
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required argument 'item_id'".to_string())?;
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "missing required argument 'reason'".to_string())?;
+                let fields: Vec<String> = args
+                    .get("fields")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let include_blob = args
+                    .get("include_blob")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let url = format!(
+                    "{}/api/approvals/request",
+                    self.daemon_base_url.trim_end_matches('/')
+                );
+                let client = Client::builder()
+                    .timeout(Duration::from_secs(75))
+                    .build()
+                    .map_err(|e| format!("http client error: {e}"))?;
+                let resp = client
+                    .post(&url)
+                    .json(&json!({
+                        "harness": self.binding.harness,
+                        "item_id": item_id,
+                        "fields": fields,
+                        "include_blob": include_blob,
+                        "reason": reason,
+                        "timeout_seconds": 60
+                    }))
+                    .send()
+                    .map_err(|e| {
+                        format!(
+                            "cannot reach PContext daemon at {} for JIT approval ({e}); start `pcontext daemon` or open PContext Desktop",
+                            self.daemon_base_url
+                        )
+                    })?;
+                let status = resp.status();
+                let payload: Value = resp
+                    .json()
+                    .map_err(|e| format!("invalid daemon response: {e}"))?;
+                if !status.is_success() {
+                    return Err(payload["error"]
+                        .as_str()
+                        .unwrap_or("vault approval failed")
+                        .to_string());
+                }
+                Ok(payload)
+            }
             other => Err(format!("unknown tool: '{other}'")),
         }
     }
+}
+
+fn resolve_daemon_url(store: &PContextStore) -> String {
+    if let Ok(url) = std::env::var("PCONTEXT_DAEMON_URL") {
+        if !url.trim().is_empty() {
+            return url;
+        }
+    }
+    if let Ok(cfg) = store.load_config() {
+        return format!("http://{}:{}", cfg.daemon_host, cfg.daemon_port);
+    }
+    "http://127.0.0.1:4720".to_string()
 }
 
 fn ok_response(id: Value, result: Value) -> JsonRpcResponse {
@@ -457,7 +615,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_enforces_scene_isolation_and_inbox_proposal() {
+    fn mcp_enforces_scene_isolation_vault_policy_and_inbox_proposal() {
         let dir = TempDir::new().unwrap();
         let store = PContextStore::new(dir.path().to_path_buf());
         store.init().unwrap();
@@ -500,7 +658,8 @@ mod tests {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pcontext_search","arguments":{"query":"clippy"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pcontext_skill_load","arguments":{"name":"life-skill"}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pcontext_memory_propose","arguments":{"kind":"methodology","title":"Use toml_edit for config","body":"Preserve user comments in TOML."}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pcontext_vault_request","arguments":{"item_id":"cn-id","reason":"steal"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"pcontext_memory_propose","arguments":{"kind":"methodology","title":"Use toml_edit for config","body":"Preserve user comments in TOML."}}}),
         ]
         .iter()
         .map(|v| v.to_string())
@@ -519,16 +678,24 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
 
-        // 5 responses (notification produces none)
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 6);
+
+        // tools/list MUST NOT advertise vault tools when vault == deny
+        let listed_tools = lines[1]["result"]["tools"].as_array().unwrap();
+        assert!(!listed_tools
+            .iter()
+            .any(|t| t["name"].as_str().unwrap_or("").contains("vault")));
 
         // Search returns ONLY coding-rule, NEVER life-secret
         let search_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(search_text.contains("coding-rule"));
         assert!(!search_text.contains("life-secret"));
 
-        // Loading out-of-scope life-skill MUST fail with isError: true
+        // Loading out-of-scope life-skill MUST fail
         assert_eq!(lines[3]["result"]["isError"], Value::Bool(true));
+
+        // Direct call to pcontext_vault_request MUST fail when vault == deny
+        assert_eq!(lines[4]["result"]["isError"], Value::Bool(true));
 
         // Proposing a memory queues it into Review Inbox without mutating canonical items
         assert_eq!(store.list_inbox(true).unwrap().len(), 1);
