@@ -108,3 +108,34 @@ fn reminders_and_raw_secrets_cannot_be_approved_to_plaintext() {
         .is_err());
     assert!(store.list_context_items(None).unwrap().is_empty());
 }
+
+#[test]
+fn dashboard_reads_preserve_scene_scope_and_a_new_refresh_observes_edits() {
+    let dir = TempDir::new().unwrap();
+    let store = PContextStore::new(dir.path().into());
+    store.init().unwrap();
+    let coding = HarnessBinding::new("codex", vec!["coding".into()], VaultAccess::Deny);
+    let life = HarnessBinding::new("dsh", vec!["life-admin".into()], VaultAccess::Deny);
+    let initial = CompilationSnapshot::load(&store).unwrap();
+    let note = new_context_item(
+        "life".into(),
+        ContextKind::Memory,
+        "Train".into(),
+        vec!["life-admin".into()],
+        Priority::Normal,
+        "Fixture schedule".into(),
+    );
+    store.create_context_item(&note).unwrap();
+    let fresh = CompilationSnapshot::load(&store).unwrap();
+    assert_eq!(initial.item_count(ContextKind::Memory, false), 0);
+    assert_eq!(fresh.item_count(ContextKind::Memory, false), 1);
+    assert_eq!(initial.compile(&life).unwrap().included_items, 0);
+    assert_eq!(fresh.compile(&coding).unwrap().included_items, 0);
+    assert_eq!(fresh.compile(&life).unwrap().included_items, 1);
+    assert_eq!(
+        fresh.compile(&coding).unwrap().content_fingerprint,
+        compile_for_binding(&store, &coding)
+            .unwrap()
+            .content_fingerprint
+    );
+}

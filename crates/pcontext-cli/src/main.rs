@@ -827,10 +827,12 @@ fn main() -> Result<()> {
         }
         Commands::Status => {
             store.ensure_initialized()?;
-            let scenes = store.list_scenes()?;
-            let memories = store.list_context_items(Some(ContextKind::Memory))?;
-            let methodologies = store.list_context_items(Some(ContextKind::Methodology))?;
-            let skills = store.list_skills()?;
+            let snapshot = pcontext_core::CompilationSnapshot::load(&store)?;
+            let memories = snapshot.item_count(ContextKind::Memory, false);
+            let methodologies = snapshot.item_count(ContextKind::Methodology, false);
+            let archived_memories = snapshot.item_count(ContextKind::Memory, true) - memories;
+            let archived_methodologies =
+                snapshot.item_count(ContextKind::Methodology, true) - methodologies;
             let inbox = store.list_inbox(true)?;
             let bindings = store.list_bindings()?;
             let vault_init = VaultStore::is_initialized(&store);
@@ -842,10 +844,12 @@ fn main() -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "home": store.root(),
-                        "scenes": scenes.len(),
-                        "memories": memories.len(),
-                        "methodologies": methodologies.len(),
-                        "skills": skills.len(),
+                        "scenes": snapshot.scene_count(),
+                        "memories": memories,
+                        "archived_memories":archived_memories,
+                        "archived_methodologies":archived_methodologies,
+                        "methodologies": methodologies,
+                        "skills": snapshot.skill_count(),
                         "pending_inbox": inbox.len(),
                         "vault_initialized": vault_init,
                         "bindings": bindings,
@@ -856,19 +860,23 @@ fn main() -> Result<()> {
                 println!("PContext Hub: {}", store.root().display());
                 println!(
                     "Assets: {} scenes · {} methodologies · {} memories · {} skills · {} pending inbox · L0 Vault: {}",
-                    scenes.len(),
-                    methodologies.len(),
-                    memories.len(),
-                    skills.len(),
+                    snapshot.scene_count(),
+                    methodologies,
+                    memories,
+                    snapshot.skill_count(),
                     inbox.len(),
                     if vault_init { "initialized" } else { "not initialized" }
                 );
+                if archived_memories + archived_methodologies > 0 {
+                    println!("Archived: {archived_methodologies} methodologies · {archived_memories} memories");
+                }
                 println!("\nBindings:");
                 if bindings.is_empty() {
                     println!("  (none — run `pcontext attach <harness> --scenes core,coding`)");
                 } else {
                     for b in &bindings {
-                        let sync_tag = compile_for_binding(&store, b)
+                        let sync_tag = snapshot
+                            .compile(b)
                             .map(|c| {
                                 if b.last_projected_fingerprint.as_deref()
                                     == Some(c.content_fingerprint.as_str())
@@ -917,8 +925,30 @@ fn main() -> Result<()> {
             let ui = pcontext_daemon::routes::has_embedded_ui();
             let endpoint = Endpoint::active(&store)?.map(|e| e.base());
             let mut issues = Vec::new();
+            let snapshot = if initialized {
+                Some(pcontext_core::CompilationSnapshot::load(&store)?)
+            } else {
+                None
+            };
+            if let Some(snapshot) = &snapshot {
+                let cfg = store.load_config()?;
+                issues.extend(
+                    pcontext_adapters::projects::projection_issues(
+                        &store,
+                        &registry,
+                        &cfg.projects,
+                        snapshot,
+                    )
+                    .into_iter()
+                    .map(|issue| format!("Project needs review: {issue}")),
+                );
+            }
             for b in &bindings {
-                match compile_for_binding(&store, b) {
+                match snapshot
+                    .as_ref()
+                    .context("Missing initialized profile")?
+                    .compile(b)
+                {
                     Err(e) => issues.push(format!("{}: {e}", b.harness)),
                     Ok(comp) => {
                         let mut found = registry

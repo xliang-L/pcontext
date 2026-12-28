@@ -85,9 +85,47 @@ fn validate_target(
 pub fn project(
     store: &PContextStore,
     registry: &AdapterRegistry,
+    target: ProjectBinding,
+    action: ProjectAction,
+    expected_raw: Option<&str>,
+) -> Result<ProjectReport> {
+    project_inner(store, registry, target, action, expected_raw, None)
+}
+
+/// A read-only comparison for the dashboard and doctor, sharing the current library read.
+pub fn projection_issues(
+    store: &PContextStore,
+    registry: &AdapterRegistry,
+    projects: &[ProjectBinding],
+    snapshot: &pcontext_core::CompilationSnapshot,
+) -> Vec<String> {
+    projects
+        .iter()
+        .filter_map(|project| {
+            let label = project.path.display().to_string();
+            match project_inner(
+                store,
+                registry,
+                project.clone(),
+                ProjectAction::Preview,
+                None,
+                Some(snapshot),
+            ) {
+                Ok(report) if report.diff.changed => Some(label),
+                Err(e) => Some(format!("{label}: {e}")),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn project_inner(
+    store: &PContextStore,
+    registry: &AdapterRegistry,
     mut target: ProjectBinding,
     action: ProjectAction,
     expected_raw: Option<&str>,
+    snapshot: Option<&pcontext_core::CompilationSnapshot>,
 ) -> Result<ProjectReport> {
     let _guard = store.lock("projection")?;
     let _settings = store.lock("settings")?;
@@ -125,7 +163,10 @@ pub fn project(
         binding.projection.skills = false;
         target.max_tokens = target.max_tokens.clamp(200, 16_000);
         binding.projection.max_static_tokens = target.max_tokens;
-        let c = compile_for_binding(store, &binding)?;
+        let c = match snapshot {
+            Some(view) => view.compile(&binding)?,
+            None => compile_for_binding(store, &binding)?,
+        };
         let after = upsert_managed_fence(&before, &id, &c.resolved_scenes, &c.static_markdown);
         check_fence(&after)?;
         (

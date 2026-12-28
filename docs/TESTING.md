@@ -36,6 +36,10 @@ The default Chrome path is `/Applications/Google Chrome.app/Contents/MacOS/Googl
 
 To test the install path without replacing a normal CLI, run `PCONTEXT_INSTALL_ROOT="$(mktemp -d)" ./scripts/build.sh --install`. This affects only the destination of the PContext binary. Trunk and the WASM Rust target are installed in the usual toolchain if absent.
 
+### Optional larger-library check
+
+Run `python3 tests/cli/scale.py target/release/pcontext` for a 1,001-document profile with four tool bindings. To compare builds, pass two absolute binary paths. The script alternates run order across three rounds and records five requests per endpoint in each round. It checks scoped search, static budgets and freshness after a separate CLI edit. Measurements cover local HTTP endpoints with a populated index and exclude application startup and rendering. No absolute timing threshold is enforced.
+
 ## macOS app and client checks
 
 ```bash

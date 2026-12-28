@@ -87,7 +87,11 @@ def test(root):
     for word in ['备份', '生产环境', '回滚', '全栈开发', 'Rust']:
         assert request('memory', 'search', word), word
     assert not request('memory', 'search', '生产环境', '--scenes', 'life-admin')
-    passed('fresh home, doctor, Chinese search, scope and duplicate prevention')
+    cli('methodology', 'archive', 'db-migration')
+    status = request('status')
+    assert status['methodologies'] == 0 and status['archived_methodologies'] == 1
+    cli('methodology', 'archive', 'db-migration', '--unarchive')
+    passed('fresh home, doctor, Chinese search, scope, active counts and duplicate prevention')
 
     original = b'Existing instruction  \r\n\r\n'
     config = root / '.codex/config.toml'
@@ -120,6 +124,11 @@ def test(root):
     cli(*operation)
     assert '数据库迁移' in path.read_text() and 'pcontext_memory_propose' not in path.read_text()
     assert not (work / '.codex').exists()
+    path.write_text(path.read_text().replace('数据库迁移', '外部改动'))
+    assert any('Project' in issue for issue in request('doctor')['issues'])
+    cli('reapply')
+    assert not request('doctor')['issues']
+    assert '数据库迁移' in path.read_text()
     cli('project', 'detach', str(path))
     assert not path.exists()
     passed('registered workspace, paths with spaces, project preview and isolated detach')

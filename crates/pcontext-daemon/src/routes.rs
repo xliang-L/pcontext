@@ -411,30 +411,10 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let cfg = state.store.load_config().unwrap_or_default();
-    let scenes = state
-        .store
-        .list_scenes()
+    let snapshot = pcontext_core::CompilationSnapshot::load(&state.store)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let memories = state
-        .store
-        .list_context_items(Some(ContextKind::Memory))
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let active_memories = memories
-        .iter()
-        .filter(|i| i.status == ItemStatus::Active)
-        .count();
-    let methodologies = state
-        .store
-        .list_context_items(Some(ContextKind::Methodology))
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let active_methodologies = methodologies
-        .iter()
-        .filter(|i| i.status == ItemStatus::Active)
-        .count();
-    let skills = state
-        .store
-        .list_skills()
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let active_memories = snapshot.item_count(ContextKind::Memory, false);
+    let active_methodologies = snapshot.item_count(ContextKind::Methodology, false);
     let inbox = state
         .store
         .list_inbox(true)
@@ -481,28 +461,16 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         })
         .unwrap_or(0);
 
-    let project_issues: Vec<String> = cfg
-        .projects
-        .iter()
-        .filter_map(|project| {
-            let label = project.path.display().to_string();
-            match pcontext_adapters::projects::project(
-                &state.store,
-                &registry,
-                project.clone(),
-                pcontext_adapters::projects::ProjectAction::Preview,
-                None,
-            ) {
-                Ok(report) if report.diff.changed => Some(label),
-                Err(e) => Some(format!("{label}: {e}")),
-                _ => None,
-            }
-        })
-        .collect();
+    let project_issues = pcontext_adapters::projects::projection_issues(
+        &state.store,
+        &registry,
+        &cfg.projects,
+        &snapshot,
+    );
     let mut binding_budgets = serde_json::Map::new();
     let mut out_of_sync_harnesses = Vec::new();
     for b in &bindings {
-        match compile_for_binding(&state.store, b) {
+        match snapshot.compile(b) {
             Err(e) => {
                 out_of_sync_harnesses.push(b.harness.clone());
                 binding_budgets.insert(b.harness.clone(),json!({"used":0,"max":b.projection.max_static_tokens,"included_items":0,"omitted_items":0,"out_of_sync":true,"issues":[e.to_string()]}));
@@ -535,10 +503,10 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         "home": state.store.root(),
         "demo":state.demo_end.is_some(),
         "counts": {
-            "scenes": scenes.len(),
+            "scenes":snapshot.scene_count(),
             "memories": active_memories,
             "methodologies": active_methodologies,
-            "skills": skills.len(),
+            "skills": snapshot.skill_count(),
             "pending_inbox": inbox.len(),
             "bindings": bindings.len(),
             "vault_items": vault_items_count,

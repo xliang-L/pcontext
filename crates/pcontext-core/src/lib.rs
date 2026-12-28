@@ -10,7 +10,9 @@ pub use review::{ReviewAction, ReviewEdit};
 pub mod scrubber;
 pub mod store;
 
-pub use compiler::{compile_for_binding, estimate_tokens, resolve_scenes, CompiledContext};
+pub use compiler::{
+    compile_for_binding, estimate_tokens, resolve_scenes, CompilationSnapshot, CompiledContext,
+};
 pub use error::{CoreError, Result};
 pub use index::{SearchHit, SearchIndex};
 pub use model::{

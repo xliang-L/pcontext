@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::model::{ContextKind, HarnessBinding, ItemStatus, Scene, SkillMeta};
+use crate::model::{ContextItem, ContextKind, HarnessBinding, ItemStatus, Scene, SkillMeta};
 use crate::store::PContextStore;
 use crate::{VaultAccess, WritePolicy};
 
@@ -147,25 +147,70 @@ pub(crate) fn resolve_graph(
     Ok(order)
 }
 
+/// Read the library once per dashboard refresh, even for many bindings and projects.
+/// The snapshot is deliberately scoped to the caller. A later request reads fresh files.
+pub struct CompilationSnapshot {
+    scenes: HashMap<String, Scene>,
+    items: Vec<ContextItem>,
+    skills: Vec<SkillMeta>,
+}
+
+impl CompilationSnapshot {
+    pub fn load(store: &PContextStore) -> Result<Self> {
+        Ok(Self {
+            scenes: store
+                .list_scenes()?
+                .into_iter()
+                .map(|s| (s.id.clone(), s))
+                .collect(),
+            items: store.list_context_items(None)?,
+            skills: store.list_skills()?,
+        })
+    }
+
+    pub fn scene_count(&self) -> usize {
+        self.scenes.len()
+    }
+    pub fn skill_count(&self) -> usize {
+        self.skills.len()
+    }
+    pub fn item_count(&self, kind: ContextKind, include_archived: bool) -> usize {
+        self.items
+            .iter()
+            .filter(|item| {
+                item.kind == kind && (include_archived || item.status == ItemStatus::Active)
+            })
+            .count()
+    }
+
+    pub fn compile(&self, binding: &HarnessBinding) -> Result<CompiledContext> {
+        compile_snapshot(self, binding)
+    }
+}
+
 /// Compile a token-budgeted static projection and scene-filtered skill list for a HarnessBinding.
 pub fn compile_for_binding(
     store: &PContextStore,
     binding: &HarnessBinding,
 ) -> Result<CompiledContext> {
-    let resolved_scenes = resolve_scenes(store, &binding.scenes)?;
-    let scene_set: HashSet<&str> = resolved_scenes.iter().map(|s| s.as_str()).collect();
+    CompilationSnapshot::load(store)?.compile(binding)
+}
 
-    let mut scene_budget: HashMap<_, _> = store
-        .list_scenes()?
-        .into_iter()
-        .filter(|s| scene_set.contains(s.id.as_str()))
-        .map(|s| (s.id, s.token_budget))
+fn compile_snapshot(
+    snapshot: &CompilationSnapshot,
+    binding: &HarnessBinding,
+) -> Result<CompiledContext> {
+    let resolved_scenes = resolve_graph(&snapshot.scenes, &binding.scenes)?;
+    let scene_set: HashSet<_> = resolved_scenes.iter().map(String::as_str).collect();
+    let mut scene_budget: HashMap<_, _> = resolved_scenes
+        .iter()
+        .map(|id| (id.as_str(), snapshot.scenes[id].token_budget))
         .collect();
     // One copy per item. If it belongs to multiple mounted scenes, charge one eligible
     // budget in the declared order. Parent scenes never consume their child's allowance.
     let mut charge = |scenes: &[String], cost: usize| {
         for scene in scenes {
-            if let Some(left) = scene_budget.get_mut(scene) {
+            if let Some(left) = scene_budget.get_mut(scene.as_str()) {
                 if *left >= cost {
                     *left -= cost;
                     return true;
@@ -174,11 +219,10 @@ pub fn compile_for_binding(
         }
         false
     };
-    let all_items = store.list_context_items(None)?;
     let mut methodologies = Vec::new();
     let mut memories = Vec::new();
 
-    for item in all_items {
+    for item in &snapshot.items {
         if item.status != ItemStatus::Active {
             continue;
         }
@@ -191,13 +235,14 @@ pub fn compile_for_binding(
         }
     }
 
-    let skills: Vec<SkillMeta> = store
-        .list_skills()?
-        .into_iter()
+    let skills: Vec<SkillMeta> = snapshot
+        .skills
+        .iter()
         .filter(|s| {
             (binding.projection.skills || binding.projection.mcp)
                 && s.scenes.iter().any(|sc| scene_set.contains(sc.as_str()))
         })
+        .cloned()
         .collect();
 
     let max_tokens = binding.projection.max_static_tokens;
