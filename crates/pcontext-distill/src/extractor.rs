@@ -552,7 +552,7 @@ pub(crate) fn verify_proposals(
             "exceptions":c.guidance.except, "rationale":c.guidance.rationale, "cues":c.guidance.cues
         });
         if let (Some(messages),Some(quote)) = (input["user_messages"].as_array(), c.source_quote.as_deref()) {
-            if let Some(i) = messages.iter().rposition(|m| m.as_str().is_some_and(|s|s.contains(quote))) {
+            if let Some(i) = messages.iter().rposition(|m| m.as_str().is_some_and(|s|complete_quote(s,quote))) {
                 if i + 1 < messages.len() {
                     let later: Vec<_> = messages[i+1..].iter().rev().take(4)
                         .rev().filter_map(Value::as_str)
@@ -621,6 +621,24 @@ fn unassigned_project(evidence: &str) -> ProjectScope {
     }
 }
 
+/// Keep verbatim matches from taking a prefix or suffix of a different
+/// identifier (e.g. "pnp" or "npm" within "pnpm"). Chinese phrases may
+/// legitimately start or end without spaces.
+fn complete_quote(source: &str, text: &str) -> bool {
+    fn partial(a: Option<char>, b: Option<char>) -> bool {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        a.is_some_and(word) && b.is_some_and(word)
+    }
+    !text.is_empty()
+        && source.match_indices(text).any(|(i, _)| {
+            !partial(source[..i].chars().next_back(), text.chars().next())
+                && !partial(
+                    text.chars().next_back(),
+                    source[i + text.len()..].chars().next(),
+                )
+        })
+}
+
 fn annotate(
     candidate: &mut InboxCandidate,
     hints: &Value,
@@ -645,10 +663,11 @@ fn annotate(
     ] {
         if let Some(span) = hints[key].as_str().map(str::trim).filter(|s| {
             field.is_empty()
-                && !s.is_empty()
-                && source.contains(s)
+                && complete_quote(source, s)
                 && s.chars().count() <= 72
-                && *s != source
+                && s.trim_end_matches(['。', '.', '！', '!'])
+                    != source.trim_end_matches(['。', '.', '！', '!'])
+                && (key != "trigger" || !s.contains(['，', ',', '。', '；', ';', '\n']))
         }) {
             *field = span.to_owned();
         }
@@ -698,7 +717,7 @@ fn validated_candidate(
         || body.is_empty()
         || body.chars().count() > 2400
         || !(4..=240).contains(&evidence.chars().count())
-        || !messages.iter().any(|t| t.contains(evidence))
+        || !messages.iter().any(|t| complete_quote(t, evidence))
         || fields.iter().any(|s| {
             s.contains("<REDACTED:") || (!cfg.api_key.is_empty() && s.contains(&cfg.api_key))
         })
@@ -731,10 +750,18 @@ fn validated_candidate(
     }
     // Treat inferred engineering experience conservatively even if a model proposed global use.
     let scoped = dto.scope == "project" || (project.is_some() && dto.scenes[0] == "coding");
+    let clean_span = |text: &str| {
+        let span = text.trim();
+        if !span.is_empty() && evidence.contains(span) && !complete_quote(evidence, span) {
+            String::new()
+        } else {
+            span.to_owned()
+        }
+    };
     let guidance = Guidance {
-        trigger: dto.trigger.trim().into(),
-        rationale: dto.rationale.trim().into(),
-        except: dto.except.trim().into(),
+        trigger: clean_span(&dto.trigger),
+        rationale: clean_span(&dto.rationale),
+        except: clean_span(&dto.except),
         cues: dto.cues,
         origin: "user".into(),
         project: if scoped {
@@ -773,4 +800,41 @@ fn validated_candidate(
         source_quote: Some(evidence.into()),
         source_model: Some(cfg.label()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_identifiers_survive_multilingual_quotes_and_review_hints() {
+        assert!(!complete_quote("用 pnpm test", "用 pnp"));
+        assert!(!complete_quote("用 pnpm test", "npm test"));
+        assert!(!complete_quote("code review_tool", "review"));
+        assert!(complete_quote("pnpm test，不用 npm test", "npm test"));
+        assert!(complete_quote("我在这个项目用pnpm跑测试。", "项目用pnpm"));
+        assert!(complete_quote("Run tests. Check logs.", "Run tests."));
+        let source = "之前说用 npm 的规定作废，现在只用 pnpm。";
+        let cfg = LlmDistillConfig::cli(ModelSource::Codex, "");
+        let root = tempfile::tempdir().unwrap();
+        let store = pcontext_core::PContextStore::new(root.path().join("test"));
+        store.init().unwrap();
+        let mut candidate = validated_candidate(
+            &json!({"evidence":source,"body":"只使用 pnpm。","title":"包管理器","kind":"methodology","scenes":["coding"],"trigger":"使用 pnpm"}),
+            &[source], "codex", &store.list_scenes().unwrap(), &cfg, None
+        ).unwrap();
+        assert_eq!(candidate.guidance.trigger, "使用 pnpm");
+        candidate.guidance.trigger.clear();
+        annotate(
+            &mut candidate,
+            &json!({"trigger":"之前说用 npm 的规定作废，现在只用 pnp",
+            "rationale":"现在只用 pnp","cues":["安装依赖"]}),
+            &cfg,
+            None,
+        );
+        assert!(candidate.guidance.trigger.is_empty());
+        assert!(candidate.guidance.rationale.is_empty());
+        assert_eq!(candidate.guidance.cues, ["安装依赖"]);
+        assert_eq!(candidate.body, "只使用 pnpm。");
+    }
 }

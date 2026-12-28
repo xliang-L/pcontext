@@ -198,6 +198,11 @@ def main():
                         s in body for s in ["must not", "never ", "prohibit", "forbid"]
                     )
                 )
+            if case == "corrected" and ok:
+                row = out["candidates"][0]
+                ok = "pnpm" in row["body"] and not row["guidance"].get(
+                    "trigger", ""
+                ).endswith("pnp")
             if case == "changed" and ok:
                 ok = (
                     "pnpm test" in out["candidates"][0]["body"]
