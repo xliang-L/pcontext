@@ -13,8 +13,66 @@ use crate::error::{AdapterError, Result};
 const FENCE_START_PREFIX: &str = "<!-- pcontext:start";
 const FENCE_END: &str = "<!-- pcontext:end -->";
 
+/// Detect a generated bundle by its YAML header, never by an example inside the body.
+pub fn managed_bundle_scenes(raw: &str) -> Option<Vec<String>> {
+    let (yaml, _) = pcontext_core::markdown::split_frontmatter(raw, Path::new("SKILL.md")).ok()?;
+    let header: YamlValue = serde_yaml::from_str(yaml).ok()?;
+    if header["managed_by"].as_str()? != "pcontext" || header["name"].as_str()? != "pcontext-core" {
+        return None;
+    }
+    let scenes = header["scenes"]
+        .as_sequence()
+        .map(|xs| {
+            xs.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            header["description"]
+                .as_str()
+                .and_then(|s| s.split_once("(scenes: "))
+                .map(|(_, s)| {
+                    s.trim_end_matches(')')
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    Some(scenes)
+}
+
+pub fn read_optional(path: &Path) -> Result<Option<String>> {
+    if path.is_symlink() {
+        return Err(AdapterError::InvalidConfig(
+            "file".into(),
+            format!("Refusing to replace a symbolic link: {}", path.display()),
+        ));
+    }
+    match fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn check_fence(raw: &str) -> Result<()> {
+    let starts = raw.matches(FENCE_START_PREFIX).count();
+    let ends = raw.matches(FENCE_END).count();
+    if starts != ends || starts > 1 || (starts == 1 && find_fence_span(raw).is_none()) {
+        return Err(AdapterError::InvalidConfig(
+            "instructions".into(),
+            "Incomplete or duplicate PContext block. Repair the markers before saving.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Extract `(user_content_without_fence, optional_managed_fence_block, managed_scenes)` from Markdown.
 pub fn split_user_and_managed(existing: &str) -> (String, Option<String>, Vec<String>) {
+    if let Some(scenes) = managed_bundle_scenes(existing) {
+        return (String::new(), Some(existing.to_string()), scenes);
+    }
     if let Some((start_idx, end_idx)) = find_fence_span(existing) {
         let block = existing[start_idx..end_idx].to_string();
         let scenes = parse_fence_scenes(&block);
@@ -28,21 +86,35 @@ pub fn split_user_and_managed(existing: &str) -> (String, Option<String>, Vec<St
 /// Recombine edited user content with an existing PContext managed fence block safely.
 pub fn stitch_user_and_managed(user_content: &str, managed_block: Option<&str>) -> String {
     match managed_block {
-        Some(block) if !block.trim().is_empty() => {
-            if user_content.trim().is_empty() {
-                format!("{}\n", block.trim())
-            } else {
-                format!("{}\n\n{}\n", user_content.trim_end(), block.trim())
-            }
-        }
-        _ => {
-            if user_content.trim().is_empty() {
-                String::new()
-            } else {
-                ensure_trailing_newline(user_content.to_string())
-            }
-        }
+        Some(block) if !block.trim().is_empty() => append_fence(user_content, block.trim()),
+        _ => user_content.to_string(),
     }
+}
+
+fn padding(block: &str) -> Option<usize> {
+    let header = block.lines().next()?;
+    let (_, tail) = header.split_once(" pad=\"")?;
+    let (n, _) = tail.split_once('"')?;
+    n.parse::<usize>().ok().filter(|&v| v <= 2)
+}
+
+fn append_fence(content: &str, block: &str) -> String {
+    // Record the generated separator in the marker. On detach this preserves the
+    // user's exact trailing spaces, CRLF endings or absence of a final newline.
+    let n = if content.is_empty() || content.ends_with("\n\n") || content.ends_with("\r\n\r\n") {
+        0
+    } else if content.ends_with('\n') {
+        1
+    } else {
+        2
+    };
+    let synthetic = format!(" pad=\"{n}\" -->");
+    let block = if let Some(old) = padding(block) {
+        block.replacen(&format!(" pad=\"{old}\" -->"), &synthetic, 1)
+    } else {
+        block.replacen(" -->", &synthetic, 1)
+    };
+    format!("{content}{}{block}\n", "\n".repeat(n))
 }
 
 fn parse_fence_scenes(block: &str) -> Vec<String> {
@@ -105,21 +177,35 @@ pub fn upsert_managed_fence(
     );
 
     if let Some((start_idx, end_idx)) = find_fence_span(existing) {
+        let block = if let Some(n) = padding(&existing[start_idx..end_idx]) {
+            block.replacen(" -->", &format!(" pad=\"{n}\" -->"), 1)
+        } else {
+            block
+        };
         let mut out = String::with_capacity(existing.len() + block.len());
         out.push_str(&existing[..start_idx]);
         out.push_str(&block);
         out.push_str(&existing[end_idx..]);
-        ensure_trailing_newline(out)
-    } else if existing.trim().is_empty() {
-        format!("{block}\n")
+        out
     } else {
-        format!("{}\n\n{block}\n", existing.trim_end())
+        append_fence(existing, &block)
     }
 }
 
 /// Remove the managed fence block cleanly, preserving all user-written Markdown.
 pub fn remove_managed_fence(existing: &str) -> (String, bool) {
     if let Some((start_idx, end_idx)) = find_fence_span(existing) {
+        if let Some(n) = padding(&existing[start_idx..end_idx]) {
+            let before = &existing[..start_idx];
+            let after = &existing[end_idx..];
+            let before = before.strip_suffix(&"\n".repeat(n)).unwrap_or(before);
+            let after = after
+                .strip_prefix("\r\n")
+                .or_else(|| after.strip_prefix('\n'))
+                .unwrap_or(after);
+            return (format!("{before}{after}"), true);
+        }
+        // Legacy blocks had no separator marker and normalized the final newline.
         let before = existing[..start_idx].trim_end();
         let after = existing[end_idx..].trim_start();
         let cleaned = match (before.is_empty(), after.is_empty()) {
@@ -153,7 +239,7 @@ fn ensure_trailing_newline(mut s: String) -> String {
 pub fn render_managed_skill_bundle(binding_id: &str, scenes: &[String], body: &str) -> String {
     let scenes_csv = scenes.join(", ");
     format!(
-        "---\nname: pcontext-core\ndescription: \"PContext managed personal context for binding '{binding_id}' (scenes: {scenes_csv})\"\nmanaged_by: pcontext\n---\n\n{}\n",
+        "---\nname: pcontext-core\ndescription: \"PContext managed personal context for binding '{binding_id}' (scenes: {scenes_csv})\"\nmanaged_by: pcontext\nscenes: [{scenes_csv}]\n---\n\n{}\n",
         body.trim()
     )
 }
@@ -205,6 +291,42 @@ pub fn upsert_json_mcp(
         JsonValue::Object(entry),
     );
 
+    Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
+}
+
+pub fn upsert_opencode_mcp(
+    existing: Option<&str>,
+    segments: &[String],
+    command: &str,
+    args: &[String],
+) -> Result<String> {
+    let rendered = upsert_json_mcp(existing, segments, command, args, false)?;
+    let mut root: JsonValue = serde_json::from_str(&rendered)?;
+    let mut leaf = &mut root;
+    for key in segments {
+        leaf = &mut leaf[key];
+    }
+    let argv: Vec<_> = std::iter::once(command)
+        .chain(args.iter().map(String::as_str))
+        .collect();
+    *leaf = serde_json::json!({"type":"local","command":argv,"enabled":true});
+    Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
+}
+
+pub fn upsert_copilot_mcp(
+    existing: Option<&str>,
+    segments: &[String],
+    command: &str,
+    args: &[String],
+) -> Result<String> {
+    let rendered = upsert_json_mcp(existing, segments, command, args, false)?;
+    let mut root: JsonValue = serde_json::from_str(&rendered)?;
+    let mut leaf = &mut root;
+    for key in segments {
+        leaf = &mut leaf[key];
+    }
+    leaf["type"] = serde_json::json!("local");
+    leaf["tools"] = serde_json::json!(["*"]);
     Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
 }
 
@@ -398,6 +520,11 @@ pub fn is_managed_skill_link(link_path: &Path, pcontext_skills_root: &Path) -> b
     let canonical_root = pcontext_skills_root
         .canonicalize()
         .unwrap_or_else(|_| pcontext_skills_root.to_path_buf());
+    let target = if target.is_relative() {
+        link_path.parent().unwrap_or(Path::new(".")).join(target)
+    } else {
+        target
+    };
     let resolved_target = target.canonicalize().unwrap_or(target);
     resolved_target.starts_with(&canonical_root)
         || resolved_target.starts_with(pcontext_skills_root)
@@ -462,55 +589,140 @@ pub fn apply_skill_symlinks(
     desired: &[SkillMeta],
     pcontext_skills_root: &Path,
 ) -> Result<SkillSyncOutcome> {
-    fs::create_dir_all(skills_dir)?;
-    let plan = inspect_skill_sync(skills_dir, desired, pcontext_skills_root);
-    let mut outcome = SkillSyncOutcome::default();
-
-    for (name, path) in plan.stale {
-        fs::remove_file(&path)?;
-        outcome.stale_removed.push(name);
-    }
-
-    for (name, _) in plan.conflicts {
-        outcome.skipped_conflicts.push(name);
-    }
-
-    for (name, link_path, target) in plan.to_link {
-        if fs::symlink_metadata(&link_path).is_ok() {
-            fs::remove_file(&link_path)?;
-        }
-        create_dir_symlink(&target, &link_path)?;
-        outcome.linked.push(name);
-    }
-
-    Ok(outcome)
+    sync_skill_links(Some(skills_dir), desired, pcontext_skills_root, |_| Ok(()))
 }
 
 pub fn remove_all_managed_skill_links(
     skills_dir: &Path,
     pcontext_skills_root: &Path,
 ) -> Result<Vec<String>> {
-    let mut removed = Vec::new();
-    let Ok(entries) = fs::read_dir(skills_dir) else {
-        return Ok(removed);
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if is_managed_skill_link(&path, pcontext_skills_root) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            fs::remove_file(&path)?;
-            removed.push(name);
+    Ok(apply_skill_symlinks(skills_dir, &[], pcontext_skills_root)?.stale_removed)
+}
+
+enum LinkUndo {
+    Added(PathBuf, PathBuf),
+    Removed(PathBuf, PathBuf, Option<PathBuf>),
+}
+
+impl LinkUndo {
+    fn revert(self) -> Result<()> {
+        match self {
+            Self::Added(path, target) => {
+                // If a user replaced it meanwhile, leave the new file alone.
+                if fs::read_link(&path).ok() == Some(target) {
+                    remove_dir_link(&path)?;
+                }
+            }
+            Self::Removed(path, target, backup) => {
+                if let Some(original) = backup {
+                    if path.is_symlink() || !path.is_dir() || original.try_exists()? {
+                        return Err(AdapterError::InvalidConfig(
+                            "skill".into(),
+                            format!("Cannot safely restore link at {}", path.display()),
+                        ));
+                    }
+                    fs::rename(&path, &original)?;
+                    if let Err(e) = create_dir_symlink(&target, &path) {
+                        fs::rename(&original, &path)?;
+                        return Err(e.into());
+                    }
+                } else {
+                    create_dir_symlink(&target, &path)?;
+                }
+            }
         }
+        Ok(())
     }
-    Ok(removed)
+}
+
+/// The commit callback publishes the binding. If a later link or the binding fails,
+/// undo every earlier link operation, including a temporarily restored source directory.
+pub(crate) fn sync_skill_links(
+    skills_dir: Option<&Path>,
+    desired: &[SkillMeta],
+    root: &Path,
+    commit: impl FnOnce(&SkillSyncOutcome) -> Result<()>,
+) -> Result<SkillSyncOutcome> {
+    let mut outcome = SkillSyncOutcome::default();
+    let Some(dir) = skills_dir else {
+        commit(&outcome)?;
+        return Ok(outcome);
+    };
+    if !desired.is_empty() {
+        fs::create_dir_all(dir)?;
+    }
+    if dir.try_exists()? {
+        fs::read_dir(dir)?;
+    }
+    let plan = inspect_skill_sync(dir, desired, root);
+    let mut undo = Vec::new();
+    let result = (|| {
+        for (name, path) in plan.stale {
+            let old = fs::read_link(&path)?;
+            let backup = crate::skills_radar::original_path(root, &path)?;
+            let restored = crate::skills_radar::unlink_or_restore(root, &path)?;
+            undo.push(LinkUndo::Removed(path, old, restored.then_some(backup)));
+            outcome.stale_removed.push(name);
+        }
+        outcome
+            .skipped_conflicts
+            .extend(plan.conflicts.into_iter().map(|(name, _)| name));
+        for (name, path, dir) in plan.to_link {
+            let target = dir.canonicalize()?;
+            if fs::symlink_metadata(&path).is_ok() {
+                if !is_managed_skill_link(&path, root) {
+                    outcome.skipped_conflicts.push(name);
+                    continue;
+                }
+                if path.canonicalize().is_ok_and(|current| current == target) {
+                    outcome.linked.push(name);
+                    continue;
+                }
+                let old = fs::read_link(&path)?;
+                remove_dir_link(&path)?;
+                undo.push(LinkUndo::Removed(path.clone(), old, None));
+            }
+            create_dir_symlink(&target, &path)?;
+            undo.push(LinkUndo::Added(path, target));
+            outcome.linked.push(name);
+        }
+        commit(&outcome)
+    })();
+    if let Err(error) = result {
+        let mut problems = vec![];
+        for action in undo.into_iter().rev() {
+            if let Err(e) = action.revert() {
+                problems.push(e.to_string());
+            }
+        }
+        if !problems.is_empty() {
+            return Err(AdapterError::InvalidConfig(
+                "skill".into(),
+                format!("{error}. Rollback issues: {}", problems.join(", ")),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(outcome)
+}
+
+pub(crate) fn remove_dir_link(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        fs::remove_dir(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::remove_file(path)
+    }
 }
 
 #[cfg(unix)]
-fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
 
 #[cfg(windows)]
-fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(target, link)
 }

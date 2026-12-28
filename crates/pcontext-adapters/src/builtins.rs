@@ -85,7 +85,7 @@ pub fn antigravity_spec() -> AdapterSpec {
             dir: "~/.gemini/config/skills".to_string(),
         }),
         mcp: Some(McpConfigSpec {
-            path: "~/.gemini/antigravity/mcp_config.json".to_string(),
+            path: "~/.gemini/config/mcp_config.json".to_string(),
             format: ConfigFormat::Json,
             key_path: "mcpServers.pcontext".to_string(),
             include_transport_field: false,
@@ -118,7 +118,7 @@ pub fn dsh_spec() -> AdapterSpec {
         mcp: Some(McpConfigSpec {
             path: "~/.dsh/cordis.patch.yml".to_string(),
             format: ConfigFormat::Yaml,
-            key_path: "mcp.servers.pcontext".to_string(),
+            key_path: crate::dsh::KEY.to_string(),
             include_transport_field: true,
         }),
         harvest: Some(HarvestSpec {
@@ -131,15 +131,35 @@ pub fn dsh_spec() -> AdapterSpec {
 
 /// One-click declarative adapter presets for popular AI coding harnesses beyond Tier-1 built-ins.
 pub fn harness_templates() -> Vec<AdapterSpec> {
+    harness_templates_for_home(
+        dirs::home_dir()
+            .as_deref()
+            .unwrap_or(std::path::Path::new(".")),
+    )
+}
+
+pub fn harness_templates_for_home(home: &std::path::Path) -> Vec<AdapterSpec> {
+    const SHARED: &str = "~/.cline/data/settings/cline_mcp_settings.json";
+    let legacy = if cfg!(target_os = "macos") {
+        "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+    } else if cfg!(windows) {
+        "~/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+    } else {
+        "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+    };
+    let exists = |s: &str| crate::surgical::expand_home(s, home).is_file();
+    let cline_path = if !exists(SHARED) && exists(legacy) {
+        legacy
+    } else {
+        SHARED
+    };
     vec![
         AdapterSpec {
             id: "cursor".to_string(),
             display_name: "Cursor".to_string(),
             detect_paths: vec!["~/.cursor".to_string()],
-            instructions: Some(InstructionsSpec {
-                path: "~/.cursor/AGENTS.md".to_string(),
-                mode: InstructionMode::ManagedFence,
-            }),
+            // Cursor reads AGENTS.md at project scope. Global user rules live in its settings.
+            instructions: None,
             skills: Some(SkillsSpec {
                 dir: "~/.cursor/skills".to_string(),
             }),
@@ -192,16 +212,16 @@ pub fn harness_templates() -> Vec<AdapterSpec> {
         AdapterSpec {
             id: "cline".to_string(),
             display_name: "Cline".to_string(),
-            detect_paths: vec!["~/.cline".to_string()],
+            detect_paths: vec!["~/.cline".to_string(), cline_path.to_string()],
             instructions: Some(InstructionsSpec {
-                path: "~/.cline/AGENTS.md".to_string(),
+                path: "~/.cline/rules/pcontext.md".to_string(),
                 mode: InstructionMode::ManagedFence,
             }),
             skills: Some(SkillsSpec {
                 dir: "~/.cline/skills".to_string(),
             }),
             mcp: Some(McpConfigSpec {
-                path: "~/.cline/mcp_settings.json".to_string(),
+                path: cline_path.to_string(),
                 format: ConfigFormat::Json,
                 key_path: "mcpServers.pcontext".to_string(),
                 include_transport_field: false,
@@ -210,7 +230,7 @@ pub fn harness_templates() -> Vec<AdapterSpec> {
         },
         AdapterSpec {
             id: "copilot".to_string(),
-            display_name: "GitHub Copilot".to_string(),
+            display_name: "GitHub Copilot CLI".to_string(),
             detect_paths: vec!["~/.copilot".to_string()],
             instructions: Some(InstructionsSpec {
                 path: "~/.copilot/copilot-instructions.md".to_string(),

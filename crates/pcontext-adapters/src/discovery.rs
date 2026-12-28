@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use pcontext_core::{
-    estimate_tokens, slugify, CandidateStatus, ContextKind, InboxCandidate, PContextStore, Priority,
+    estimate_tokens, CandidateStatus, ContextKind, InboxCandidate, PContextStore, Priority,
 };
 use pcontext_vault::scrub_secrets;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,7 @@ pub struct InspectedAgentFile {
     pub display_path: String,
     pub exists: bool,
     pub user_content: String,
+    pub read_only: bool,
     pub managed_block: Option<String>,
     pub managed_scenes: Vec<String>,
     pub raw_content: String,
@@ -153,7 +154,7 @@ pub fn scan_agent_files(
 
         for entry in walker.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !entry.file_type().is_file() {
                 continue;
             }
             let Some((harness, kind)) = classify_agent_filename(path) else {
@@ -203,6 +204,13 @@ pub fn validate_agent_file_path(
         raw_path.to_path_buf()
     };
 
+    if expanded.is_symlink() {
+        return Err(AdapterError::InvalidConfig(
+            "agent-file".into(),
+            "Open the original instruction file, not a link".into(),
+        ));
+    }
+
     if expanded
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -236,16 +244,16 @@ pub fn validate_agent_file_path(
         ));
     }
 
-    let canonical_parent = expanded
-        .parent()
-        .and_then(|p| p.canonicalize().ok())
-        .or_else(|| expanded.parent().map(Path::to_path_buf));
-
+    // Resolve the closest existing parent even when creating a new .cursor/rules directory.
+    let ancestor = expanded
+        .ancestors()
+        .skip(1)
+        .find(|p| p.exists() || p.is_symlink())
+        .and_then(|p| p.canonicalize().ok());
     for raw_root in workspace_roots {
         let root = expand_home(raw_root, home_dir);
-        let canon_root = root.canonicalize().unwrap_or(root);
-        if let Some(ref parent) = canonical_parent {
-            if parent.starts_with(&canon_root) {
+        if let (Ok(canon_root), Some(parent)) = (root.canonicalize(), ancestor.as_ref()) {
+            if parent.starts_with(&canon_root) && root.is_dir() {
                 return Ok(expanded);
             }
         }
@@ -268,17 +276,14 @@ pub fn inspect_agent_file(
     backups_root: &Path,
 ) -> Result<InspectedAgentFile> {
     let exists = path.is_file();
-    let raw_content = if exists {
-        fs::read_to_string(path)?
-    } else {
-        String::new()
-    };
+    let raw_content = crate::surgical::read_optional(path)?.unwrap_or_default();
     let (user_content, managed_block, managed_scenes) = split_user_and_managed(&raw_content);
     let duplicate_lines = match managed_block.as_deref() {
         Some(block) => find_duplicate_lines(&user_content, block),
         None => Vec::new(),
     };
     let estimated_tokens = estimate_tokens(&raw_content);
+    import_legacy_snapshots(path, home_dir, backups_root)?;
     let backups = list_file_backups(path, backups_root);
 
     Ok(InspectedAgentFile {
@@ -286,6 +291,7 @@ pub fn inspect_agent_file(
         display_path: shorten_home(path, home_dir),
         exists,
         user_content,
+        read_only: crate::surgical::managed_bundle_scenes(&raw_content).is_some(),
         managed_block,
         managed_scenes,
         raw_content,
@@ -431,7 +437,14 @@ pub fn save_agent_file_safely(
         fs::create_dir_all(parent)?;
     }
 
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = crate::surgical::read_optional(path)?.unwrap_or_default();
+    if crate::surgical::managed_bundle_scenes(&existing).is_some() {
+        return Err(AdapterError::InvalidConfig(
+            "agent-file".into(),
+            "This entire file is managed by PContext. Edit its source scenes instead.".into(),
+        ));
+    }
+    crate::surgical::check_fence(&existing)?;
     let (_, managed_block, _) = split_user_and_managed(&existing);
     let final_raw = if preserve_managed {
         stitch_user_and_managed(new_user_content, managed_block.as_deref())
@@ -439,22 +452,70 @@ pub fn save_agent_file_safely(
         new_user_content.to_string()
     };
 
+    crate::surgical::check_fence(&final_raw)?;
+    if final_raw == existing {
+        return Ok((None, final_raw));
+    }
     let key = backup_bucket_key(path);
     let backup = backup_file(path, backups_root, &key)?;
-    fs::write(path, &final_raw)?;
+    pcontext_core::files::write_atomic(path, &final_raw)?;
     Ok((backup, final_raw))
+}
+
+/// Older releases placed instructions beside unrelated MCP configs. Only import exact
+/// built-in paths and filenames, never another project's AGENTS.md or a config file.
+fn import_legacy_snapshots(path: &Path, home: &Path, backups: &Path) -> Result<()> {
+    for spec in crate::builtins::builtin_specs() {
+        if !spec
+            .instructions
+            .is_some_and(|i| expand_home(&i.path, home) == path)
+        {
+            continue;
+        }
+        let Some(file) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(backups.join(spec.id)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(&format!("{file}."))
+                || !name.ends_with(".bak")
+                || !entry.file_type()?.is_file()
+            {
+                continue;
+            }
+            let bucket = backups.join(backup_bucket_key(path));
+            fs::create_dir_all(&bucket)?;
+            let dst = bucket.join(&name);
+            if !dst.try_exists()? {
+                match fs::hard_link(entry.path(), dst) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// List backup snapshots saved for a specific agent file (most recent first).
 pub fn list_file_backups(path: &Path, backups_root: &Path) -> Vec<BackupSnapshot> {
-    let bucket = backups_root.join(backup_bucket_key(path));
-    let Ok(entries) = fs::read_dir(&bucket) else {
-        return Vec::new();
-    };
+    let mut buckets = vec![backup_bucket_key(path)];
+    let legacy = legacy_bucket_key(path);
+    if legacy != buckets[0] {
+        buckets.push(legacy);
+    }
+    let entries = buckets
+        .into_iter()
+        .filter_map(|key| fs::read_dir(backups_root.join(key)).ok())
+        .flatten();
     let mut list = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if !p.is_file() {
+        if p.is_symlink() || !p.is_file() {
             continue;
         }
         let Ok(meta) = fs::metadata(&p) else {
@@ -494,16 +555,25 @@ pub fn restore_file_backup(
         ));
     }
     let key = backup_bucket_key(target_path);
-    let src = backups_root.join(&key).join(backup_filename);
-    if !src.is_file() {
+    let mut src = backups_root.join(&key).join(backup_filename);
+    if !src.try_exists()? {
+        src = backups_root
+            .join(legacy_bucket_key(target_path))
+            .join(backup_filename);
+    }
+    if src.is_symlink() || !src.is_file() {
         return Err(AdapterError::InvalidConfig(
             "backup".into(),
             format!("backup snapshot '{backup_filename}' not found"),
         ));
     }
     let restored = fs::read_to_string(&src)?;
+    crate::surgical::check_fence(&restored)?;
     let pre_restore_backup = backup_file(target_path, backups_root, &key)?;
-    fs::write(target_path, restored)?;
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    pcontext_core::files::write_atomic(target_path, restored)?;
     Ok(pre_restore_backup)
 }
 
@@ -537,15 +607,15 @@ pub fn absorb_agent_file(
         target_scenes.to_vec()
     };
 
-    let sections = parse_markdown_sections(&scrubbed.scrubbed_text);
-
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    for item in store.list_context_items(None)? {
-        seen_ids.insert(item.id);
-    }
-    for cand in store.list_inbox(false)? {
-        seen_ids.insert(cand.id);
-    }
+    store.validate_scenes(&scenes)?;
+    let clean_lines = scrubbed
+        .scrubbed_text
+        .lines()
+        .filter(|l| !l.contains("<REDACTED:"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sections = parse_markdown_sections(&clean_lines);
+    let mut seen = pcontext_core::review::Seen::load(store)?;
 
     let source_label = path
         .file_name()
@@ -556,20 +626,8 @@ pub fn absorb_agent_file(
     let mut duplicates_skipped = 0usize;
 
     for (title, body) in sections {
-        let slug = slugify(&title);
-        let mut id = format!("abs-{slug}");
-        if id.len() > 60 {
-            id.truncate(60);
-            while id.ends_with('-') {
-                id.pop();
-            }
-        }
-        if !seen_ids.insert(id.clone()) {
-            duplicates_skipped += 1;
-            continue;
-        }
-        let cand = InboxCandidate {
-            id: id.clone(),
+        let mut cand = InboxCandidate {
+            id: pcontext_core::review::candidate_id("abs", &title),
             kind: ContextKind::Methodology,
             title,
             body,
@@ -581,9 +639,14 @@ pub fn absorb_agent_file(
             skill_name: None,
             is_vault_hint: false,
         };
+        if !seen.reserve(&mut cand) {
+            duplicates_skipped += 1;
+            continue;
+        }
         store.add_inbox_candidate(&cand)?;
         if auto_approve {
-            let _ = store.approve_inbox_candidate(&id, None)?;
+            store.approve_inbox_candidate(&cand.id, None)?;
+            cand.status = CandidateStatus::Approved;
         }
         created.push(cand);
     }
@@ -764,7 +827,13 @@ fn build_discovered_entry(
 }
 
 fn shorten_home(path: &Path, home_dir: &Path) -> String {
-    if let Ok(rel) = path.strip_prefix(home_dir) {
+    if let Ok(rel) = path.strip_prefix(home_dir).or_else(|_| {
+        path.strip_prefix(
+            home_dir
+                .canonicalize()
+                .unwrap_or_else(|_| home_dir.to_path_buf()),
+        )
+    }) {
         format!("~/{}", rel.display())
     } else {
         path.display().to_string()
@@ -781,7 +850,16 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn backup_bucket_key(path: &Path) -> String {
+pub(crate) fn backup_bucket_key(path: &Path) -> String {
+    let normalized = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(p, name)| p.join(name));
+    legacy_bucket_key(normalized.as_deref().unwrap_or(path))
+}
+
+fn legacy_bucket_key(path: &Path) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in path.to_string_lossy().as_bytes() {
         hash ^= u64::from(*b);

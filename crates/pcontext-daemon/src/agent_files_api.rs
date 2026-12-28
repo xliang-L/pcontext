@@ -6,10 +6,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use pcontext_adapters::surgical::stitch_user_and_managed;
 use pcontext_adapters::{
-    absorb_agent_file, adopt_external_skills_with_options, compute_unified_diff,
-    deduplicate_user_vs_managed, inspect_agent_file, restore_file_backup, save_agent_file_safely,
-    scan_agent_files, scan_external_skills, starter_agent_template, validate_agent_file_path,
-    AdapterRegistry,
+    absorb_agent_file, compute_unified_diff, deduplicate_user_vs_managed, inspect_agent_file,
+    restore_file_backup, save_agent_file_safely, scan_agent_files, scan_external_skills,
+    starter_agent_template, validate_agent_file_path, AdapterRegistry,
 };
 use pcontext_core::{compile_for_binding, resolve_scenes, SearchIndex};
 use serde::Deserialize;
@@ -39,6 +38,7 @@ pub async fn list_agent_files(
     let files = scan_agent_files(&registry, &state.home_dir, &cfg.workspace_roots);
     Ok(Json(json!({
         "workspace_roots": cfg.workspace_roots,
+        "projects": cfg.projects,
         "files": files,
     })))
 }
@@ -64,7 +64,9 @@ pub async fn inspect_file(
 
     let inspected = inspect_agent_file(&validated, &state.home_dir, &state.store.backups_dir())
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "file": inspected })))
+    let full_path = validated.canonicalize().unwrap_or(validated);
+    let project = cfg.projects.iter().find(|p| p.path == full_path);
+    Ok(Json(json!({ "file": inspected, "project":project })))
 }
 
 #[derive(Deserialize)]
@@ -134,6 +136,7 @@ pub async fn diff_file(
 #[derive(Deserialize)]
 pub struct SaveFileReq {
     pub path: String,
+    pub expected_raw: Option<String>,
     pub user_content: String,
     #[serde(default = "default_true")]
     pub preserve_managed: bool,
@@ -153,6 +156,22 @@ pub async fn save_file(
     )
     .map_err(|e| err(StatusCode::FORBIDDEN, e.to_string()))?;
 
+    let _guard = state
+        .store
+        .lock("projection")
+        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    let current = pcontext_adapters::surgical::read_optional(&validated)
+        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?
+        .unwrap_or_default();
+    if req.expected_raw.as_ref().is_some_and(|s| s != &current) {
+        return Err(err(StatusCode::CONFLICT,"File changed on disk. Reload it before saving. / 文件已在外部更改，请重新载入后再保存。"));
+    }
+    if pcontext_adapters::surgical::managed_bundle_scenes(&current).is_some() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "Managed skill bundle is read-only / 托管技能包只读",
+        ));
+    }
     let (backup, _) = save_agent_file_safely(
         &validated,
         &req.user_content,
@@ -174,6 +193,7 @@ pub async fn save_file(
 #[derive(Deserialize)]
 pub struct RestoreReq {
     pub path: String,
+    pub expected_raw: Option<String>,
     pub backup_filename: String,
 }
 
@@ -191,6 +211,19 @@ pub async fn restore_file(
     )
     .map_err(|e| err(StatusCode::FORBIDDEN, e.to_string()))?;
 
+    let _guard = state
+        .store
+        .lock("projection")
+        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?;
+    let current = pcontext_adapters::surgical::read_optional(&validated)
+        .map_err(|e| err(StatusCode::CONFLICT, e.to_string()))?
+        .unwrap_or_default();
+    if req.expected_raw.is_some_and(|raw| raw != current) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "文件已在外部修改，请重新载入后再恢复。 / File changed. Reload before restoring.",
+        ));
+    }
     let pre_backup =
         restore_file_backup(&validated, &req.backup_filename, &state.store.backups_dir())
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -198,6 +231,7 @@ pub async fn restore_file(
     let inspected = inspect_agent_file(&validated, &state.home_dir, &state.store.backups_dir())
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    state.emit(DaemonEvent::ContextChanged);
     Ok(Json(json!({
         "restored": true,
         "pre_restore_backup": pre_backup,
@@ -268,6 +302,8 @@ pub struct AdoptReq {
     pub selections: Vec<AdoptSelection>,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub take_over: bool,
 }
 
 pub async fn adopt_skills(
@@ -280,15 +316,16 @@ pub async fn adopt_skills(
         .into_iter()
         .map(|s| (PathBuf::from(s.source_dir), s.scenes))
         .collect();
-    let report = adopt_external_skills_with_options(
+    let report = pcontext_adapters::adopt_skills(
         &state.store,
         &registry,
         &state.home_dir,
         &pairs,
         req.overwrite,
+        req.take_over,
     )
     .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    if !report.adopted.is_empty() {
+    if !report.adopted.is_empty() || !report.linked.is_empty() {
         maybe_auto_reproject(&state);
     }
     Ok(Json(json!({ "report": report })))
@@ -300,16 +337,21 @@ pub async fn adopt_skills(
 pub struct RouteCheckReq {
     pub harness: String,
     pub query: String,
+    pub(crate) draft: Option<crate::routes::AttachReq>,
 }
 
 pub async fn route_check(
     State(state): State<AppState>,
     Json(req): Json<RouteCheckReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let binding = state
-        .store
-        .get_binding(&req.harness)
-        .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let binding = if let Some(draft) = req.draft.as_ref() {
+        crate::routes::build_merged_binding(&state.store, &req.harness, draft)
+    } else {
+        state
+            .store
+            .get_binding(&req.harness)
+            .map_err(|e| err(StatusCode::NOT_FOUND, e.to_string()))?
+    };
     let resolved_scenes = resolve_scenes(&state.store, &binding.scenes)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let compiled = compile_for_binding(&state.store, &binding)
@@ -348,6 +390,7 @@ pub async fn route_check(
 
     Ok(Json(json!({
         "harness": binding.harness,
+        "draft":req.draft.is_some(),
         "resolved_scenes": resolved_scenes,
         "vault_policy": binding.vault.policy.to_string(),
         "token_budget": {
@@ -359,4 +402,31 @@ pub async fn route_check(
         "matched_items": hits,
         "mounted_skills": matching_skills,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct ProjectReq {
+    pub action: pcontext_adapters::projects::ProjectAction,
+    #[serde(flatten)]
+    pub project: pcontext_core::ProjectBinding,
+    pub expected_raw: Option<String>,
+}
+
+pub async fn project_file(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let registry = load_registry(&state)?;
+    let report = pcontext_adapters::projects::project(
+        &state.store,
+        &registry,
+        req.project,
+        req.action,
+        req.expected_raw.as_deref(),
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if req.action != pcontext_adapters::projects::ProjectAction::Preview {
+        state.emit(DaemonEvent::ContextChanged);
+    }
+    Ok(Json(json!({"report":report})))
 }

@@ -1,6 +1,9 @@
 pub mod builtins;
 pub mod discovery;
+mod dsh;
 pub mod error;
+mod mcp_config;
+pub mod projects;
 pub mod registry;
 pub mod skills_radar;
 pub mod surgical;
@@ -16,8 +19,8 @@ pub use discovery::{
 pub use error::{AdapterError, Result};
 pub use registry::AdapterRegistry;
 pub use skills_radar::{
-    adopt_external_skills, adopt_external_skills_with_options, scan_external_skills,
-    AdoptSkillsReport, DiscoveredExternalSkill,
+    adopt_external_skills, adopt_external_skills_with_options, adopt_skills, release_skill,
+    scan_external_skills, AdoptSkillsReport, DiscoveredExternalSkill,
 };
 pub use types::{
     AdapterSource, AdapterSpec, AttachPlan, AttachReport, ConfigFormat, DetachReport,
@@ -107,7 +110,7 @@ mod tests {
 
         fs::create_dir_all(home.join(".gemini/antigravity")).unwrap();
         fs::create_dir_all(home.join(".dsh")).unwrap();
-        fs::write(home.join(".dsh/cordis.patch.yml"), "profile: web\n").unwrap();
+        fs::write(home.join(".dsh/cordis.patch.yml"), "# profile: web\n[]\n").unwrap();
 
         let registry =
             AdapterRegistry::load(&store, home.to_path_buf(), "/usr/local/bin/pcontext".into())
@@ -148,7 +151,7 @@ mod tests {
         let c_agy = compile_for_binding(&store, &b_agy).unwrap();
         let r_agy = registry.attach(&store, &b_agy, &c_agy).unwrap();
         assert_eq!(r_agy.skills_linked, vec!["cargo-audit"]);
-        assert!(home.join(".gemini/antigravity/mcp_config.json").is_file());
+        assert!(home.join(".gemini/config/mcp_config.json").is_file());
 
         // 4. Attach DeepSeek Harness (life-admin -> gets kyc-helper, NOT cargo-audit; YAML has transport: stdio)
         let b_dsh = HarnessBinding::new("dsh", vec!["life-admin".into()], VaultAccess::AskEachTime);

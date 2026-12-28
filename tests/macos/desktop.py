@@ -1,0 +1,135 @@
+"""Launch packaged PContext in a private profile and interact only with its PID."""
+import contextlib
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+
+@contextlib.contextmanager
+def running(command, env, cwd):
+    child = subprocess.Popen(command, env=env, cwd=cwd, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+
+def ready(child, condition, timeout=12):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assert child.poll() is None, 'Test process exited unexpectedly'
+        if condition():
+            return
+        time.sleep(0.1)
+    raise TimeoutError('Desktop service did not become ready')
+
+
+def verify(package, home, shared, helper, output):
+    cli = package / 'pcontext'
+    desktop = package / 'PContext.app/Contents/MacOS/pcontext-desktop'
+    assert cli.is_file() and desktop.is_file()
+    store = home / '.pcontext'
+    env = {'HOME': str(home), 'CFFIXED_USER_HOME': str(home), 'PCONTEXT_HOME': str(store),
+           'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'TMPDIR': str(home) + '/'}
+
+    def run(*args):
+        return subprocess.run([cli, *args], cwd=home, capture_output=True, env=env,
+                              timeout=12, text=True, check=True).stdout
+
+    run('init')
+    config = store / 'pcontext.toml'
+    (home / '.codex').mkdir()
+    state = store / 'runtime/daemon.json'
+    with contextlib.ExitStack() as stack:
+        # Neither case uses an existing port or touches the system PContext home.
+        occupied = stack.enter_context(socket.socket())
+        occupied.bind(('127.0.0.1', 0))
+        occupied.listen(1)
+        occupied.setblocking(False)
+        port = occupied.getsockname()[1]
+        config.write_text(config.read_text().replace('daemon_port = 4720', f'daemon_port = {port}'))
+        if shared:
+            server = stack.enter_context(running([cli, 'daemon', '--port', '0'], env, home))
+            ready(server, lambda: state.exists())
+            initial = json.loads(state.read_text())
+        app = stack.enter_context(running([desktop], env, home))
+        ready(app, lambda: state.exists())
+        current = json.loads(state.read_text())
+        if shared:
+            assert current == initial, 'Desktop must reuse the CLI service'
+        assert int(current['addr'].rsplit(':', 1)[1]) != port
+        base = 'http://' + current['addr']
+        # WebKit consumes its launch ticket before rendering the first authenticated view.
+        time.sleep(2.3)
+        tickets = store / 'runtime' / current['instance']
+        ready(app, lambda: not any(tickets.iterdir()))
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        ticket = run('web', '--no-open').strip().split()[-1]
+        assert ticket.startswith(base + '/auth?ticket=')
+        with client.open(ticket, timeout=5) as response:
+            assert b'.wasm' in response.read()
+
+        def request(path, body=None):
+            req = urllib.request.Request(base + '/api/' + path,
+                data=None if body is None else json.dumps(body).encode(),
+                headers={'Content-Type': 'application/json'})
+            with client.open(req, timeout=6) as response:
+                return json.load(response)
+
+        assert request('overview')['home'] == str(store)
+        report = request('harnesses/codex/attach', {'scenes': ['coding'], 'vault': 'deny'})['report']
+        target = home / '.codex/config.toml'
+        assert report['mcp_config_path'] == str(target)
+        expected = cli if shared else desktop
+        assert str(expected) in target.read_text()
+        check = json.loads(run('--json', 'mcp', 'test', '--binding', 'codex'))
+        assert check['ok'] and check['scope']['daemon_url'] == base
+        assert check['configured_executable'] == str(expected)
+        response = subprocess.run([desktop, '--home', store, 'mcp', '--binding', 'codex'],
+            input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', env=env, cwd=home,
+            capture_output=True, text=True, timeout=10, check=True)
+        tools = json.loads(response.stdout)['result']['tools']
+        assert sorted(t['name'] for t in tools) == sorted(check['tools'])
+        label = 'shared' if shared else 'standalone'
+        shot = str(output / f'desktop-{label}.png') if output else '-'
+        subprocess.run([helper, str(app.pid), shot, label], timeout=12, check=True)
+        try:
+            conn, _ = occupied.accept()
+        except BlockingIOError:
+            pass
+        else:
+            conn.close()
+            raise AssertionError('Another service received a request')
+        print('OK', label, 'app profile, authenticated console, correct executable and',
+              len(tools), 'MCP tools', flush=True)
+
+
+if __name__ == '__main__':
+    assert sys.platform == 'darwin'
+    folder = Path(sys.argv[1]).resolve(strict=True)
+    out = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
+    if out:
+        out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='pcontext-app-') as temporary:
+        root = Path(temporary).resolve()
+        binary = root / 'window'
+        subprocess.run(['swiftc', Path(__file__).with_name('Window.swift'), '-o', binary], check=True)
+        for mode in (False, True):
+            profile = root / ('shared' if mode else 'standalone')
+            profile.mkdir()
+            verify(folder, profile, mode, binary, out)

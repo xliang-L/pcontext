@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use pcontext_core::{
-    resolve_scenes, slugify, CandidateStatus, ContextKind, HarnessBinding, InboxCandidate,
-    PContextStore, Priority, SearchIndex, VaultAccess, WritePolicy,
+    resolve_scenes, CandidateStatus, ContextKind, HarnessBinding, InboxCandidate, PContextStore,
+    Priority, SearchIndex, VaultAccess, WritePolicy,
 };
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -62,13 +62,18 @@ pub struct McpServer {
     binding: HarnessBinding,
     resolved_scenes: Vec<String>,
     daemon_base_url: String,
+    follow_daemon: bool,
+    persisted: bool,
 }
 
 impl McpServer {
     pub fn new(store: PContextStore, binding_name: &str) -> Result<Self> {
         let binding = store.get_binding(binding_name)?;
         let daemon_base_url = resolve_daemon_url(&store);
-        Self::from_binding_with_daemon(store, binding, daemon_base_url)
+        let mut server = Self::from_binding_with_daemon(store, binding, daemon_base_url)?;
+        server.follow_daemon = true;
+        server.persisted = true;
+        Ok(server)
     }
 
     pub fn from_binding(store: PContextStore, binding: HarnessBinding) -> Result<Self> {
@@ -81,12 +86,15 @@ impl McpServer {
         binding: HarnessBinding,
         daemon_base_url: String,
     ) -> Result<Self> {
+        let persisted = store.get_binding(&binding.harness).is_ok();
         let resolved_scenes = resolve_scenes(&store, &binding.scenes)?;
         Ok(Self {
             store,
             binding,
             resolved_scenes,
-            daemon_base_url,
+            daemon_base_url: loopback_daemon_url(&daemon_base_url).unwrap_or_default(),
+            follow_daemon: false,
+            persisted,
         })
     }
 
@@ -129,12 +137,24 @@ impl McpServer {
 
     /// Hot-reload the harness binding & resolved scenes from disk so live MCP sessions pick up
     /// scene or vault-policy updates made in the Web UI / CLI without restarting the harness.
-    fn refresh_binding(&mut self) {
-        if let Ok(latest) = self.store.get_binding(&self.binding.harness) {
-            if let Ok(resolved) = resolve_scenes(&self.store, &latest.scenes) {
+    fn refresh_binding(&mut self) -> bool {
+        if self.follow_daemon {
+            self.daemon_base_url = resolve_daemon_url(&self.store);
+        }
+        match self.store.get_binding(&self.binding.harness) {
+            Ok(latest) if latest.enabled && latest.projection.mcp => {
+                let Ok(scenes) = resolve_scenes(&self.store, &latest.scenes) else {
+                    return false;
+                };
+                self.persisted = true;
                 self.binding = latest;
-                self.resolved_scenes = resolved;
+                self.resolved_scenes = scenes;
+                true
             }
+            Err(pcontext_core::CoreError::BindingNotFound(_)) if !self.persisted => {
+                self.binding.enabled && self.binding.projection.mcp
+            }
+            _ => false,
         }
     }
 
@@ -161,11 +181,18 @@ impl McpServer {
             }
             "ping" => ok_response(id, json!({})),
             "tools/list" => {
-                self.refresh_binding();
+                if !self.refresh_binding() {
+                    return ok_response(id, json!({"tools":[]}));
+                }
                 ok_response(id, json!({ "tools": self.tool_definitions() }))
             }
             "tools/call" => {
-                self.refresh_binding();
+                if !self.refresh_binding() {
+                    return ok_response(
+                        id,
+                        json!({"isError":true,"content":[{"type":"text","text":"Binding detached, disabled or invalid. Reattach PContext to continue."}]}),
+                    );
+                }
                 let name = params
                     .get("name")
                     .and_then(Value::as_str)
@@ -329,7 +356,7 @@ impl McpServer {
                 "mounted_scenes": self.resolved_scenes,
                 "write_policy": self.binding.write_policy,
                 "vault_policy": self.binding.vault.policy.to_string(),
-                "daemon_url": self.daemon_base_url,
+                "daemon_url": (!self.daemon_base_url.is_empty()).then_some(&self.daemon_base_url),
             })),
             "pcontext_search" => {
                 let query = args
@@ -466,9 +493,11 @@ impl McpServer {
                     .filter(|v: &Vec<String>| !v.is_empty())
                     .unwrap_or_else(|| self.binding.scenes.clone());
 
-                let id = format!("prop-{}", slugify(title));
-                let candidate = InboxCandidate {
-                    id: id.clone(),
+                if scenes.iter().any(|s| !allowed_set.contains(s.as_str())) {
+                    return Err("Proposed scenes must be mounted for this binding".into());
+                }
+                let mut candidate = InboxCandidate {
+                    id: pcontext_core::review::candidate_id("prop", title),
                     kind,
                     title: title.to_string(),
                     body: body.to_string(),
@@ -480,6 +509,15 @@ impl McpServer {
                     skill_name: None,
                     is_vault_hint: false,
                 };
+                let _guard = self.store.lock("review").map_err(|e| e.to_string())?;
+                let mut seen =
+                    pcontext_core::review::Seen::load(&self.store).map_err(|e| e.to_string())?;
+                if !seen.reserve(&mut candidate) {
+                    return Ok(
+                        json!({"queued":false,"duplicate":true,"message":"Already reviewed or queued for these scenes."}),
+                    );
+                }
+                let id = candidate.id.clone();
                 self.store
                     .add_inbox_candidate(&candidate)
                     .map_err(|e| format!("failed to write inbox candidate: {e}"))?;
@@ -498,12 +536,17 @@ impl McpServer {
                         self.binding.harness
                     ));
                 }
+                if self.daemon_base_url.is_empty() {
+                    return Err("Vault service is offline. Open PContext Desktop or run pcontext web, then retry.".into());
+                }
                 let url = format!(
                     "{}/api/vault/items?binding={}",
                     self.daemon_base_url.trim_end_matches('/'),
                     self.binding.harness
                 );
                 let client = Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
                     .timeout(Duration::from_secs(10))
                     .build()
                     .map_err(|e| format!("http client error: {e}"))?;
@@ -559,11 +602,19 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
 
+                if fields.is_empty() && !include_blob {
+                    return Err("Specify at least one field or include_blob".into());
+                }
+                if self.daemon_base_url.is_empty() {
+                    return Err("Vault service is offline. Open PContext Desktop or run pcontext web, then retry.".into());
+                }
                 let url = format!(
                     "{}/api/approvals/request",
                     self.daemon_base_url.trim_end_matches('/')
                 );
                 let client = Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
                     .timeout(Duration::from_secs(75))
                     .build()
                     .map_err(|e| format!("http client error: {e}"))?;
@@ -601,16 +652,33 @@ impl McpServer {
     }
 }
 
+/// Never infer a running daemon from a configured port. A different local app
+/// could own that port, especially after a shutdown or when two profiles are in use.
 fn resolve_daemon_url(store: &PContextStore) -> String {
-    if let Ok(url) = std::env::var("PCONTEXT_DAEMON_URL") {
-        if !url.trim().is_empty() {
-            return url;
-        }
+    match pcontext_core::endpoint::Endpoint::active(store) {
+        Ok(Some(info)) => info.base(),
+        Ok(None) => std::env::var("PCONTEXT_DAEMON_URL")
+            .ok()
+            .and_then(|url| loopback_daemon_url(&url))
+            .unwrap_or_default(),
+        Err(_) => String::new(),
     }
-    if let Ok(cfg) = store.load_config() {
-        return format!("http://{}:{}", cfg.daemon_host, cfg.daemon_port);
+}
+
+fn loopback_daemon_url(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "http"
+        || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port().is_none_or(|p| p == 0)
+    {
+        return None;
     }
-    "http://127.0.0.1:4720".to_string()
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn ok_response(id: Value, result: Value) -> JsonRpcResponse {
@@ -625,6 +693,71 @@ fn ok_response(id: Value, result: Value) -> JsonRpcResponse {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+
+    #[test]
+    fn stopped_daemon_does_not_send_a_vault_request_to_the_configured_port() {
+        let home = tempfile::tempdir().unwrap();
+        let store = PContextStore::new(home.path().into());
+        store.init().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cfg = store.load_config().unwrap();
+        cfg.daemon_port = listener.local_addr().unwrap().port();
+        store.save_config(&cfg).unwrap();
+        let binding =
+            HarnessBinding::new("codex", vec!["coding".to_owned()], VaultAccess::AskEachTime);
+        let mut server =
+            McpServer::from_binding_with_daemon(store, binding, String::new()).unwrap();
+        assert!(server.call_tool("pcontext_scenes", &json!({})).unwrap()["daemon_url"].is_null());
+        assert!(server
+            .call_tool("pcontext_vault_list", &json!({}))
+            .unwrap_err()
+            .contains("offline"));
+        assert!(server
+            .call_tool(
+                "pcontext_vault_request",
+                &json!({"item_id":"test","reason":"Fixture only","fields":["account"]})
+            )
+            .unwrap_err()
+            .contains("offline"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        for url in [
+            "https://remote.invalid:80",
+            "http://localhost.invalid:80",
+            "http://user:pass@127.0.0.1:9000",
+            "http://localhost:9000/other",
+        ] {
+            assert!(loopback_daemon_url(url).is_none());
+        }
+        assert_eq!(
+            loopback_daemon_url("http://127.0.0.1:9000/").as_deref(),
+            Some("http://127.0.0.1:9000")
+        );
+    }
+
+    #[test]
+    fn repeated_long_mixed_titles_do_not_overwrite_or_create_duplicates() {
+        let home = tempfile::tempdir().unwrap();
+        let store = PContextStore::new(home.path().into());
+        store.init().unwrap();
+        let binding = HarnessBinding::new("codex", vec!["coding".to_owned()], VaultAccess::Deny);
+        let mut server = McpServer::from_binding(store.clone(), binding).unwrap();
+        let mut args = json!({"kind":"memory","title":"deployment-review-and-inspection-checklist-for-all-projects-数据库备份","body":"Always rehearse backups."});
+        let a = server.call_tool("pcontext_memory_propose", &args).unwrap();
+        assert_eq!(a["queued"], true);
+        assert_eq!(
+            server.call_tool("pcontext_memory_propose", &args).unwrap()["duplicate"],
+            true
+        );
+        args["body"] = json!("Start a new sandbox before running tests.");
+        let b = server.call_tool("pcontext_memory_propose", &args).unwrap();
+        assert_eq!(b["queued"], true);
+        assert_ne!(a["candidate_id"], b["candidate_id"]);
+        assert_eq!(store.list_inbox(true).unwrap().len(), 2);
+    }
 
     use pcontext_core::{new_context_item, VaultAccess};
     use tempfile::TempDir;
@@ -751,5 +884,13 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(hot_search.contains("life-secret"));
+        store.delete_binding("codex").unwrap();
+        let mut detached = Vec::new();
+        server
+            .run_io(Cursor::new(hot_input.as_bytes()), &mut detached)
+            .unwrap();
+        let text = String::from_utf8(detached).unwrap();
+        assert!(!text.contains("life-secret"));
+        assert!(text.contains("detached") && text.contains("\"tools\":[]"));
     }
 }

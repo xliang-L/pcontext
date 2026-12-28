@@ -9,3 +9,7 @@ crates/pcontext-daemon/ui-dist/*
 crates/pcontext-ui/target
 crates/pcontext-ui/dist
 apps/pcontext-desktop/target
+
+tests/ui/node_modules/
+tests/ui/artifacts/
+/artifacts/

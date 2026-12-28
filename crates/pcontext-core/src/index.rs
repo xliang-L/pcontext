@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -43,6 +42,9 @@ impl SearchIndex {
                 body,
                 tokenize = 'unicode61'
             );
+            CREATE VIRTUAL TABLE IF NOT EXISTS context_substring USING fts5(
+                title, body, tokenize = 'trigram', content = ''
+            );
             CREATE TABLE IF NOT EXISTS index_meta (
                 key TEXT PRIMARY KEY,
                 val TEXT NOT NULL
@@ -59,8 +61,15 @@ impl SearchIndex {
 
     /// Rebuild the FTS5 index from all active L1/L2 items on disk.
     pub fn rebuild(&mut self, store: &PContextStore) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let snapshot = compute_items_dir_fingerprint(store);
         let items = store.list_context_items(None)?;
-        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO context_substring(context_substring) VALUES ('delete-all')",
+            [],
+        )?;
         tx.execute("DELETE FROM context_fts", [])?;
 
         let mut count = 0usize;
@@ -68,6 +77,8 @@ impl SearchIndex {
             let mut stmt = tx.prepare(
                 "INSERT INTO context_fts (id, kind, scenes, priority, title, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
+            let mut substr_stmt = tx
+                .prepare("INSERT INTO context_substring(rowid, title, body) VALUES (?1, ?2, ?3)")?;
             for item in items {
                 if item.status != ItemStatus::Active {
                     continue;
@@ -82,13 +93,16 @@ impl SearchIndex {
                     item.title,
                     item.body,
                 ])?;
+                if item.title.chars().chain(item.body.chars()).any(is_cjk) {
+                    substr_stmt.execute(params![tx.last_insert_rowid(), item.title, item.body])?;
+                }
                 count += 1;
             }
         }
         tx.execute(
             "INSERT INTO index_meta (key, val) VALUES ('fingerprint', ?1)
              ON CONFLICT(key) DO UPDATE SET val = excluded.val",
-            params![compute_items_dir_fingerprint(store)],
+            params![snapshot],
         )?;
         tx.commit()?;
         Ok(count)
@@ -120,101 +134,110 @@ impl SearchIndex {
         kind_filter: Option<ContextKind>,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let allowed_set: HashSet<&str> = allowed_scenes.iter().map(|s| s.as_str()).collect();
-        if allowed_set.is_empty() {
+        if allowed_scenes.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
 
-        let safe_query = build_fts_query(query);
-        let fetch_limit = (limit.max(1) * 4) as i64;
-        let kind_str = kind_filter.map(|k| k.to_string());
-
-        let mut results = Vec::new();
-        if safe_query.is_empty() {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, kind, scenes, priority, title, body FROM context_fts LIMIT ?1",
-            )?;
-            let rows = stmt.query_map(params![fetch_limit], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })?;
-
-            for row in rows {
-                let (id, kind, scenes_csv, priority, title, body) = row?;
-                if let Some(ref kf) = kind_str {
-                    if &kind != kf {
-                        continue;
-                    }
-                }
-                let scenes = split_csv(&scenes_csv);
-                if scenes.iter().any(|s| allowed_set.contains(s.as_str())) {
-                    let snippet = truncate_chars(&body, 220);
-                    results.push(SearchHit {
-                        id,
-                        kind,
-                        title,
-                        scenes,
-                        priority,
-                        snippet,
-                        body,
-                    });
-                    if results.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            return Ok(results);
+        // unicode61 supplies Latin prefixes. Trigrams add mid-sentence CJK matches.
+        // FTS5 cannot index substrings shorter than 3 characters, so match those literally.
+        let terms: Vec<_> = query
+            .split_whitespace()
+            .map(|term| term.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|term| !term.is_empty())
+            .take(64)
+            .collect();
+        if !query.trim().is_empty() && terms.is_empty() {
+            return Ok(vec![]);
         }
-
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, scenes, priority, title, snippet(context_fts, 5, '[', ']', '...', 24), body
-             FROM context_fts
-             WHERE context_fts MATCH ?1
-             ORDER BY bm25(context_fts)
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![safe_query, fetch_limit], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (id, kind, scenes_csv, priority, title, snippet, body) = row?;
-            if let Some(ref kf) = kind_str {
-                if &kind != kf {
-                    continue;
-                }
-            }
-            let scenes = split_csv(&scenes_csv);
-            if scenes.iter().any(|s| allowed_set.contains(s.as_str())) {
-                results.push(SearchHit {
-                    id,
-                    kind,
-                    title,
-                    scenes,
-                    priority,
-                    snippet,
+        let cjk: Vec<_> = terms
+            .iter()
+            .copied()
+            .filter(|t| t.chars().any(is_cjk))
+            .collect();
+        let short: Vec<_> = cjk
+            .iter()
+            .copied()
+            .filter(|t| t.chars().count() < 3)
+            .collect();
+        let long: Vec<_> = terms
+            .iter()
+            .copied()
+            .filter(|t| t.chars().count() >= 3)
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect();
+        let mut parts = vec![];
+        if terms.is_empty() {
+            parts.push("SELECT rowid AS id, 0 AS score FROM context_fts");
+        } else {
+            parts.push(
+                "SELECT rowid AS id, rank AS score FROM context_fts WHERE context_fts MATCH ?1",
+            );
+        }
+        if !long.is_empty() {
+            parts
+                .push("SELECT rowid, rank FROM context_substring WHERE context_substring MATCH ?2");
+        }
+        if !short.is_empty() {
+            parts.push("SELECT rowid, 0 FROM context_fts WHERE EXISTS (
+              SELECT 1 FROM json_each(?3) AS q WHERE instr(lower(title), lower(q.value)) > 0 OR instr(lower(body), lower(q.value)) > 0)");
+        }
+        // Filter *before* limiting, including for empty queries. Otherwise many matches in
+        // another scene can silently crowd out all permitted results.
+        let sql = format!("WITH matches AS ({}), best AS (SELECT id, min(score) AS score FROM matches GROUP BY id)
+            SELECT f.id, f.kind, f.scenes, f.priority, f.title, f.body FROM best b
+            JOIN context_fts f ON f.rowid=b.id
+            WHERE (?4 IS NULL OR f.kind=?4) AND EXISTS (
+              SELECT 1 FROM json_each(?5) AS sc WHERE instr(',' || f.scenes || ',', ',' || sc.value || ',') > 0
+            ) ORDER BY b.score, f.rowid LIMIT ?6", parts.join(" UNION ALL "));
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                build_fts_query(&terms.join(" ")),
+                long.join(" OR "),
+                serde_json::json!(short).to_string(),
+                kind_filter.map(|k| k.to_string()),
+                serde_json::json!(allowed_scenes).to_string(),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                let body: String = row.get(5)?;
+                Ok(SearchHit {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    scenes: split_csv(&row.get::<_, String>(2)?),
+                    priority: row.get(3)?,
+                    title: row.get(4)?,
+                    snippet: excerpt(&body, &terms),
                     body,
-                });
-                if results.len() >= limit {
-                    break;
-                }
-            }
-        }
-        Ok(results)
+                })
+            },
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0x20000..=0x323af)
+}
+
+fn excerpt(body: &str, terms: &[&str]) -> String {
+    let folded = body.to_ascii_lowercase();
+    let pos = terms
+        .iter()
+        .filter_map(|t| folded.find(&t.to_ascii_lowercase()))
+        .min()
+        .unwrap_or(0);
+    let start = body[..pos]
+        .char_indices()
+        .rev()
+        .nth(60)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let text = truncate_chars(&body[start..], 220);
+    if start == 0 {
+        text
+    } else {
+        format!("…{text}")
     }
 }
 
@@ -282,5 +305,5 @@ fn compute_items_dir_fingerprint(store: &PContextStore) -> String {
         hash ^= 0xff;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{hash:016x}")
+    format!("cjk-1:{hash:016x}")
 }

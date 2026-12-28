@@ -1,3 +1,4 @@
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ pub struct HarvestedSession {
     pub source_path: PathBuf,
     pub size_bytes: u64,
     pub mtime_secs: i64,
+    #[serde(default)]
+    pub subsec_nanos: Option<u32>,
     pub turns: Vec<SessionTurn>,
     pub redactions: Vec<RedactionRecord>,
 }
@@ -39,127 +42,187 @@ pub fn harvest_adapter_sessions(
     cursors: &CursorStore,
     max_sessions: usize,
 ) -> Result<Vec<HarvestedSession>> {
-    let Some(ref harvest) = spec.harvest else {
-        return Ok(Vec::new());
-    };
+    let mut warnings = Vec::new();
+    let sessions =
+        harvest_with_warnings(spec, home_dir, cursors, max_sessions, false, &mut warnings)?;
+    if sessions.is_empty() && !warnings.is_empty() {
+        return Err(crate::error::DistillError::Distill(warnings.join(" · ")));
+    }
+    Ok(sessions)
+}
 
-    let mut matched_files: Vec<(PathBuf, u64, i64)> = Vec::new();
-    for raw_glob in &harvest.globs {
-        let expanded = expand_home(raw_glob, home_dir);
-        let pattern = expanded.display().to_string();
-        for entry in glob::glob(&pattern)? {
-            let Ok(path) = entry else { continue };
-            if !path.is_file() {
+pub(crate) fn harvest_with_warnings(
+    spec: &AdapterSpec,
+    home_dir: &Path,
+    cursors: &CursorStore,
+    max_sessions: usize,
+    rescan: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<HarvestedSession>> {
+    let Some(harvest) = &spec.harvest else {
+        return Ok(vec![]);
+    };
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for pattern in &harvest.globs {
+        let pattern = expand_home(pattern, home_dir);
+        for item in glob::glob(&pattern.to_string_lossy())? {
+            let path = match item {
+                Ok(path) => path,
+                Err(err) => {
+                    warn(warnings, format!("{}: {err}", spec.id));
+                    continue;
+                }
+            };
+            if path.is_symlink() || !path.is_file() || !seen.insert(path.clone()) {
                 continue;
             }
-            let Ok(meta) = fs::metadata(&path) else {
-                continue;
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    warn(warnings, format!("{}: {err}", path.display()));
+                    continue;
+                }
             };
             let size = meta.len();
             if size == 0 {
                 continue;
             }
-            let mtime = meta
+            let stamp = meta
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-
-            if let Some(prev) = cursors.get(&path)? {
-                if prev.size_bytes == size && prev.mtime_secs == mtime {
-                    continue; // Already harvested and unchanged
-                }
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            let secs = stamp.map(|t| t.as_secs() as i64).unwrap_or_default();
+            let nanos = stamp.map(|t| t.subsec_nanos());
+            if !rescan
+                && cursors.get(&path)?.is_some_and(|prev| {
+                    prev.size_bytes == size
+                        && prev.mtime_secs == secs
+                        && (prev.subsec_nanos.is_none() || prev.subsec_nanos == nanos)
+                })
+            {
+                continue;
             }
-            matched_files.push((path, size, mtime));
+            files.push((path, size, secs, nanos));
         }
     }
-
-    // Most recently modified first
-    matched_files.sort_by_key(|f| std::cmp::Reverse(f.2));
-    matched_files.truncate(max_sessions.max(1));
-
+    files.sort_by_key(|f| std::cmp::Reverse((f.2, f.3)));
     let mut sessions = Vec::new();
-    for (path, size, mtime) in matched_files {
-        let is_zstd = harvest.compression.eq_ignore_ascii_case("zstd") || has_zstd_magic(&path);
-        let raw_lines = read_session_lines(&path, is_zstd)?;
-
-        let mut turns = Vec::new();
-        let mut all_redactions: Vec<RedactionRecord> = Vec::new();
-
-        for line in raw_lines {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            if let Some((role, text)) = extract_turn_from_json(&val) {
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let scrubbed = scrub_secrets(&text);
-                for r in scrubbed.redactions {
-                    merge_redaction(&mut all_redactions, r);
-                }
-                turns.push(SessionTurn {
-                    role,
-                    text: scrubbed.scrubbed_text,
+    for (path, size, secs, nanos) in files {
+        if sessions.len() >= max_sessions.max(1) {
+            break;
+        }
+        match read_turns(&path, warnings) {
+            Ok((turns, redactions)) if !turns.is_empty() => {
+                let session_id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("session")
+                    .to_string();
+                sessions.push(HarvestedSession {
+                    harness: spec.id.clone(),
+                    session_id,
+                    source_path: path,
+                    size_bytes: size,
+                    mtime_secs: secs,
+                    subsec_nanos: nanos,
+                    turns,
+                    redactions,
                 });
             }
+            Ok(_) => {}
+            Err(err) => warn(warnings, format!("Skipped {}: {err}", path.display())),
         }
-
-        if turns.is_empty() {
-            continue;
-        }
-
-        let session_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("session")
-            .to_string();
-
-        sessions.push(HarvestedSession {
-            harness: spec.id.clone(),
-            session_id,
-            source_path: path,
-            size_bytes: size,
-            mtime_secs: mtime,
-            turns,
-            redactions: all_redactions,
-        });
     }
-
     Ok(sessions)
 }
 
-fn has_zstd_magic(path: &Path) -> bool {
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 4];
-    f.read_exact(&mut magic).is_ok() && magic == ZSTD_MAGIC
+fn warn(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < 20 {
+        warnings.push(message);
+    }
 }
 
-fn read_session_lines(path: &Path, is_zstd: bool) -> Result<Vec<String>> {
-    let file = File::open(path)?;
-    let mut lines = Vec::new();
-    const MAX_LINES_PER_SESSION: usize = 4000;
-
-    if is_zstd {
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        let reader = BufReader::new(decoder);
-        for l in reader.lines().take(MAX_LINES_PER_SESSION).flatten() {
-            lines.push(l);
-        }
+/// Stream the whole file. Tool events do not consume the available dialogue window.
+/// If very large conversations exceed the memory budget, keep the newest turns.
+fn read_turns(
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<SessionTurn>, Vec<RedactionRecord>)> {
+    const MAX_LINE: u64 = 8 * 1024 * 1024;
+    const MAX_TEXT: usize = 4 * 1024 * 1024;
+    const MAX_TURNS: usize = 16_384;
+    let mut input = BufReader::new(File::open(path)?);
+    let stream: Box<dyn Read> = if input.fill_buf()?.starts_with(&ZSTD_MAGIC) {
+        Box::new(zstd::stream::read::Decoder::with_buffer(input)?)
     } else {
-        let reader = BufReader::new(file);
-        for l in reader.lines().take(MAX_LINES_PER_SESSION).flatten() {
-            lines.push(l);
+        Box::new(input)
+    };
+    let mut reader = BufReader::new(stream);
+    let mut turns = VecDeque::new();
+    let mut redactions = Vec::new();
+    let mut raw = Vec::new();
+    let (mut trimmed, mut invalid, mut bytes) = (0usize, 0usize, 0usize);
+    loop {
+        raw.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut raw)?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 > MAX_LINE {
+            if !raw.ends_with(b"\n") {
+                reader.skip_until(b'\n')?;
+            }
+            invalid += 1;
+            continue;
+        }
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+            invalid += 1;
+            continue;
+        };
+        let Some((role, text)) = extract_turn_from_json(&v) else {
+            continue;
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let scrubbed = scrub_secrets(&text);
+        for item in scrubbed.redactions {
+            merge_redaction(&mut redactions, item);
+        }
+        let text = scrubbed.scrubbed_text;
+        bytes += text.len();
+        turns.push_back(SessionTurn { role, text });
+        while turns.len() > MAX_TURNS || (turns.len() > 1 && bytes > MAX_TEXT) {
+            bytes -= turns.pop_front().unwrap().text.len();
+            trimmed += 1;
         }
     }
-    Ok(lines)
+    if invalid > 0 {
+        warn(
+            warnings,
+            format!(
+                "{}: {invalid} malformed or oversized records skipped",
+                path.display()
+            ),
+        );
+    }
+    if trimmed > 0 {
+        warn(
+            warnings,
+            format!(
+                "{}: retained recent messages, omitted {trimmed} early turns",
+                path.display()
+            ),
+        );
+    }
+    Ok((turns.into(), redactions))
 }
 
 /// Normalize JSONL records across Claude Code, Codex, Antigravity, DeepSeek Harness (`dsh`),

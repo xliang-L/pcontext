@@ -36,7 +36,10 @@ pub fn slugify(input: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || input.chars().any(|c| !c.is_ascii() && c.is_alphanumeric())
+        || input.len() > 44
+    {
         // Deterministic 64-bit FNV-1a hash for non-ASCII (e.g. Chinese) titles:
         // prevents same-second timestamp collisions while preserving deduplication.
         let mut hash: u64 = 0xcbf29ce484222325;
@@ -44,7 +47,12 @@ pub fn slugify(input: &str) -> String {
             hash ^= u64::from(*b);
             hash = hash.wrapping_mul(0x100000001b3);
         }
-        format!("u-{hash:016x}")
+        let prefix = if trimmed.is_empty() {
+            "u"
+        } else {
+            trimmed.as_str()
+        };
+        format!("{prefix}-{hash:016x}")
     } else {
         trimmed
     }
@@ -60,6 +68,9 @@ pub struct DistillSettings {
     pub model: String,
     #[serde(default = "default_distill_api_key_env")]
     pub api_key_env: String,
+    /// Opaque reference only. Credential material is stored by the OS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_id: Option<String>,
     #[serde(default)]
     pub auto_sync_interval_minutes: u64,
 }
@@ -83,9 +94,18 @@ impl Default for DistillSettings {
             base_url: default_distill_base_url(),
             model: default_distill_model(),
             api_key_env: default_distill_api_key_env(),
+            keychain_id: None,
             auto_sync_interval_minutes: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectBinding {
+    pub path: PathBuf,
+    pub scenes: Vec<String>,
+    #[serde(default = "default_max_static_tokens")]
+    pub max_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +120,8 @@ pub struct HubConfig {
     /// Workspace root directories scanned for project-level AGENTS.md / CLAUDE.md / GEMINI.md files.
     #[serde(default)]
     pub workspace_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ProjectBinding>,
     /// Idle minutes before automatically locking an unlocked L0 Vault (0 disables auto-lock).
     #[serde(default = "default_vault_auto_lock_minutes")]
     pub vault_auto_lock_minutes: u64,
@@ -125,6 +147,7 @@ impl Default for HubConfig {
             default_scene: default_core_scene(),
             distill: DistillSettings::default(),
             workspace_roots: Vec::new(),
+            projects: Vec::new(),
             vault_auto_lock_minutes: default_vault_auto_lock_minutes(),
             auto_reproject: false,
         }
@@ -350,6 +373,9 @@ pub struct HarnessBinding {
     /// Content fingerprint of the last compiled projection written to this harness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_projected_fingerprint: Option<String>,
+    /// Absolute CLI or desktop launcher used by the last successful projection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_projected_command: Option<String>,
     /// UTC timestamp when this harness was last projected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_projected_at: Option<DateTime<Utc>>,
@@ -380,6 +406,7 @@ impl HarnessBinding {
             harvest: HarvestConfig::default(),
             last_projected_fingerprint: None,
             last_projected_at: None,
+            last_projected_command: None,
         }
     }
 }

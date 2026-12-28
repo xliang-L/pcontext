@@ -8,6 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::*;
 use crate::i18n::Lang;
 use crate::icons::*;
+use crate::ux::{self, ReadMore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetsSubTab {
@@ -33,6 +34,9 @@ pub fn AssetsView(
     let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
 
     // Search & filter state
+    let (take_over, set_take_over) = signal(false);
+    let (adopt_plan, set_adopt_plan) = signal(Option::<(Vec<String>, bool, bool)>::None);
+    let (adopting, set_adopting) = signal(false);
     let (search_query, set_search_query) = signal(String::new());
     let (search_hits, set_search_hits) = signal(Option::<Vec<SearchHitDto>>::None);
     let (filter_scene, set_filter_scene) = signal(String::new());
@@ -101,6 +105,65 @@ pub fn AssetsView(
         set_sc_budget.set("1800".into());
         set_sc_vault.set("deny".into());
         set_show_scene_modal.set(true);
+    };
+
+    Effect::new(move |_| {
+        let _ = filter_scene.get();
+        let _ = items.get();
+        set_search_hits.set(None);
+    });
+    let adopt = move |dirs: Vec<String>, overwrite: bool, take: bool| {
+        if dirs.is_empty() || adopting.get() {
+            return;
+        }
+        let sc = adopt_scene.get();
+        let zh = lang.get() == Lang::Zh;
+        let selections = dirs
+            .into_iter()
+            .map(|d| json!({"source_dir":d,"scenes":[sc]}))
+            .collect::<Vec<_>>();
+        set_adopting.set(true);
+        spawn_local(async move {
+            match ux::post(
+                "/api/skills/adopt",
+                json!({"selections":selections,"overwrite":overwrite,"take_over":take}),
+            )
+            .await
+            {
+                Ok(v) => {
+                    let report = &v["report"];
+                    let n = report["adopted"].as_array().map_or(0, Vec::len);
+                    let skipped = report["skipped"].as_array().map_or(0, Vec::len);
+                    let linked = report["linked"].as_array().map_or(0, Vec::len);
+                    set_toast.set(Some(if zh {
+                        format!("已导入 {n} 个，接管 {linked} 个，跳过 {skipped} 个")
+                    } else {
+                        format!("{n} imported · {linked} linked · {skipped} skipped")
+                    }));
+                    set_selected_ext_dirs.set(HashSet::new());
+                    set_adopt_plan.set(None);
+                    set_take_over.set(false);
+                    set_adopt_overwrite.set(false);
+                    on_hub_changed.run(());
+                }
+                Err(e) => {
+                    set_toast.set(Some(e));
+                    set_adopt_plan.set(None);
+                }
+            }
+            set_adopting.set(false);
+        });
+    };
+    let queue_adoption = move |dirs: Vec<String>, overwrite: bool, take: bool| {
+        if dirs.is_empty() {
+            set_toast.set(Some(t("请先勾选技能", "Select skills first").into()));
+            return;
+        }
+        if overwrite || take {
+            set_adopt_plan.set(Some((dirs, overwrite, take)));
+        } else {
+            adopt(dirs, false, false);
+        }
     };
 
     view! {
@@ -174,24 +237,23 @@ pub fn AssetsView(
                         {icon_search()}
                         <input
                             type="text"
-                            placeholder=move || t("按关键词全文检索记忆与准则...", "Full-text search memories & rules...")
+                            id="context-query" data-enter="context-submit"
+                            placeholder=move || t("搜索规则或记忆，按回车检索", "Full-text search memories & rules...")
                             prop:value=move || search_query.get()
-                            on:input=move |ev| set_search_query.set(event_target_value(&ev))
+                            on:input=move |ev| {set_search_query.set(event_target_value(&ev));set_search_hits.set(None);}
                         />
                     </div>
-                    <button class="btn secondary sm" on:click=move |_| {
-                        let q = search_query.get();
-                        if q.trim().is_empty() {
-                            set_search_hits.set(None);
-                            return;
-                        }
-                        spawn_local(async move {
-                            if let Ok(r) = Request::get(&format!("/api/search?q={}", q.replace(' ', "+"))).send().await {
-                                if let Ok(v) = r.json::<Value>().await {
-                                    if let Ok(hits) = serde_json::from_value::<Vec<SearchHitDto>>(v["hits"].clone()) {
-                                        set_search_hits.set(Some(hits));
-                                    }
+                    <button id="context-submit" class="btn secondary sm" on:click=move |_| {
+                        let q=search_query.get().trim().to_string();
+                        if q.is_empty(){set_search_hits.set(None);return;}
+                        let scene=filter_scene.get();
+                        let url=format!("/api/search?q={}&scenes={}",js_sys::encode_uri_component(&q),js_sys::encode_uri_component(&scene));
+                        spawn_local(async move{
+                            match ux::read_response(Request::get(&url).send().await).await {
+                                Ok(v) if search_query.get_untracked().trim()==q && filter_scene.get_untracked()==scene=>{
+                                    if let Ok(hits)=serde_json::from_value::<Vec<SearchHitDto>>(v["hits"].clone()){set_search_hits.set(Some(hits));}
                                 }
+                                Err(e)=>set_toast.set(Some(e)),_=>{}
                             }
                         });
                     }>{move || t("检索", "Search")}</button>
@@ -249,7 +311,7 @@ pub fn AssetsView(
                         </Show>
                         <For
                             each=move || search_hits.get().unwrap_or_default()
-                            key=|h| h.id.clone()
+                            key=|h| (h.kind.clone(),h.id.clone(),h.snippet.clone())
                             children=move |h| view! {
                                 <div class="list-row">
                                     <div class="list-row-body">
@@ -259,7 +321,7 @@ pub fn AssetsView(
                                             <strong>{h.title}</strong>
                                             <span class="subtle mono">{format!("[{}]", h.scenes.join(", "))}</span>
                                         </div>
-                                        <div class="muted clamp-2">{h.snippet}</div>
+                                        <ReadMore text=h.snippet lang=lang/>
                                     </div>
                                 </div>
                             }
@@ -290,7 +352,7 @@ pub fn AssetsView(
                             let f = filter_scene.get();
                             items.get().into_iter().filter(|i| f.is_empty() || i.scenes.contains(&f)).collect::<Vec<_>>()
                         }}
-                        key=|i| format!("{}:{}:{}:{}", i.kind, i.id, i.status, i.title)
+                        key=|i| (i.kind.clone(),i.id.clone(),i.updated_at.clone())
                         children=move |i| {
                             let is_archived = i.status == "archived";
                             let edit_k = i.kind.clone();
@@ -323,7 +385,7 @@ pub fn AssetsView(
                                             {is_archived.then(|| view! { <span class="pill">{move || t("已归档", "Archived")}</span> })}
                                             <strong style="font-size:13.5px;">{i.title}</strong>
                                         </div>
-                                        <div class="muted clamp-2">{i.body}</div>
+                                        <ReadMore text=i.body lang=lang/>
                                         <div class="subtle mono" style="margin-top:5px;">
                                             {format!("[{}]", i.scenes.join(", "))}
                                         </div>
@@ -349,11 +411,11 @@ pub fn AssetsView(
                                                 t("已归档", "Archived").to_string()
                                             };
                                             spawn_local(async move {
-                                                let _ = Request::put(&format!("/api/items/{k}/{id}"))
+                                                if let Err(e)=crate::ux::read_response(Request::put(&format!("/api/items/{k}/{id}"))
                                                     .json(&json!({"status": next_status}))
                                                     .unwrap()
                                                     .send()
-                                                    .await;
+                                                    .await).await{set_toast.set(Some(e));return;}
                                                 set_toast.set(Some(msg));
                                                 on_hub_changed.run(());
                                             });
@@ -371,7 +433,7 @@ pub fn AssetsView(
                                                         let m = msg.clone();
                                                         set_confirm_del_key.set(None);
                                                         spawn_local(async move {
-                                                            let _ = Request::delete(&format!("/api/items/{k2}/{id2}")).send().await;
+                                                            if let Err(e)=crate::ux::read_response(Request::delete(&format!("/api/items/{k2}/{id2}")).send().await).await{set_toast.set(Some(e));return;}
                                                             set_toast.set(Some(m));
                                                             on_hub_changed.run(());
                                                         });
@@ -429,7 +491,7 @@ pub fn AssetsView(
                                             <strong>{s.name.clone()}</strong>
                                             <span class="pill accent">{s.scenes.join(", ")}</span>
                                         </div>
-                                        <div class="muted clamp-2">{s.description}</div>
+                                        <ReadMore text=s.description lang=lang/>
                                     </div>
                                     <div class="list-row-actions">
                                         <button class="btn secondary xs" on:click=move |_| {
@@ -461,7 +523,7 @@ pub fn AssetsView(
                                                         let m = msg.clone();
                                                         set_confirm_del_key.set(None);
                                                         spawn_local(async move {
-                                                            let _ = Request::delete(&format!("/api/skills/{nm2}")).send().await;
+                                                            if let Err(e)=crate::ux::read_response(Request::delete(&format!("/api/skills/{nm2}")).send().await).await{set_toast.set(Some(e));return;}
                                                             set_toast.set(Some(m));
                                                             on_hub_changed.run(());
                                                         });
@@ -491,7 +553,7 @@ pub fn AssetsView(
                     <div class="card-header">
                         <div>
                             <h3>{move || t("本机外部 Skills 雷达", "External Skills Radar")}</h3>
-                            <div class="subtle">{move || t("自动扫描本机全部 AI 工具里的已有 Skills，支持搜索与勾选批量纳管。", "Discovered across all local harnesses; filter and adopt in batches.")}</div>
+                            <div class="subtle">{move || t("默认复制到技能库。接管会先备份原目录，以后只需在这里编辑。", "Import a copy or back up and link the source to edit it here.")}</div>
                         </div>
                         <div class="row-start">
                             <span class="subtle">{move || t("纳管到：", "Scene:")}</span>
@@ -505,7 +567,7 @@ pub fn AssetsView(
                                     key=|s| s.id.clone()
                                     children=move |s| {
                                         let val = s.id.clone();
-                                        view! { <option value=val>{s.id}</option> }
+                                        let id=val.clone(); view! { <option value=val selected=move||adopt_scene.get()==id>{s.id}</option> }
                                     }
                                 />
                             </select>
@@ -517,7 +579,11 @@ pub fn AssetsView(
                                     prop:checked=move || adopt_overwrite.get()
                                     on:change=move |_| set_adopt_overwrite.update(|v| *v = !*v)
                                 />
-                                <span>{move || t("覆盖更新", "Overwrite")}</span>
+                                <span>{move || t("用本机版覆盖库中版本", "Replace library copies")}</span>
+                            </label>
+                            <label class="row-start subtle" style="cursor:pointer;gap:5px;">
+                                <input type="checkbox" class="checkbox-input" prop:checked=move||take_over.get() on:change=move |_|set_take_over.update(|v|*v = !*v)/>
+                                <span>{move||t("备份并接管原目录","Back up and link sources")}</span>
                             </label>
                             <button class="btn secondary xs" on:click=move |_| {
                                 let overwrite = adopt_overwrite.get();
@@ -525,48 +591,32 @@ pub fn AssetsView(
                                 let all: HashSet<String> = ext_skills
                                     .get()
                                     .into_iter()
-                                    .filter(|s| (overwrite || !s.already_in_pcontext) && (q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.description.to_ascii_lowercase().contains(&q)))
+                                    .filter(|s| (overwrite || take_over.get() || !s.already_in_pcontext) && (q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.description.to_ascii_lowercase().contains(&q)))
                                     .map(|s| s.source_dir)
                                     .collect();
                                 set_selected_ext_dirs.set(all);
                             }>{move || t("全选当前", "Select All")}</button>
                             <button class="btn ok xs" on:click=move |_| {
-                                let dirs: Vec<String> = selected_ext_dirs.get().into_iter().collect();
-                                if dirs.is_empty() {
-                                    set_toast.set(Some(t("请先勾选至少一个 Skill", "Select at least one skill first").into()));
-                                    return;
-                                }
-                                let sc = adopt_scene.get();
-                                let overwrite = adopt_overwrite.get();
-                                let is_zh = lang.get() == Lang::Zh;
-                                spawn_local(async move {
-                                    let selections: Vec<Value> = dirs
-                                        .into_iter()
-                                        .map(|d| json!({"source_dir": d, "scenes": [sc.clone()]}))
-                                        .collect();
-                                    let resp = Request::post("/api/skills/adopt")
-                                        .json(&json!({"selections": selections, "overwrite": overwrite}))
-                                        .unwrap()
-                                        .send()
-                                        .await;
-                                    if let Ok(r) = resp {
-                                        if let Ok(v) = r.json::<Value>().await {
-                                            let n = v["report"]["adopted"].as_array().map(|a| a.len()).unwrap_or(0);
-                                            let sk = v["report"]["skipped"].as_array().map(|a| a.len()).unwrap_or(0);
-                                            set_toast.set(Some(if is_zh {
-                                                format!("批量纳管完成：成功 {n} 个，跳过 {sk} 个")
-                                            } else {
-                                                format!("Adopted {n} skill(s), skipped {sk}")
-                                            }));
-                                        }
-                                    }
-                                    set_selected_ext_dirs.set(HashSet::new());
-                                    on_hub_changed.run(());
-                                });
+                                queue_adoption(selected_ext_dirs.get().into_iter().collect(),adopt_overwrite.get(),take_over.get());
                             }>{move || format!("{} ({})", t("批量纳管", "Adopt Selected"), selected_ext_dirs.get().len())}</button>
                         </div>
                     </div>
 
+                    <Show when=move||adopt_plan.get().is_some()>
+                        {move||adopt_plan.get().map(|(dirs,overwrite,take)|view!{
+                            <div class="confirm-strip">
+                                <strong>{format!("{} · {}",t("确认变更","Review changes"),dirs.len())}</strong>
+                                <div class="mono">{dirs.join(" · ")}</div>
+                                <p>{if overwrite{t("用本机文件更新技能库。旧版会移至备份目录。","Replace library versions from these sources. Previous versions will be backed up.")}
+                                    else{t("已有同名技能时，保留库中版本。","Keep the library version when names collide.")}}</p>
+                                {take.then(||view!{<p>{t("原目录会备份并改为软链接。断开工具时自动恢复。","Back up and replace the source with a link. Detach restores the original.")}</p>})}
+                                <div class="row-start">
+                                    <button class="btn sm" disabled=move||adopting.get() on:click=move |_|adopt(dirs.clone(),overwrite,take)>{move||t("确认执行","Confirm")}</button>
+                                    <button class="btn secondary sm" data-dismiss="" on:click=move |_|set_adopt_plan.set(None)>{move||t("取消","Cancel")}</button>
+                                </div>
+                            </div>
+                        })}
+                    </Show>
                     // Live Filter Box inside Radar
                     <div style="padding:10px 18px; border-bottom:1px solid var(--border-subtle); background:var(--bg-subtle);">
                         <div class="search-box">
@@ -623,53 +673,26 @@ pub fn AssetsView(
                                                 <span class="pill">{s.source_harness}</span>
                                                 <span class="subtle mono">{s.display_path}</span>
                                             </div>
-                                            <div class="muted clamp-2">{s.description}</div>
+                                            <ReadMore text=s.description lang=lang/>
                                         </div>
                                     </div>
                                     <div class="list-row-actions">
                                         {if already {
-                                            let src_upd = src.clone();
-                                            view! {
-                                                <div class="row-start" style="gap:5px;">
-                                                    <span class="pill ok">{move || t("已纳管", "Adopted")}</span>
-                                                    <button class="btn ghost xs" on:click=move |_| {
-                                                        let dir = src_upd.clone();
-                                                        let sc = adopt_scene.get();
-                                                        let msg = t("已用本机版本更新", "Updated from local copy").to_string();
-                                                        spawn_local(async move {
-                                                            let resp = Request::post("/api/skills/adopt")
-                                                                .json(&json!({"selections": [{"source_dir": dir, "scenes": [sc]}], "overwrite": true}))
-                                                                .unwrap()
-                                                                .send()
-                                                                .await;
-                                                            if matches!(resp, Ok(r) if r.ok()) {
-                                                                set_toast.set(Some(msg));
-                                                            }
-                                                            on_hub_changed.run(());
-                                                        });
-                                                    }>{move || t("同步", "Sync")}</button>
-                                                </div>
+                                            let local=src.clone();
+                                            let library=src.clone();
+                                            view!{
+                                                <button class="btn secondary xs" on:click=move |_|queue_adoption(vec![library.clone()],false,true)>
+                                                    {move||t("接管原目录","Link source")}
+                                                </button>
+                                                <button class="btn ghost xs" on:click=move |_|queue_adoption(vec![local.clone()],true,take_over.get())>
+                                                    {move||t("从本机更新","Update library")}
+                                                </button>
                                             }.into_any()
-                                        } else {
-                                            let src_btn = src.clone();
-                                            view! {
-                                                <button class="btn secondary xs" on:click=move |_| {
-                                                    let dir = src_btn.clone();
-                                                    let sc = adopt_scene.get();
-                                                    let msg = t("已纳管进 PContext 技能库", "Adopted into PContext").to_string();
-                                                    spawn_local(async move {
-                                                        let resp = Request::post("/api/skills/adopt")
-                                                            .json(&json!({"selections": [{"source_dir": dir, "scenes": [sc]}], "overwrite": false}))
-                                                            .unwrap()
-                                                            .send()
-                                                            .await;
-                                                        if matches!(resp, Ok(r) if r.ok()) {
-                                                            set_toast.set(Some(msg));
-                                                        }
-                                                        on_hub_changed.run(());
-                                                    });
-                                                }>{move || t("纳管", "Adopt")}</button>
-                                            }.into_any()
+                                        }else{
+                                            let source=src.clone();
+                                            view!{<button class="btn secondary xs" on:click=move |_|queue_adoption(vec![source.clone()],false,take_over.get())>
+                                                {move||if take_over.get(){t("导入并接管","Import and link")}else{t("导入","Import")}}
+                                            </button>}.into_any()
                                         }}
                                     </div>
                                 </div>
@@ -774,7 +797,7 @@ pub fn AssetsView(
             // =================================================================
             <Show when=move || show_item_modal.get()>
                 <div class="modal-backdrop" on:click=move |_| set_show_item_modal.set(false)>
-                    <div class="modal-panel" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header">
                             <h3>
                                 {move || if editing_item.get().is_some() {
@@ -793,17 +816,17 @@ pub fn AssetsView(
                                     prop:value=move || item_kind.get()
                                     on:change=move |ev| set_item_kind.set(event_target_value(&ev))
                                 >
-                                    <option value="methodology">{move || t("行为准则 (L2)", "Methodology (L2)")}</option>
-                                    <option value="memory">{move || t("长期记忆 (L1)", "Memory (L1)")}</option>
+                                    <option value="methodology" selected=move||item_kind.get()=="methodology">{move || t("行为准则 (L2)", "Methodology (L2)")}</option>
+                                    <option value="memory" selected=move||item_kind.get()=="memory">{move || t("长期记忆 (L1)", "Memory (L1)")}</option>
                                 </select>
                             </div>
                             <div class="field-group">
                                 <label class="field-label">{move || t("优先级", "Priority")}</label>
                                 <select prop:value=move || item_priority.get() on:change=move |ev| set_item_priority.set(event_target_value(&ev))>
-                                    <option value="critical">"Critical"</option>
-                                    <option value="high">"High"</option>
-                                    <option value="normal">"Normal"</option>
-                                    <option value="low">"Low"</option>
+                                    <option value="critical" selected=move||item_priority.get()=="critical">"Critical"</option>
+                                    <option value="high" selected=move||item_priority.get()=="high">"High"</option>
+                                    <option value="normal" selected=move||item_priority.get()=="normal">"Normal"</option>
+                                    <option value="low" selected=move||item_priority.get()=="low">"Low"</option>
                                 </select>
                             </div>
                         </div>
@@ -880,10 +903,9 @@ pub fn AssetsView(
                                                 .send()
                                                 .await
                                         };
-                                        if matches!(resp, Ok(r) if r.ok()) {
-                                            set_show_item_modal.set(false);
-                                            set_toast.set(Some(msg));
-                                            on_hub_changed.run(());
+                                        match ux::read_response(resp).await {
+                                            Ok(_)=>{set_show_item_modal.set(false);set_toast.set(Some(msg));on_hub_changed.run(());}
+                                            Err(e)=>set_toast.set(Some(e)),
                                         }
                                     });
                                 }>{move || t("保存", "Save")}</button>
@@ -898,7 +920,7 @@ pub fn AssetsView(
             // =================================================================
             <Show when=move || show_skill_modal.get()>
                 <div class="modal-backdrop" on:click=move |_| set_show_skill_modal.set(false)>
-                    <div class="modal-panel" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header">
                             <h3>
                                 {move || if let Some(nm) = editing_skill_name.get() {
@@ -979,7 +1001,7 @@ pub fn AssetsView(
                                         return;
                                     }
                                     let ok_msg = t("Skill 已保存", "Skill saved").to_string();
-                                    let err_msg = t("保存失败，请检查小写英文名称格式", "Failed; use lowercase slug").to_string();
+
                                     spawn_local(async move {
                                         let resp = if let Some(enm) = ed {
                                             Request::put(&format!("/api/skills/{enm}"))
@@ -994,12 +1016,9 @@ pub fn AssetsView(
                                                 .send()
                                                 .await
                                         };
-                                        if matches!(resp, Ok(r) if r.ok()) {
-                                            set_show_skill_modal.set(false);
-                                            set_toast.set(Some(ok_msg));
-                                            on_hub_changed.run(());
-                                        } else {
-                                            set_toast.set(Some(err_msg));
+                                        match ux::read_response(resp).await {
+                                            Ok(_)=>{set_show_skill_modal.set(false);set_toast.set(Some(ok_msg));on_hub_changed.run(());}
+                                            Err(e)=>set_toast.set(Some(e)),
                                         }
                                     });
                                 }>{move || t("保存 Skill", "Save Skill")}</button>
@@ -1014,7 +1033,7 @@ pub fn AssetsView(
             // =================================================================
             <Show when=move || show_scene_modal.get()>
                 <div class="modal-backdrop" on:click=move |_| set_show_scene_modal.set(false)>
-                    <div class="modal-panel" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header">
                             <h3>
                                 {move || if let Some(eid) = editing_scene_id.get() {
@@ -1067,9 +1086,9 @@ pub fn AssetsView(
                         <div class="field-group" style="margin-bottom:12px;">
                             <label class="field-label">{move || t("默认 L0 保险库策略", "Default Vault Policy")}</label>
                             <select prop:value=move || sc_vault.get() on:change=move |ev| set_sc_vault.set(event_target_value(&ev))>
-                                <option value="deny">{move || t("禁止访问 (deny)", "deny")}</option>
-                                <option value="metadata-only">{move || t("仅目录 (metadata-only)", "metadata-only")}</option>
-                                <option value="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "ask-each-time")}</option>
+                                <option value="deny" selected=move||sc_vault.get()=="deny">{move || t("禁止访问 (deny)", "deny")}</option>
+                                <option value="metadata-only" selected=move||sc_vault.get()=="metadata-only">{move || t("仅目录 (metadata-only)", "metadata-only")}</option>
+                                <option value="ask-each-time" selected=move||sc_vault.get()=="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "ask-each-time")}</option>
                             </select>
                         </div>
                         <div class="field-group">

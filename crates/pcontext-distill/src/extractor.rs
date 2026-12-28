@@ -1,42 +1,73 @@
 use chrono::Utc;
 use pcontext_core::{slugify, CandidateStatus, ContextKind, InboxCandidate, Priority, Scene};
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::{DistillError, Result};
 use crate::harvest::HarvestedSession;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct LlmDistillConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
 }
 
+pub const LLM_SERVICE: &str = "dev.pcontext.distill";
+
+impl Drop for LlmDistillConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.api_key.zeroize();
+    }
+}
+
 impl LlmDistillConfig {
-    /// Resolve LLM config from `HubConfig.distill` settings first, falling back to environment variables.
-    pub fn from_hub_or_env(settings: &pcontext_core::DistillSettings) -> Option<Self> {
-        if settings.enabled
-            && !settings.base_url.trim().is_empty()
-            && !settings.model.trim().is_empty()
+    pub fn account(id: &str, base: &str) -> String {
+        format!("{}@{}", id, base.trim().trim_end_matches('/'))
+    }
+
+    pub fn validate_url(raw: &str) -> Result<bool> {
+        let url = reqwest::Url::parse(raw.trim())
+            .map_err(|_| DistillError::Distill("Enter a valid base URL".into()))?;
+        let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        if !(url.scheme() == "https" || (local && url.scheme() == "http"))
+            || url.password().is_some()
+            || !url.username().is_empty()
+            || url.query().is_some()
+            || url.fragment().is_some()
         {
-            let api_key = if settings.api_key_env.trim().is_empty() {
-                String::new() // Local keyless gateway (e.g. Ollama / Magpie loopback)
-            } else {
-                std::env::var(&settings.api_key_env).unwrap_or_default()
-            };
-            let is_local =
-                settings.base_url.contains("127.0.0.1") || settings.base_url.contains("localhost");
-            if is_local || !api_key.trim().is_empty() {
-                return Some(Self {
-                    base_url: settings.base_url.clone(),
-                    api_key,
-                    model: settings.model.clone(),
-                });
-            }
+            return Err(DistillError::Distill(
+                "Use HTTPS or loopback HTTP, without credentials or query parameters".into(),
+            ));
         }
-        Self::from_env()
+        Ok(local)
+    }
+
+    /// The disabled state is an explicit local-only choice, even if another app set a key.
+    pub fn from_hub_or_env(settings: &pcontext_core::DistillSettings) -> Option<Self> {
+        if !settings.enabled || settings.model.trim().is_empty() {
+            return None;
+        }
+        let local = Self::validate_url(&settings.base_url).ok()?;
+        let api_key = if let Some(id) = &settings.keychain_id {
+            pcontext_vault::keychain::load(LLM_SERVICE, &Self::account(id, &settings.base_url))
+                .ok()?
+                .to_string()
+        } else if settings.api_key_env.trim().is_empty() {
+            String::new()
+        } else {
+            std::env::var(&settings.api_key_env).unwrap_or_default()
+        };
+        if !local && api_key.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            base_url: settings.base_url.trim().into(),
+            api_key,
+            model: settings.model.clone(),
+        })
     }
 
     /// Discover optional LLM config from environment variables (OpenAI / DeepSeek / custom compatible endpoint).
@@ -89,8 +120,10 @@ struct LlmCandidateDto {
 
 /// Quick connectivity & credential verification for configured OpenAI-compatible distiller endpoint.
 pub fn test_llm_connection(cfg: &LlmDistillConfig) -> Result<String> {
+    LlmDistillConfig::validate_url(&cfg.base_url)?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
     let mut req = client.post(&url).json(&json!({
@@ -107,17 +140,23 @@ pub fn test_llm_connection(cfg: &LlmDistillConfig) -> Result<String> {
     let resp = req.send()?;
     let status = resp.status();
     if !status.is_success() {
-        let body_txt = resp.text().unwrap_or_default();
-        let snippet: String = body_txt.chars().take(180).collect();
-        return Err(DistillError::Distill(format!("HTTP {status}: {snippet}")));
+        return Err(DistillError::Distill(format!("LLM returned HTTP {status}")));
     }
     let body: serde_json::Value = resp.json()?;
     let reply = body["choices"][0]["message"]["content"]
         .as_str()
-        .unwrap_or("OK")
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| DistillError::Distill("Expected a chat completion response".into()))?
         .trim()
         .to_string();
-    Ok(reply)
+    if !cfg.api_key.is_empty() && reply.contains(&cfg.api_key) {
+        return Err(DistillError::Distill("Invalid provider reply".into()));
+    }
+    Ok(pcontext_vault::scrub_secrets(&reply)
+        .scrubbed_text
+        .chars()
+        .take(120)
+        .collect())
 }
 
 /// Extract typed InboxCandidates from a scrubbed session using an OpenAI-compatible LLM API.
@@ -132,14 +171,26 @@ pub fn extract_via_llm(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let mut transcript = String::new();
-    for turn in &session.turns {
+    // Keep the latest context, restore chronology, and avoid sending an empty
+    // request for sessions that consist entirely of redacted messages.
+    let mut recent = Vec::new();
+    let mut bytes = 0;
+    for turn in session.turns.iter().rev() {
+        if turn.text.contains("<REDACTED:") {
+            continue;
+        }
         let snippet: String = turn.text.chars().take(600).collect();
-        transcript.push_str(&format!("[{}]: {}\n", turn.role, snippet));
-        if transcript.len() > 14_000 {
+        let line = format!("[{}]: {}\n", turn.role, snippet);
+        if bytes + line.len() > 14_000 {
             break;
         }
+        bytes += line.len();
+        recent.push(line);
     }
+    if recent.is_empty() {
+        return Ok(vec![]);
+    }
+    let transcript = recent.into_iter().rev().collect::<String>();
 
     let system_prompt = format!(
         "You are PContext Distiller. Given a scrubbed AI coding/assistant session transcript, extract ONLY durable, high-value personal context candidates worth remembering across future sessions.\n\
@@ -154,8 +205,10 @@ pub fn extract_via_llm(
          If nothing is durably reusable, return `{{\"candidates\": []}}`."
     );
 
+    LlmDistillConfig::validate_url(&cfg.base_url)?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(45))
         .build()?;
     let mut req = client.post(&url).json(&json!({
@@ -185,13 +238,30 @@ pub fn extract_via_llm(
         .ok_or_else(|| DistillError::Distill("missing LLM response content".into()))?;
 
     let parsed: serde_json::Value = serde_json::from_str(content)?;
-    let arr = parsed["candidates"].as_array().cloned().unwrap_or_default();
+    let arr = parsed["candidates"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| DistillError::Distill("Missing candidates array".into()))?;
 
+    let had_items = !arr.is_empty();
     let mut out = Vec::new();
     for item_val in arr {
         let Ok(dto) = serde_json::from_value::<LlmCandidateDto>(item_val) else {
             continue;
         };
+        if dto.title.trim().is_empty()
+            || dto.body.trim().is_empty()
+            || dto.title.contains("<REDACTED:")
+            || dto.body.contains("<REDACTED:")
+            || pcontext_core::scrubber::validate_plaintext(&[
+                &dto.title,
+                &dto.body,
+                dto.skill_name.as_deref().unwrap_or(""),
+            ])
+            .is_err()
+        {
+            continue;
+        }
         let (kind, skill_name) = match dto.kind.as_str() {
             "skill" => (
                 ContextKind::Methodology,
@@ -202,7 +272,8 @@ pub fn extract_via_llm(
                 ),
             ),
             "methodology" => (ContextKind::Methodology, None),
-            _ => (ContextKind::Memory, None),
+            "memory" => (ContextKind::Memory, None),
+            _ => continue,
         };
         let priority = match dto.priority.as_deref() {
             Some("critical") => Priority::Critical,
@@ -210,11 +281,14 @@ pub fn extract_via_llm(
             Some("low") => Priority::Low,
             _ => Priority::Normal,
         };
-        let assigned_scenes = if dto.scenes.is_empty() {
-            classify_scenes(&format!("{} {}", dto.title, dto.body), scenes)
-        } else {
-            dto.scenes
-        };
+        let mut assigned_scenes: Vec<_> = dto
+            .scenes
+            .into_iter()
+            .filter(|id| scenes.iter().any(|s| &s.id == id))
+            .collect();
+        if assigned_scenes.is_empty() {
+            assigned_scenes = classify_scenes(&format!("{} {}", dto.title, dto.body), scenes);
+        }
         out.push(InboxCandidate {
             id: make_candidate_id("dist", &dto.title),
             kind,
@@ -230,6 +304,11 @@ pub fn extract_via_llm(
         });
     }
 
+    if had_items && out.is_empty() {
+        return Err(DistillError::Distill(
+            "No valid suggestions in response".into(),
+        ));
+    }
     Ok(out)
 }
 
@@ -243,9 +322,22 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
         if turn.role != "user" {
             continue;
         }
+        let mut within_code = false;
         for raw_line in turn.text.lines() {
             let line = raw_line.trim();
-            if line.chars().count() < 12 || line.chars().count() > 400 {
+            if line.starts_with("```") || line.starts_with("~~~") {
+                within_code = !within_code;
+                continue;
+            }
+            if within_code
+                || line.starts_with(['“', '「', '"', '>'])
+                || line.contains("<REDACTED:")
+                || line.ends_with('?')
+                || line.ends_with('？')
+                || line.starts_with("> ")
+                || line.chars().count() < 8
+                || line.chars().count() > 400
+            {
                 continue;
             }
             let lower = line.to_ascii_lowercase();
@@ -351,9 +443,28 @@ fn is_skill_cue(line: &str, lower: &str) -> bool {
 }
 
 fn is_methodology_cue(line: &str, lower: &str) -> bool {
+    if line
+        .trim_start_matches(['-', '*', ' ', '请'])
+        .strip_prefix("每次")
+        .is_some_and(|rest| {
+            ["必须", "都要", "都先", "务必", "一定要", "都需要"]
+                .iter()
+                .any(|cue| rest.contains(cue))
+        })
+    {
+        return true;
+    }
     let zh_cues = [
         "以后永远",
         "以后统一",
+        "以后每次",
+        "每次都要",
+        "每次都先",
+        "每次都必须",
+        "以后都要",
+        "请始终",
+        "务必先",
+        "不要再",
         "统一使用",
         "下次记得",
         "永远不要",
@@ -399,8 +510,37 @@ fn is_memory_cue(line: &str, lower: &str) -> bool {
 pub fn classify_scenes(text: &str, available_scenes: &[Scene]) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let coding_kw = [
-        "rust", "cargo", "clippy", "git", "code", "crate", "api", "mcp", "sql", "test", "toml",
-        "代码", "编译", "测试", "架构", "提交", "仓库",
+        "rust",
+        "cargo",
+        "clippy",
+        "git",
+        "code",
+        "crate",
+        "api",
+        "mcp",
+        "sql",
+        "test",
+        "toml",
+        "代码",
+        "编译",
+        "测试",
+        "架构",
+        "提交",
+        "仓库",
+        "迁移",
+        "数据库",
+        "回滚",
+        "生产部署",
+        "部署前",
+        "发布前",
+        "生产环境",
+        "单元测试",
+        "上线前",
+        "接口",
+        "deploy",
+        "production environment",
+        "pull request",
+        "rollback",
     ];
     let life_kw = [
         "passport",
@@ -455,15 +595,7 @@ pub fn classify_scenes(text: &str, available_scenes: &[Scene]) -> Vec<String> {
 }
 
 fn make_candidate_id(prefix: &str, raw: &str) -> String {
-    let slug = slugify(raw);
-    let mut full = format!("{prefix}-{slug}");
-    if full.len() > 60 {
-        full.truncate(60);
-        while full.ends_with('-') {
-            full.pop();
-        }
-    }
-    full
+    pcontext_core::review::candidate_id(prefix, raw)
 }
 
 fn summarize_title(line: &str, max_chars: usize) -> String {

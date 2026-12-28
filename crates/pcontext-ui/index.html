@@ -1,11 +1,21 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark light" />
   <title>PContext — Personal Context Hub</title>
   <link data-trunk rel="css" href="styles.css" />
-  <link data-trunk rel="rust" data-wasm-opt="0" />
+  <link data-trunk rel="rust" data-wasm-opt="z" />
 </head>
-<body></body>
+<body>
+  <noscript>PContext 需要启用 JavaScript。Please enable JavaScript for PContext.</noscript>
+  <script>
+    addEventListener("TrunkApplicationStartupFailed", () => {
+      const note = document.createElement("p");
+      note.textContent = "控制台加载失败，请刷新页面或运行 pcontext web。 · Reload the page or run pcontext web.";
+      document.body.append(note);
+    });
+  </script>
+</body>
 </html>

@@ -1,6 +1,8 @@
 pub mod audit;
 pub mod crypto;
 pub mod error;
+pub mod keychain;
+pub mod migration;
 pub mod model;
 pub mod scrubber;
 pub mod store;
@@ -11,7 +13,7 @@ pub use model::{
     AuditEvent, AuditOutcome, EphemeralLease, VaultItemKind, VaultItemMeta, VaultItemSecret,
 };
 pub use scrubber::{scrub_secrets, RedactionRecord, ScrubResult};
-pub use store::{zeroize_and_remove_file, UnlockMode, VaultHeader, VaultStore};
+pub use store::{zeroize_and_remove_file, RecordWrite, UnlockMode, VaultHeader, VaultStore};
 
 #[cfg(test)]
 mod tests {

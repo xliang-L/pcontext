@@ -126,6 +126,9 @@ pub enum PlannedAction {
         name: String,
         link_path: PathBuf,
     },
+    RemoveLegacyMcp {
+        path: PathBuf,
+    },
     UpsertMcpConfig {
         path: PathBuf,
         format: ConfigFormat,

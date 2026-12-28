@@ -5,7 +5,9 @@ pub mod harvest;
 pub mod pipeline;
 
 pub use error::{DistillError, Result};
-pub use extractor::{classify_scenes, extract_heuristic, test_llm_connection, LlmDistillConfig};
+pub use extractor::{
+    classify_scenes, extract_heuristic, test_llm_connection, LlmDistillConfig, LLM_SERVICE,
+};
 pub use harvest::{harvest_adapter_sessions, HarvestedSession, SessionTurn};
 pub use pipeline::{run_sync, SyncOptions, SyncReport};
 
@@ -72,6 +74,11 @@ mod tests {
             enc.finish().unwrap();
         }
 
+        fs::write(
+            home.join(".dsh/sessions/20261228/plain.jsonl"),
+            r#"{"role":"user","content":"每次修改数据库前必须演练备份恢复流程。"}"#,
+        )
+        .unwrap();
         let registry =
             AdapterRegistry::load(&store, home.to_path_buf(), "pcontext".into()).unwrap();
 
@@ -80,7 +87,7 @@ mod tests {
             ..Default::default()
         };
         let report1 = run_sync(&store, &registry, home, &opts).unwrap();
-        assert_eq!(report1.sessions_scanned, 4);
+        assert_eq!(report1.sessions_scanned, 5);
         assert!(report1.secrets_scrubbed >= 1);
         assert!(report1.candidates_queued >= 4);
 
@@ -100,7 +107,7 @@ mod tests {
             .iter()
             .any(|c| c.body.contains("身份证") && c.scenes.contains(&"life-admin".to_string())));
 
-        // Second sync with unchanged files MUST skip all 4 sessions (incremental cursor!)
+        // Second sync with unchanged files MUST skip all 5 sessions (incremental cursor!)
         let report2 = run_sync(&store, &registry, home, &opts).unwrap();
         assert_eq!(report2.sessions_scanned, 0);
         assert_eq!(report2.candidates_queued, 0);

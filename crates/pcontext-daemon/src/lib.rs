@@ -1,4 +1,6 @@
 pub mod agent_files_api;
+pub mod launch;
+mod migration;
 pub mod routes;
 pub mod state;
 
@@ -9,7 +11,6 @@ use std::time::Duration;
 use pcontext_adapters::AdapterRegistry;
 use pcontext_core::PContextStore;
 use pcontext_distill::{run_sync, SyncOptions};
-use tokio::net::TcpListener;
 
 pub use routes::build_router;
 pub use state::{AppState, ApprovalDecision, DaemonEvent, PendingApprovalView};
@@ -108,15 +109,7 @@ pub async fn serve(
 }
 
 pub async fn serve_with_state(state: AppState, addr: SocketAddr) -> Result<(), DaemonError> {
-    state.store.ensure_initialized()?;
-    let listener = TcpListener::bind(addr).await?;
-    let bound_port = listener.local_addr()?.port();
-    state.set_listen_port(bound_port);
-    spawn_auto_sync_loop(state.clone());
-    spawn_vault_autolock_loop(state.clone());
-    let router = build_router(state);
-    axum::serve(listener, router).await?;
-    Ok(())
+    launch::LocalDaemon::bind(state, addr)?.serve().await
 }
 
 #[cfg(test)]
@@ -215,21 +208,25 @@ mod tests {
 
         // Wait for the pending JIT approval to arrive in daemon (requires admin token!)
         let client = reqwest::Client::new();
-        let req_id = loop {
-            let pending: Value = client
-                .get(format!("{base_url}/api/approvals/pending"))
-                .header("X-PContext-Token", &token)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if let Some(first) = pending["pending"].as_array().and_then(|a| a.first()) {
-                break first["request_id"].as_str().unwrap().to_string();
+        let req_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending: Value = client
+                    .get(format!("{base_url}/api/approvals/pending"))
+                    .header("X-PContext-Token", &token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if let Some(first) = pending["pending"].as_array().and_then(|a| a.first()) {
+                    break first["request_id"].as_str().unwrap().to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        };
+        })
+        .await
+        .expect("No JIT approval arrived within five seconds");
 
         // An unauthenticated local shell `curl` MUST NOT be able to self-approve!
         let rogue_approve = client

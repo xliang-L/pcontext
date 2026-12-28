@@ -6,11 +6,13 @@ use chrono::Utc;
 use walkdir::WalkDir;
 
 use crate::error::{CoreError, Result};
+use crate::files::{create_new, write_atomic};
 use crate::markdown::{parse_context_item, parse_skill_md, render_context_item};
 use crate::model::{
     validate_id, CandidateStatus, ContextItem, ContextKind, HarnessBinding, HubConfig,
     InboxCandidate, ItemSource, ItemStatus, Priority, Scene, SceneDefaults, SkillMeta, VaultAccess,
 };
+use crate::{ReviewAction, ReviewEdit};
 
 #[derive(Debug, Clone)]
 pub enum ApprovedOutcome {
@@ -25,6 +27,7 @@ pub struct PContextStore {
 
 impl PContextStore {
     pub fn new(root: PathBuf) -> Self {
+        let root = std::path::absolute(&root).unwrap_or(root);
         Self { root }
     }
 
@@ -134,7 +137,9 @@ impl PContextStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(self.vault_dir(), fs::Permissions::from_mode(0o700));
+            for dir in [self.runtime_dir(), self.vault_dir(), self.backups_dir()] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            }
             let _ = fs::set_permissions(
                 self.runtime_dir().join("ephemeral"),
                 fs::Permissions::from_mode(0o700),
@@ -151,7 +156,7 @@ impl PContextStore {
 
         if !self.config_path().exists() {
             let cfg = HubConfig::default();
-            fs::write(self.config_path(), toml::to_string_pretty(&cfg)?)?;
+            write_atomic(&self.config_path(), toml::to_string_pretty(&cfg)?)?;
         }
 
         // Seed starter scenes only if missing
@@ -173,7 +178,7 @@ impl PContextStore {
 
     pub fn save_config(&self, cfg: &HubConfig) -> Result<()> {
         self.ensure_initialized()?;
-        fs::write(self.config_path(), toml::to_string_pretty(cfg)?)?;
+        write_atomic(&self.config_path(), toml::to_string_pretty(cfg)?)?;
         Ok(())
     }
 
@@ -205,12 +210,48 @@ impl PContextStore {
         Ok(toml::from_str(&raw)?)
     }
 
+    pub fn create_scene(&self, scene: &Scene) -> Result<PathBuf> {
+        self.write_scene(scene, true)
+    }
+
     pub fn save_scene(&self, scene: &Scene) -> Result<PathBuf> {
-        self.ensure_initialized()?;
+        self.write_scene(scene, false)
+    }
+
+    fn write_scene(&self, scene: &Scene, exclusive: bool) -> Result<PathBuf> {
         validate_id(&scene.id)?;
+        let _guard = self.lock("scenes")?;
+        if scene.name.trim().is_empty() || (scene.id == "core" && !scene.inherits.is_empty()) {
+            return Err(CoreError::Conflict(
+                "Scene needs a name and core must have no parents".into(),
+            ));
+        }
+        let mut graph: std::collections::HashMap<_, _> = self
+            .list_scenes()?
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        graph.insert(scene.id.clone(), scene.clone());
+        crate::compiler::resolve_graph(&graph, std::slice::from_ref(&scene.id))?;
         let path = self.scenes_dir().join(format!("{}.toml", scene.id));
-        fs::write(&path, toml::to_string_pretty(scene)?)?;
+        let rendered = toml::to_string_pretty(scene)?;
+        if exclusive {
+            create_new(&path, rendered)?;
+        } else {
+            write_atomic(&path, rendered)?;
+        }
         Ok(path)
+    }
+
+    pub fn validate_scenes(&self, scenes: &[String]) -> Result<()> {
+        if scenes.is_empty() {
+            return Err(CoreError::Conflict("Select at least one scene".into()));
+        }
+        for scene in scenes {
+            validate_id(scene)?;
+        }
+        crate::resolve_scenes(self, scenes)?;
+        Ok(())
     }
 
     pub fn find_scene_references(&self, id: &str) -> Result<Vec<String>> {
@@ -218,6 +259,11 @@ impl PContextStore {
         for s in self.list_scenes()? {
             if s.id != id && s.inherits.iter().any(|p| p == id) {
                 refs.push(format!("scene:{}", s.id));
+            }
+        }
+        for project in self.load_config()?.projects {
+            if project.scenes.iter().any(|s| s == id) {
+                refs.push(format!("project:{}", project.path.display()));
             }
         }
         for b in self.list_bindings()? {
@@ -228,8 +274,13 @@ impl PContextStore {
             }
         }
         for item in self.list_context_items(None)? {
-            if item.status == ItemStatus::Active && item.scenes.iter().any(|sc| sc == id) {
+            if item.scenes.iter().any(|sc| sc == id) {
                 refs.push(format!("{}:{}", item.kind, item.id));
+            }
+        }
+        for candidate in self.list_inbox(true)? {
+            if candidate.scenes.iter().any(|sc| sc == id) {
+                refs.push(format!("inbox:{}", candidate.id));
             }
         }
         for sk in self.list_skills()? {
@@ -243,6 +294,7 @@ impl PContextStore {
     pub fn delete_scene(&self, id: &str) -> Result<bool> {
         self.ensure_initialized()?;
         validate_id(id)?;
+        let _guard = self.lock("scenes")?;
         if id == "core" {
             return Err(CoreError::InvalidId(
                 "cannot delete built-in 'core' scene".into(),
@@ -273,17 +325,31 @@ impl PContextStore {
         }
     }
 
+    pub fn create_context_item(&self, item: &ContextItem) -> Result<PathBuf> {
+        self.write_context_item(item, true)
+    }
+
     pub fn save_context_item(&self, item: &ContextItem) -> Result<PathBuf> {
+        self.write_context_item(item, false)
+    }
+
+    fn write_context_item(&self, item: &ContextItem, exclusive: bool) -> Result<PathBuf> {
         self.ensure_initialized()?;
         validate_id(&item.id)?;
-        for scene in &item.scenes {
-            validate_id(scene)?;
+        self.validate_scenes(&item.scenes)?;
+        crate::scrubber::validate_plaintext(&[&item.title, &item.body])?;
+        if item.title.trim().is_empty() || item.body.trim().is_empty() {
+            return Err(CoreError::Conflict("Title and body cannot be blank".into()));
         }
         let dir = self.item_dir(item.kind);
         fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}.md", item.id));
         let rendered = render_context_item(item)?;
-        fs::write(&path, rendered)?;
+        if exclusive {
+            create_new(&path, rendered)?;
+        } else {
+            write_atomic(&path, rendered)?;
+        }
         Ok(path)
     }
 
@@ -396,12 +462,19 @@ impl PContextStore {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
+            if entry.file_type()?.is_dir() && !entry.file_name().to_string_lossy().starts_with('.')
+            {
                 let skill_md = path.join("SKILL.md");
                 if skill_md.is_file() {
                     let raw = fs::read_to_string(&skill_md)?;
                     let meta = parse_skill_md(&raw, &path, &skill_md)?;
-                    skills.insert(meta.name.clone(), meta);
+                    validate_id(&meta.name)?;
+                    if skills.insert(meta.name.clone(), meta).is_some() {
+                        return Err(CoreError::Conflict(format!(
+                            "Duplicate skill name in {}",
+                            path.display()
+                        )));
+                    }
                 }
             }
         }
@@ -427,20 +500,18 @@ impl PContextStore {
     ) -> Result<PathBuf> {
         self.ensure_initialized()?;
         validate_id(name)?;
+        self.validate_scenes(scenes)?;
+        let _guard = self.lock("skills")?;
         let skill_dir = self.skills_dir().join(name);
+        if skill_dir.is_symlink() || self.list_skills()?.iter().any(|s| s.name == name) {
+            return Err(CoreError::Conflict(format!(
+                "Skill '{name}' already exists. Use skill edit."
+            )));
+        }
         fs::create_dir_all(&skill_dir)?;
         let skill_md = skill_dir.join("SKILL.md");
-        let scenes_yaml = scenes
-            .iter()
-            .map(|s| format!("\"{s}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let content = format!(
-            "---\nname: {name}\ndescription: {}\nscenes: [{scenes_yaml}]\n---\n\n{}\n",
-            serde_yaml::to_string(description)?.trim(),
-            body.trim()
-        );
-        fs::write(&skill_md, content)?;
+        let content = crate::markdown::render_skill_md(None, name, description, scenes, body)?;
+        create_new(&skill_md, content)?;
         Ok(skill_md)
     }
 
@@ -453,27 +524,37 @@ impl PContextStore {
     ) -> Result<SkillMeta> {
         self.ensure_initialized()?;
         validate_id(name)?;
+        let _guard = self.lock("skills")?;
         let (meta, raw) = self.load_skill_body(name)?;
         let existing_body = crate::markdown::split_frontmatter(&raw, &meta.skill_md_path)
             .map(|(_, b)| b.to_string())
-            .unwrap_or(raw);
+            .unwrap_or_else(|_| raw.clone());
         let new_desc = description.unwrap_or(meta.description);
         let new_scenes = scenes.filter(|v| !v.is_empty()).unwrap_or(meta.scenes);
-        for sc in &new_scenes {
-            validate_id(sc)?;
-        }
+        self.validate_scenes(&new_scenes)?;
         let new_body = body.unwrap_or(existing_body);
-        self.create_skill(name, &new_desc, &new_scenes, &new_body)?;
-        let (updated_meta, _) = self.load_skill_body(name)?;
+        let content =
+            crate::markdown::render_skill_md(Some(&raw), name, &new_desc, &new_scenes, &new_body)?;
+        let updated_meta = parse_skill_md(&content, &meta.dir, &meta.skill_md_path)?;
+        write_atomic(&meta.skill_md_path, content)?;
         Ok(updated_meta)
     }
 
     pub fn delete_skill(&self, name: &str) -> Result<bool> {
         self.ensure_initialized()?;
         validate_id(name)?;
-        let skill_dir = self.skills_dir().join(name);
-        if skill_dir.is_dir() {
-            fs::remove_dir_all(skill_dir)?;
+        let _guard = self.lock("skills")?;
+        if let Some(skill) = self.list_skills()?.into_iter().find(|s| s.name == name) {
+            let dir = self.backups_dir().join("skills");
+            fs::create_dir_all(&dir)?;
+            fs::rename(
+                skill.dir,
+                dir.join(format!(
+                    "{}-{}",
+                    name,
+                    Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
+                )),
+            )?;
             Ok(true)
         } else {
             Ok(false)
@@ -488,7 +569,7 @@ impl PContextStore {
         let path = self
             .bindings_dir()
             .join(format!("{}.toml", binding.harness));
-        fs::write(&path, toml::to_string_pretty(binding)?)?;
+        write_atomic(&path, toml::to_string_pretty(binding)?)?;
         Ok(path)
     }
 
@@ -500,7 +581,13 @@ impl PContextStore {
             return Err(CoreError::BindingNotFound(harness.to_string()));
         }
         let raw = fs::read_to_string(path)?;
-        Ok(toml::from_str(&raw)?)
+        let binding: HarnessBinding = toml::from_str(&raw)?;
+        if binding.harness != harness {
+            return Err(CoreError::Conflict(format!(
+                "Binding ID does not match {harness}.toml"
+            )));
+        }
+        Ok(binding)
     }
 
     pub fn delete_binding(&self, harness: &str) -> Result<bool> {
@@ -524,6 +611,12 @@ impl PContextStore {
             if path.extension().and_then(|e| e.to_str()) == Some("toml") {
                 let raw = fs::read_to_string(&path)?;
                 let binding: HarnessBinding = toml::from_str(&raw)?;
+                if path.file_stem().and_then(|v| v.to_str()) != Some(binding.harness.as_str()) {
+                    return Err(CoreError::Conflict(format!(
+                        "Binding ID does not match {}",
+                        path.display()
+                    )));
+                }
                 bindings.insert(binding.harness.clone(), binding);
             }
         }
@@ -535,8 +628,9 @@ impl PContextStore {
     pub fn add_inbox_candidate(&self, candidate: &InboxCandidate) -> Result<PathBuf> {
         self.ensure_initialized()?;
         validate_id(&candidate.id)?;
+        crate::scrubber::validate_plaintext(&[&candidate.title, &candidate.body])?;
         let path = self.inbox_dir().join(format!("{}.toml", candidate.id));
-        fs::write(&path, toml::to_string_pretty(candidate)?)?;
+        create_new(&path, toml::to_string_pretty(candidate)?)?;
         Ok(path)
     }
 
@@ -562,23 +656,8 @@ impl PContextStore {
         &self,
         candidate_id: &str,
         override_scenes: Option<Vec<String>>,
-    ) -> Result<ContextItem> {
+    ) -> Result<ApprovedOutcome> {
         self.approve_inbox_with_edits(candidate_id, None, None, override_scenes, None)
-            .map(|res| match res {
-                ApprovedOutcome::Context(item) => item,
-                ApprovedOutcome::Skill(meta) => ContextItem {
-                    id: meta.name.clone(),
-                    kind: ContextKind::Methodology,
-                    title: meta.name,
-                    scenes: meta.scenes,
-                    priority: Priority::High,
-                    confidence: 1.0,
-                    status: ItemStatus::Active,
-                    source: None,
-                    updated_at: Utc::now(),
-                    body: meta.description,
-                },
-            })
     }
 
     /// Approve a Review Inbox candidate with optional inline edits or promotion into an L3 Skill bundle.
@@ -614,7 +693,22 @@ impl PContextStore {
         override_priority: Option<Priority>,
         promote_as_skill: Option<String>,
     ) -> Result<ApprovedOutcome> {
-        self.ensure_initialized()?;
+        self.review(
+            candidate_id,
+            ReviewEdit {
+                title: override_title,
+                body: override_body,
+                scenes: override_scenes,
+                kind: override_kind,
+                priority: override_priority,
+                promote_as_skill,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn review(&self, candidate_id: &str, edit: ReviewEdit) -> Result<ApprovedOutcome> {
+        let _guard = self.lock("review")?;
         validate_id(candidate_id)?;
         let path = self.inbox_dir().join(format!("{candidate_id}.toml"));
         if !path.exists() {
@@ -623,22 +717,39 @@ impl PContextStore {
         let raw = fs::read_to_string(&path)?;
         let mut cand: InboxCandidate = toml::from_str(&raw)?;
 
-        let title = override_title
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| cand.title.clone());
-        let body = override_body
-            .filter(|b| !b.trim().is_empty())
-            .unwrap_or_else(|| cand.body.clone());
-        let scenes = override_scenes
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| cand.scenes.clone());
-        let kind = override_kind.unwrap_or(cand.kind);
-        let priority = override_priority.unwrap_or(cand.priority);
-
-        let target_skill = promote_as_skill
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| cand.skill_name.clone());
-
+        if cand.status != CandidateStatus::Pending {
+            return Err(CoreError::Conflict("Candidate already reviewed".into()));
+        }
+        if cand.is_vault_hint {
+            return Err(CoreError::Conflict(
+                "Save the credential in the vault or dismiss this reminder".into(),
+            ));
+        }
+        let title = edit.title.unwrap_or_else(|| cand.title.clone());
+        let body = edit.body.unwrap_or_else(|| cand.body.clone());
+        let scenes = edit.scenes.unwrap_or_else(|| cand.scenes.clone());
+        let priority = edit.priority.unwrap_or(cand.priority);
+        let kind = edit.kind.unwrap_or(cand.kind);
+        self.validate_scenes(&scenes)?;
+        if title.trim().is_empty() || body.trim().is_empty() {
+            return Err(CoreError::Conflict("Title and body cannot be empty".into()));
+        }
+        crate::scrubber::validate_plaintext(&[&title, &body])?;
+        let target_skill = edit
+            .promote_as_skill
+            .or_else(|| cand.skill_name.clone())
+            .filter(|s| !s.trim().is_empty());
+        if target_skill.is_some() && edit.action != ReviewAction::Create {
+            return Err(CoreError::Conflict(
+                "An existing context entry cannot be replaced by a skill".into(),
+            ));
+        }
+        cand.title = title.clone();
+        cand.body = body.clone();
+        cand.kind = kind;
+        cand.priority = priority;
+        cand.scenes = scenes.clone();
+        cand.skill_name = target_skill.clone();
         let outcome = if let Some(skill_slug) = target_skill {
             let safe_name = crate::model::slugify(&skill_slug);
             let skill_md_path = self.create_skill(&safe_name, &title, &scenes, &body)?;
@@ -654,7 +765,7 @@ impl PContextStore {
                 skill_md_path,
             })
         } else {
-            let item = ContextItem {
+            let mut item = ContextItem {
                 id: cand.id.clone(),
                 kind,
                 title,
@@ -670,17 +781,61 @@ impl PContextStore {
                 updated_at: Utc::now(),
                 body,
             };
-            self.save_context_item(&item)?;
+            match edit.action {
+                ReviewAction::Create => {
+                    if edit.target_id.is_some() {
+                        return Err(CoreError::Conflict(
+                            "Select update or supersede to change another entry".into(),
+                        ));
+                    }
+                    self.create_context_item(&item)?;
+                }
+                ReviewAction::Update | ReviewAction::Supersede => {
+                    let target = edit.target_id.as_deref().ok_or_else(|| {
+                        CoreError::Conflict("Choose the existing entry to update".into())
+                    })?;
+                    let mut old = self.get_context_item(kind, target)?;
+                    if old.status != ItemStatus::Active
+                        || edit
+                            .expected_updated_at
+                            .is_some_and(|t| t != old.updated_at)
+                    {
+                        return Err(CoreError::Conflict(
+                            "Entry changed. Reload its current version before approving.".into(),
+                        ));
+                    }
+                    let backups = self.backups_dir().join("context").join(kind.to_string());
+                    fs::create_dir_all(&backups)?;
+                    let backup = backups.join(format!(
+                        "{}-{}.md",
+                        target,
+                        Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
+                    ));
+                    create_new(&backup, render_context_item(&old)?)?;
+                    if edit.action == ReviewAction::Update {
+                        item.id = old.id;
+                        self.save_context_item(&item)?;
+                    } else {
+                        self.create_context_item(&item)?;
+                        old.status = ItemStatus::Archived;
+                        old.updated_at = Utc::now();
+                        if let Err(err) = self.save_context_item(&old) {
+                            self.delete_context_item(kind, &item.id)?;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
             ApprovedOutcome::Context(item)
         };
 
         cand.status = CandidateStatus::Approved;
-        fs::write(&path, toml::to_string_pretty(&cand)?)?;
+        write_atomic(&path, toml::to_string_pretty(&cand)?)?;
         Ok(outcome)
     }
 
     pub fn dismiss_inbox_candidate(&self, candidate_id: &str) -> Result<()> {
-        self.ensure_initialized()?;
+        let _guard = self.lock("review")?;
         validate_id(candidate_id)?;
         let path = self.inbox_dir().join(format!("{candidate_id}.toml"));
         if !path.exists() {
@@ -688,8 +843,11 @@ impl PContextStore {
         }
         let raw = fs::read_to_string(&path)?;
         let mut cand: InboxCandidate = toml::from_str(&raw)?;
+        if cand.status != CandidateStatus::Pending {
+            return Err(CoreError::Conflict("Candidate already reviewed".into()));
+        }
         cand.status = CandidateStatus::Dismissed;
-        fs::write(&path, toml::to_string_pretty(&cand)?)?;
+        write_atomic(&path, toml::to_string_pretty(&cand)?)?;
         Ok(())
     }
 }

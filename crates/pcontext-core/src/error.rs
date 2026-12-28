@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
+    #[error("{0}")]
+    Conflict(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

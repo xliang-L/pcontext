@@ -1,137 +1,114 @@
 # PContext
 
-<p align="center">
-  <strong>Personal Context, Owned by You.</strong><br/>
-  一个本地优先、全 Rust 构建的个人上下文中枢：统一管理加密身份授权网关（L0）、长期记忆（L1）、个人方法论（L2）与 Skills（L3），并按「场景」安全、选择性地投影到任意 AI Harness。
-</p>
+[English](README.md) · **简体中文** · [工具接入说明](docs/HARNESS-ADAPTERS.md) · [架构草案](docs/RFC-0001-architecture.md)
 
-<p align="center">
-  <a href="./README.md">English</a> | <strong>简体中文</strong>
-</p>
+**在一处维护常用规则，让不同的 AI 工具只看到你选定的内容。** 例如，把“数据迁移前先验证备份”交给 Codex 和 Claude Code，把生活事务留在另一个场景。你可以先整理已有的指令文件，全程无需配置模型或保险库。
 
-<p align="center">
-  <a href="./docs/RFC-0001-architecture.md">架构设计 RFC</a> ·
-  <a href="./docs/HARNESS-ADAPTERS.md">Harness 适配器规范</a> ·
-  <a href="#演进路线">演进路线</a>
-</p>
+当前源码为 **0.6.0-rc.1 候选版**。这里的用法针对当前代码。架构草案还包含未来计划。
 
----
+## 先体验，不接入自己的工具
 
-## 为什么做 PContext？
+拿到 macOS 压缩包后，先完整解压，再双击同目录的 **PContext 体验.command**。已安装 CLI 时可直接运行 `pcontext demo`，源码构建后运行 `./target/release/pcontext demo`。浏览器会打开一份临时资料库。
 
-今天我们每天都在同时使用多个 AI Harness——**Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness (`dsh`)**、Cursor 等——但它们彼此完全割裂：
+1. 进入「提炼收件箱」，展开「发布检查」的相似规则，选择「保留原 ID 更新」。
+2. 回到「工具与挂载」，点击「一键全部同步」。
+3. 进入「指令文件」，对照示例 Codex 与 Claude Code 文件。两边都会出现新增的复核要求，私人出行偏好仍在另一个场景中。
+4. 点击「结束体验」并确认，或在启动终端按 `Ctrl+C`。关闭浏览器标签页不会停止本地服务。
 
-- **上下文孤岛**：每个 Harness 都有自己的 `CLAUDE.md`、`AGENTS.md`、`skills/`、MCP 配置和会话日志；每换一个新工具，都要重新教一遍「我是谁、我的规范是什么、我有哪些技能」。
-- **经验流失**：日常在各个 Session 里沉淀下来的个人方法论、踩坑教训、高频工作流，全散落在各自的聊天记录里，无法跨工具复用。
-- **全量注入既危险又污染上下文**：把实名身份、账号、证件照片塞进写代码的 Harness 是严重的安全隐患；把无关记忆塞进后端调试则会迅速吃光 Token、拉低效果。
+示例资料库和工具目录都是临时创建的。体验模式关闭外部目录、真实凭据、模型配置与备份。请勿输入真实资料。正常结束时会删除本次示例数据。
 
-**PContext** 致力于成为 AI 原生个人的 **本地上下文底座（Local-First Personal Context Hub）**：全栈采用 **Rust** 构建，提供类似 **Magpie** 的多端协同体验（本地守护进程 + 原生轻量桌面/菜单栏应用 + 内嵌 6 页签双语 Web 控制台 + CLI + 作用域热重载 MCP Server）。
+## 第一次打开
 
-```text
-  Claude Code / Codex / Antigravity / DeepSeek Harness (dsh) / 任意新 Harness
-       │                                                              ▲
-       │  (1) 增量采集会话日志 + 本地先脱敏                             │  (4) 按「场景」选择性挂载与一键同步
-       ▼                                                              │      • 静态投影（中英精准 Token 预算 + Skills）
-  ┌───────────────────────────────────────────────────────────────────┴──┐
-  │                        PContext Local Daemon                         │
-  │    (127.0.0.1 · 会话令牌鉴权 · Web 控制台 · 桌面应用 · CLI · 热重载 MCP)  │
-  │                                                                      │
-  │   [L0 Vault · Agent JIT 网关] 实名身份、证件照与高频填表字段           │
-  │                              → 永不直注 Prompt · 按次弹窗授权 + 自动锁定│
-  │   [L1 画像与长期记忆]        按场景归类的事实、偏好与项目背景（支持归档）│
-  │   [L2 方法论与行为准则]      个人工程品味、决策框架、踩坑清单            │
-  │   [L3 Skills 与工具]         可跨平台挂载的 SKILL.md（支持在线编辑）     │
-  │                                                                      │
-  │   [提炼引擎 + 批量审阅收件箱] 离线/LLM 提炼 → 人工批量审阅入库           │
-  └──────────────────────────────────────────────────────────────────────┘
-```
-
-## 核心能力
-
-- **四层个人上下文模型（严格安全隔离 + 完整增删改查）**
-  - **L0 · 加密保险库（Agent JIT 授权网关）**：专用于实名身份字段、关键证件照与高频填表资料。XChaCha20-Poly1305 独立加密 + OS Keychain / Argon2id，**绝不写入系统提示词**；提供**空闲自动锁定**、**每启动随机 256-bit 会话令牌鉴权**（防本机任意进程 `curl` 绕过与跨端口 CSRF）、即时人工审批（JIT Approval）、一键复制、内存直出 `no-store` 证件预览与不可篡改审计日志。
-  - **L1 · 个人画像与长期记忆**：面向人的明文 Markdown + YAML 存储，支持在线编辑、**归档/恢复（Archived）**与按需刷新的 SQLite FTS5 全文检索。
-  - **L2 · 个人方法论与准则**：跨会话沉淀编码规范、决策框架与避坑清单，按优先级与**中英双语精准 Token 预算**静态编译投影。
-  - **L3 · 可迁移 Skills 与本机雷达**：自动扫描并去重汇总本机全部 Harness 的外部 Skills，支持**勾选批量纳管/同步更新**，并可在控制台直接在线编辑 `SKILL.md` 与归属场景。
-- **场景隔离、同步感知与 MCP 热重载**
-  - 按可组合的 **Scene（场景）**（如 `core`、`coding`、`life-admin`、自定义场景）做最小权限挂载，删除场景时自动执行**引用完整性保护**。
-  - 修改记忆/方法论/Skills 后自动检测已挂载 Harness 的 **待同步（Out-of-Sync）** 状态，支持工作台**一键全量重投影**（`pcontext reapply`）或在设置中开启**变更后自动同步**。
-  - 挂载更新采用 **Patch 合并**，不会覆盖你的 `max_static_tokens`、`write_policy`、`allowed_scenes` 与 `ephemeral_ttl_seconds` 高级参数；运行中的 **MCP Server 实时热重载 Binding**，改完权限无需重启 Harness。
-- **Agent Files 指令文件雷达工作台**
-  - 自动发现全局与工作区项目级 `CLAUDE.md`、`AGENTS.md`、`GEMINI.md`、`.cursorrules`、`.cursor/rules/*.mdc`、`copilot-instructions.md`。
-  - 分区可视化编辑器自动隔离「手写规则区」与「PContext 托管场景块」，支持保存前 **Unified Diff 预览**、**一键去重整理**、**模板生成**、**时光机历史快照回滚**与**脱敏反向吸收**。
-- **跨 Harness 自动提炼与批量审阅收件箱**
-  - 增量扫描四大 Harness 会话日志（含 `dsh` 原生 `zstd` 解码与 T3 Code Antigravity 路径），**本地先脱敏再提炼**；支持离线启发式与 OpenAI / DeepSeek / Magpie 本地网关 / Ollama（内置连通性测试与清晰的 LLM 回退告警）。
-  - 支持行内修改标题/正文/场景/类型/优先级、**批量批准/批量忽略**、查看历史记录、一键沉淀为 L3 Skill；检测到敏感凭证提示（Vault Hint）时自动引导至 L0 保险库录入，避免污染明文记忆。
-- **6 页签双语控制台（`中文 / EN`）+ 主流工具一键预设**
-  - 精简收敛为 **6 大清晰入口**：`工作台`、`提炼收件箱`、`知识与技能（记忆/Skills/场景）`、`指令文件`、`L0 保险库（资产/审计日志）`、`设置`。
-  - 内置 **3 步零摩擦冷启动向导**、可点击跳转统计卡、全部危险操作二次确认，以及 **Cursor / Windsurf / OpenCode / Cline / GitHub Copilot** 一键适配器模板预设。
-
-## 快速开始（v0.5.0 实测可用）
+- **拿到 macOS 本地包**，先把 `PContext.app` 放到固定目录，再打开应用。关掉窗口后可以从菜单栏或程序坞重新打开。要结束应用，请在菜单栏右键选择退出。包内的 `pcontext` 可单独运行，自带 Web 界面。本地测试包只做了临时签名，未经 Apple 公证。
+- **已有 CLI**，运行 `pcontext web` 即可初始化并打开控制台。第一次启动的终端需要保持运行。再运行一次会复用同一数据目录的服务。
+- **从源码开始**，需要 [Rust 与 rustup](https://rustup.rs/)、系统 C/C++ 构建工具和 Bash。在仓库根目录执行下列命令。脚本会检查 WASM 目标和 Trunk，缺少时自动安装，然后编译并嵌入前端。首次构建需要联网获取依赖，Trunk 会准备 wasm-bindgen 和 wasm-opt。
 
 ```bash
-git clone https://github.com/xliang-L/pcontext.git
-cd pcontext
-
-# 可选：重新编译纯 Rust Leptos WASM 前端（自动嵌入 pcontext-daemon）
-rustup target add wasm32-unknown-unknown
-(cd crates/pcontext-ui && trunk build --release)
-
-# 安装单二进制 Rust CLI（pcontext）
-cargo install --path crates/pcontext-cli
-
-# 1. 初始化 ~/.pcontext 与 L0 加密保险库（系统钥匙串或主口令）
-pcontext init
-pcontext vault init --keychain   # 或：--passphrase "<你的口令>"
-pcontext doctor
-
-# 2. 零冷启动：扫描本机指令文件与 Skills，反向吸收或批量纳管
-pcontext scan --workspace ~/Projects
-pcontext absorb ~/.claude/CLAUDE.md --scenes coding
-pcontext skill adopt --all --scenes coding
-
-# 3. 录入/编辑个人规则与加密身份资料
-pcontext methodology add --title "Rust 错误处理" --body "库 crate 使用 thiserror，入口使用 anyhow。" --scenes coding --priority high
-pcontext methodology edit rust-error --priority critical
-pcontext vault add-record cn-identity --kind identity --label "个人实名资料" --scenes life-admin --policy ask-each-time --field full_name="..." --field phone="..."
-pcontext vault add-asset  cn-id-front ./id_front.jpg --label "身份证正面" --scenes life-admin --policy ask-each-time
-
-# 4. 跨 Harness 自动采集脱敏并提炼候选进入收件箱
-pcontext sync --offline          # 离线模式（配置 DEEPSEEK_API_KEY / OPENAI_API_KEY 或在设置页配置本地网关即启用 LLM）
-pcontext inbox list
-
-# 5. 按场景选择性挂载到任意 Harness（支持 --dry-run 预览、reapply 同步与 detach 干净回滚）
-pcontext attach claude-code --scenes core,coding --vault deny --dry-run
-pcontext attach claude-code --scenes core,coding --vault deny
-pcontext attach codex       --scenes core,coding --vault deny
-pcontext attach antigravity --scenes core,coding --vault deny
-pcontext attach dsh         --scenes core,life-admin --vault ask-each-time
-pcontext reapply            # 变更记忆/Skills 后一键重新投影全部已挂载 Harness
-
-# 6. 启动带会话鉴权的本地 Web 控制台或 Tauri v2 原生菜单栏桌面应用
-pcontext web                                                   # 自动附带一次性会话令牌打开 http://127.0.0.1:4720
-cargo run --manifest-path apps/pcontext-desktop/Cargo.toml     # 原生菜单栏桌面应用
+./scripts/build.sh
+./target/release/pcontext web
 ```
 
-## 设计文档
+如需安装到 Cargo 的可执行目录，使用 `./scripts/build.sh --install`。只构建桌面可执行文件用 `./scripts/build.sh --desktop`。在 macOS 上运行 `./scripts/package-macos.sh` 会在 `artifacts/` 生成应用包、CLI、ZIP、DMG 和校验文件。打包需要 Xcode 命令行工具以及 Tauri CLI 2，未安装后者时脚本通过 npx 调用指定版本。重新打包可设置 `PCONTEXT_OUTPUT` 指向新目录。
 
-- **[RFC-0001：系统架构设计](./docs/RFC-0001-architecture.md)** — 完整说明四层存储模型、场景编译器、L0 加密保险库与 JIT 授权协议、跨 Harness 提炼管道、全 Rust Cargo Workspace 结构及多端交互设计。
-- **[Harness 适配器规范](./docs/HARNESS-ADAPTERS.md)** — 详细定义 Claude Code、Codex、Antigravity、DeepSeek Harness (`dsh`) 四大 Harness 的接入路径、外科手术式配置编辑规则、日志采集格式与自定义 `adapter.toml` 扩展标准。
+单独运行 `cargo install --path crates/pcontext-cli` 前必须先在 `crates/pcontext-ui` 运行 `trunk build --release --locked`。只有明确需要无界面版本时才使用 `PCONTEXT_CLI_ONLY=1`。
 
-## 演进路线
+## 先试一条规则
 
-- [x] **V0.0 · 架构与规范** — 完成架构 RFC、安全模型与四大 Harness 适配器规范。
-- [x] **V0.1 · Rust 核心 + 单向挂载 + 作用域 MCP** — 完成 Cargo Workspace、Scene DAG 编译器、四大 Harness `attach`/`detach`/`--dry-run`、声明式 `adapter.toml`、SQLite FTS5 与场景隔离 MCP Server。
-- [x] **V0.2 · 加密保险库 + 本地 Daemon + Web/桌面应用** — 完成 `pcontext-vault`（XChaCha20-Poly1305 + Argon2id / OS Keychain + 加密证件库 + TTL 自动擦除 + 审计日志）、`pcontext-daemon`、Leptos 0.7 WASM Web 控制台与 Tauri v2 菜单栏桌面端。
-- [x] **V0.3 · 跨 Harness 自动提炼闭环 + Review Inbox** — 完成四大 Harness 增量游标日志采集（含 `dsh` 原生 `zstd` 解码与 T3 Code Antigravity 路径）、本地敏感信息脱敏与离线/LLM 双模式提炼。
-- [x] **V0.4 · 指令文件雷达工作台 + 外部 Skills 雷达 + 后台自动采集** — 完成全局与项目级指令文件扫描、分区 Diff 编辑器、一键去重、时光机回滚、脱敏反向吸收与路由诊断。
-- [x] **V0.5 · 产品闭环与安全加固** — 完成每启动 256-bit 会话令牌鉴权（封堵同机未授权 `curl` 绕过与跨端口 CSRF）、Vault 空闲自动锁定与锁库唤醒通知、待同步检测 + 一键全量重投影（`pcontext reapply`）与自动重投影、MCP Binding 热重载、中英双语精准 Token 估算、全实体完整 CRUD + 归档 + 引用保护 + 危险操作二次确认、收件箱批量操作与 Vault Hint 跳转、外部 Skills 批量纳管、主流 Harness 一键预设、以及精简收敛的 6 页签双语控制台与 3 步冷启动向导。
-- [ ] **V0.6 · 生物识别与跨设备生态** — macOS TouchID 生物识别解锁/审批、端到端加密迁移包（`.pctx.enc`）、1Password / Bitwarden CLI 桥接、语义+全文混合检索、GitHub Release 自动构建 `.dmg` 与预编译 CLI。
+1. 在「工具与挂载」点「试填」或「写一条规则」。保存只会添加到本地知识库。已开启自动同步的账户会更新已有挂载。
+2. 打开「预览」，检查将写入的文件、技能链接、场景、规则和预算。尚未安装工具时也能先预览。确认接入后再重启目标工具或重载其配置。
+3. 按 `⌘K` 或 `Ctrl+K`，搜索「备份」。支持中文短词、句中词和中英混排。「路由诊断」能查看某个工具的可见范围。
+4. 如已有 `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 或 `.mdc`，直接进入「指令文件」。登记工作区后可以查看手写部分、托管区块、修改差异和历史快照。切换文件时草稿在当前页面会话内保留。刷新或关闭页面前请保存。
 
-## 项目状态
+**想完全隔离试用**，先在新终端创建临时用户目录。示例适用于 macOS 和 Linux。仅设置 `--home` 更换的是资料库，仍然会读取当前用户的工具路径。下列示例同时隔离这两处。
 
-🚀 **v0.5.0 已全面实现并通过测试** — 安全加固、完整 CRUD 闭环、MCP 热重载、待同步自动投影、Agent Files 工作台、6 页签双语 Leptos WASM 控制台与 Tauri v2 桌面端均已跑通。
+```bash
+BIN="$PWD/target/release/pcontext"
+DEMO="$(mktemp -d)"
+mkdir -p "$DEMO/.codex" "$DEMO/work/demo"
+demo_pc() { HOME="$DEMO" PCONTEXT_HOME="$DEMO/.pcontext" "$BIN" "$@"; }
+demo_pc init
+demo_pc methodology add --id db-migration --title '数据库迁移' \
+  --body '任何生产环境迁移前都要验证备份，并演练回滚。' --scenes coding
+demo_pc memory search '备份' --scenes coding
+demo_pc attach codex --scenes coding --dry-run
+demo_pc attach codex --scenes coding
+demo_pc mcp test --binding codex
+demo_pc scan --workspace "$DEMO/work"
+demo_pc project attach "$DEMO/work/demo/AGENTS.md" --scenes coding --dry-run
+demo_pc web --port 0 --no-open
+```
 
-## 开源协议
+最后一条命令会在终端打印只可使用一次、90 秒内有效的登录链接。请勿分享链接。按 `Ctrl+C` 结束本次临时服务。
 
-[MIT](./LICENSE) © 2026 xliang-L
+## 从旧版升级
+
+旧版保险库如果无法解锁，请保留原目录。若旧应用仍处于解锁状态，请先确认有可用备份再退出。新版会拒绝在已有保险库上重新初始化，无法恢复原本未持久化的密钥。
+
+安装新版本后，先退出旧的本地服务，再运行 `pcontext doctor`。如需升级 Antigravity 或 dsh，先用 `pcontext attach <工具ID> --scenes <原场景> --dry-run` 查看变更。`pcontext reapply` 会沿用原有绑定的场景和授权。Antigravity 迁移到新的全局配置目录。dsh 改用列表格式的 Cordis 补丁。只自动迁移可确认属于当前资料库的条目，详细路径和限制见[工具接入说明](docs/HARNESS-ADAPTERS.md)。
+
+## 日常使用
+
+以下示例使用已安装的 `pcontext`。实际写入前先检查目标目录和场景。
+
+| 想完成的事 | 操作 |
+| --- | --- |
+| 找到已有指令文件与技能 | `pcontext scan --workspace "$HOME/work"` 会记住这个工作区。`pcontext absorb "$HOME/work/demo/AGENTS.md" --scenes coding` 将手写规则放到收件箱。 |
+| 只给一个仓库添加规则 | `pcontext project attach "$HOME/work/demo/AGENTS.md" --scenes coding --dry-run`。检查差异后去掉 `--dry-run`。只更新这个文件的托管区块，不开启全局 MCP、保险库或技能链接。用 `project list` 查看，`project detach <文件>` 解除。 |
+| 接入或断开工具 | `pcontext attach codex --scenes coding --dry-run`，确认后去掉 `--dry-run`。`pcontext doctor` 检查配置，`pcontext reapply` 更新已有挂载，`pcontext detach codex` 清理托管内容。 |
+| 判断工具能读什么 | `pcontext mcp test --binding codex` 拉起当前 CLI 的真实 stdio 子进程，检查工具列表、场景和磁盘配置，并列出实际与配置的程序路径。第三方客户端是否成功重载还需在其内部确认。 |
+| 仅复制外部技能 | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding`。源目录保持独立，同名冲突会显示在工具卡片上。 |
+| 让源工具跟随资料库更新 | 给上一条命令加 `--take-over`。源目录先移入 `runtime/backups/skill-sources/`，再创建链接。已有资料库版本优先。仅当要用源文件替换它时才加 `--overwrite`。 |
+| 修改技能或恢复原目录 | `pcontext skill edit review --body-file ./review.md` 修改正文并保留扩展字段与附属文件。`pcontext skill release "$HOME/.claude/skills/review"` 恢复接管前的原件。断开时也会尝试恢复原件。 |
+| 离线提炼 | `pcontext sync --offline --from codex,dsh --dry-run` 只预览。去掉 `--dry-run` 才入收件箱并推进进度。`--rescan` 会重新读取最近会话，保留已做的审核决定。 |
+| 审核新旧规则 | `pcontext inbox list` 后使用 `inbox approve <候选ID>` 或 `inbox dismiss <候选ID>`。批准时加 `--update <旧ID>` 保留原 ID，或 `--supersede <旧ID>` 归档旧条目并创建新条目。相似建议供人工判断。 |
+
+场景支持继承。默认的 `coding` 和 `life-admin` 都继承 `core`。不要把私人内容放在共享的 `core` 中。静态指令同时受场景预算与工具预算限制，Token 数为估算值。未写入静态文件的内容仍可能通过已授权的 MCP 检索到。项目里的规则文件可能随 Git 提交给同事，请在提交前检查实际差异。
+
+## 隐私、模型和保险库
+
+- 资料默认在 `~/.pcontext`。记忆、规则、Skills、候选和工具指令是普通本地文件。保险库加密字段值和附件。标签、字段名、场景和本地审计记录等元数据可能以明文保存，请使用不含秘密的名称。
+- 默认关闭模型和后台采集。离线模式只在本机处理。开启模型后，选定的会话片段会先通过本地过滤，再传给配置的兼容端点。过滤可能遗漏隐私信息。设置里可以直接保存密钥到系统凭据存储，或指定环境变量名。连接测试会向所选端点发送测试消息。`sync --use-env` 只为本次运行读取提供方环境变量。启用定时采集后会处理所有检测到且允许采集的来源，间隔为 0 时关闭。
+- `pcontext vault init` 交互式创建保险库，输入不回显。也可选择 `pcontext vault init --keychain`，需要操作系统凭据服务可用。`pcontext vault add-record demo --label Demo --field account` 和 `pcontext vault edit demo --field account` 同样可以隐藏输入。请勿将真实口令或字段值写进命令或日志。
+- `pcontext vault reveal demo --field account` 会在当前终端显示明文。输出到管道还需显式允许 `--allow-non-tty`。默认挂载禁止保险库访问。需要时可用 `--vault metadata-only` 或 `--vault ask-each-time`，后者要求服务运行并逐次批准。授权仅限已请求的字段或附件。过期清理不能收回接收方已复制的数据，也无法保证底层存储的物理擦除。
+- 控制台只监听本机。`daemon --show-token` 仅供可信的本地程序使用。能以同一系统账户运行命令的程序也能启动控制台、读写本地文件。请只给可信工具运行权限。审计记录用于追溯，不提供防篡改保证。
+
+## 备份、校验和迁移
+
+在「设置」里导出加密包，或在终端使用以下命令。导出时会要求设置备份口令，请单独妥善保管。
+
+```bash
+pcontext export "$HOME/context.pctx.enc"
+pcontext import "$HOME/context.pctx.enc" --verify
+pcontext --home "$HOME/.pcontext-restored" import "$HOME/context.pctx.enc"
+pcontext --home "$HOME/.pcontext-restored" status
+```
+
+恢复目标必须是**尚不存在的新目录**，父目录需已存在。`--verify` 会在临时目录解包校验，不切换当前资料库。默认包含场景、记忆、准则、技能、收件箱和已初始化且可解锁的保险库。使用 `--without-vault` 可排除保险库。恢复后的保险库用**备份口令**解锁，包括原先使用系统钥匙串的保险库。
+
+单包上限为 512 MiB 原始文件和 50,000 个文件，不能打包符号链接或特殊文件。工具绑定、适配器、工程路径、系统密钥、运行状态和历史快照留在原设备。确认恢复成功后，手动检查并重新接入工具。同一工具切换到新资料库前，请先在旧资料库中断开它。
+
+## 验证与范围
+
+见 [测试与打包](docs/TESTING.md)。当前未包含 Touch ID 逐次审批、第三方密码管理器桥接或向量检索。内置工具和可选预设的支持面见[适配器文档](docs/HARNESS-ADAPTERS.md)。
+
+[MIT](LICENSE) © 2026 xliang-L

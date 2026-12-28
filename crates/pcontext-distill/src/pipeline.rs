@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::Path;
 
 use pcontext_adapters::AdapterRegistry;
@@ -8,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::cursor::CursorStore;
 use crate::error::Result;
 use crate::extractor::{extract_heuristic, extract_via_llm, LlmDistillConfig};
-use crate::harvest::harvest_adapter_sessions;
+use crate::harvest::harvest_with_warnings;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SyncOptions {
     /// Specific harness IDs to harvest; empty means all registered harnesses.
     pub harnesses: Vec<String>,
@@ -18,6 +17,8 @@ pub struct SyncOptions {
     pub offline_only: bool,
     /// Preview extracted candidates without writing to inbox or advancing cursors.
     pub dry_run: bool,
+    /// Include unchanged sessions only when explicitly requested.
+    pub rescan: bool,
     /// Maximum recent sessions to inspect per harness per sync run.
     pub max_sessions_per_harness: usize,
     /// Optional explicit LLM config (otherwise checks env vars unless offline_only).
@@ -30,6 +31,7 @@ impl Default for SyncOptions {
             harnesses: Vec::new(),
             offline_only: false,
             dry_run: false,
+            rescan: false,
             max_sessions_per_harness: 20,
             llm_config: None,
         }
@@ -60,19 +62,12 @@ pub fn run_sync(
     opts: &SyncOptions,
 ) -> Result<SyncReport> {
     store.ensure_initialized()?;
+    let _guard = store.lock("harvest")?;
     let scenes = store.list_scenes()?;
     let cursors = CursorStore::open(&store.index_db_path())?;
 
-    // Collect existing titles/IDs across canonical store + inbox for deduplication
-    let mut seen_ids: HashSet<String> = HashSet::new();
-    for item in store.list_context_items(None)? {
-        seen_ids.insert(item.id);
-    }
-    for cand in store.list_inbox(false)? {
-        seen_ids.insert(cand.id);
-    }
-
-    let hub_cfg = store.load_config().unwrap_or_default();
+    let mut seen = pcontext_core::review::Seen::load(store)?;
+    let hub_cfg = store.load_config()?;
     let llm_cfg = if opts.offline_only {
         None
     } else {
@@ -95,7 +90,7 @@ pub fn run_sync(
     let mut warnings = Vec::new();
     if !opts.offline_only && llm_cfg.is_none() {
         warnings.push(
-            "LLM distiller is disabled or API key env var is missing; using offline heuristic extractor."
+            "Model is disabled or the configured key is unavailable. Using local extraction."
                 .to_string(),
         );
     }
@@ -117,15 +112,36 @@ pub fn run_sync(
 
     for harness_id in &target_harnesses {
         let spec = registry.get(harness_id)?;
-        let sessions =
-            harvest_adapter_sessions(spec, home_dir, &cursors, opts.max_sessions_per_harness)?;
+        match store.get_binding(harness_id) {
+            Ok(binding) if !binding.harvest.enabled || !binding.enabled => {
+                report
+                    .warnings
+                    .push(format!("Skipped disabled harvest for {harness_id}"));
+                continue;
+            }
+            Err(pcontext_core::CoreError::BindingNotFound(_)) | Ok(_) => {}
+            Err(e) => {
+                report.warnings.push(format!(
+                    "Could not verify harvesting settings for {harness_id}: {e}"
+                ));
+                continue;
+            }
+        }
+        let sessions = harvest_with_warnings(
+            spec,
+            home_dir,
+            &cursors,
+            opts.max_sessions_per_harness,
+            opts.rescan,
+            &mut report.warnings,
+        )?;
 
         for session in sessions {
             report.sessions_scanned += 1;
             report.turns_processed += session.turns.len();
             report.secrets_scrubbed += session.redactions.iter().map(|r| r.count).sum::<usize>();
 
-            let extracted = if let Some(ref cfg) = llm_cfg {
+            let mut extracted = if let Some(ref cfg) = llm_cfg {
                 match extract_via_llm(&session, &scenes, cfg) {
                     Ok(cands) => {
                         report.llm_succeeded_sessions += 1;
@@ -147,8 +163,15 @@ pub fn run_sync(
                 extract_heuristic(&session, &scenes)
             };
 
-            for cand in extracted {
-                if !seen_ids.insert(cand.id.clone()) {
+            if !session.redactions.is_empty() && !extracted.iter().any(|c| c.is_vault_hint) {
+                extracted.extend(
+                    extract_heuristic(&session, &scenes)
+                        .into_iter()
+                        .filter(|c| c.is_vault_hint),
+                );
+            }
+            for mut cand in extracted {
+                if !seen.reserve(&mut cand) {
                     report.duplicates_skipped += 1;
                     continue;
                 }
@@ -160,11 +183,12 @@ pub fn run_sync(
             }
 
             if !opts.dry_run {
-                cursors.upsert(
+                cursors.upsert_precise(
                     &session.source_path,
                     &session.harness,
                     session.size_bytes,
                     session.mtime_secs,
+                    session.subsec_nanos,
                 )?;
             }
         }

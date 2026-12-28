@@ -13,13 +13,14 @@ chrono.workspace = true
 keyring.workspace = true
 pcontext-core.workspace = true
 rand.workspace = true
-regex.workspace = true
-rusqlite.workspace = true
+rusqlite = {workspace = true,features=["backup"]}
+tar = "0.4"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true
+walkdir.workspace = true
+zstd.workspace = true

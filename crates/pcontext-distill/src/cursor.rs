@@ -11,6 +11,7 @@ pub struct FileCursor {
     pub harness: String,
     pub size_bytes: u64,
     pub mtime_secs: i64,
+    pub subsec_nanos: Option<u32>,
 }
 
 pub struct CursorStore {
@@ -35,13 +36,21 @@ impl CursorStore {
             );
             ",
         )?;
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('harvest_cursors') WHERE name='mtime_nanos')", [], |row| row.get::<_,bool>(0)
+        )? {
+            conn.execute(
+                "ALTER TABLE harvest_cursors ADD COLUMN mtime_nanos INTEGER",
+                [],
+            )?;
+        }
         Ok(Self { conn })
     }
 
     pub fn get(&self, file_path: &Path) -> Result<Option<FileCursor>> {
         let key = file_path.display().to_string();
         let mut stmt = self.conn.prepare(
-            "SELECT file_path, harness, size_bytes, mtime_secs FROM harvest_cursors WHERE file_path = ?1",
+            "SELECT file_path, harness, size_bytes, mtime_secs, mtime_nanos FROM harvest_cursors WHERE file_path = ?1",
         )?;
         let mut rows = stmt.query(params![key])?;
         if let Some(row) = rows.next()? {
@@ -50,6 +59,7 @@ impl CursorStore {
                 harness: row.get(1)?,
                 size_bytes: row.get::<_, i64>(2)?.max(0) as u64,
                 mtime_secs: row.get(3)?,
+                subsec_nanos: row.get(4)?,
             }))
         } else {
             Ok(None)
@@ -63,21 +73,33 @@ impl CursorStore {
         size_bytes: u64,
         mtime_secs: i64,
     ) -> Result<()> {
+        self.upsert_precise(file_path, harness, size_bytes, mtime_secs, None)
+    }
+
+    pub fn upsert_precise(
+        &self,
+        file_path: &Path,
+        harness: &str,
+        size_bytes: u64,
+        mtime_secs: i64,
+        subsec_nanos: Option<u32>,
+    ) -> Result<()> {
         let key = file_path.display().to_string();
         self.conn.execute(
-            "INSERT INTO harvest_cursors (file_path, harness, size_bytes, mtime_secs, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO harvest_cursors (file_path, harness, size_bytes, mtime_secs, updated_at, mtime_nanos)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(file_path) DO UPDATE SET
                 harness=excluded.harness,
                 size_bytes=excluded.size_bytes,
                 mtime_secs=excluded.mtime_secs,
+                mtime_nanos=excluded.mtime_nanos,
                 updated_at=excluded.updated_at",
             params![
                 key,
                 harness,
                 size_bytes as i64,
                 mtime_secs,
-                Utc::now().to_rfc3339()
+                Utc::now().to_rfc3339(), subsec_nanos
             ],
         )?;
         Ok(())

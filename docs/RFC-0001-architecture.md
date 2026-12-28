@@ -1,5 +1,7 @@
 # RFC-0001: PContext System Architecture
 
+> Historical design proposal. Some feature descriptions and security assumptions are aspirational. See the [current guide](../README.md), [adapter contracts](HARNESS-ADAPTERS.md) and [verification guide](TESTING.md) for the release candidate.
+
 - **Status**: Draft / Accepted for V0.1 Implementation
 - **Author**: xliang-L
 - **Date**: 2026-12-28

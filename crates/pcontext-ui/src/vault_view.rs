@@ -11,6 +11,7 @@ use web_sys::{FileReader, HtmlInputElement};
 use crate::api::*;
 use crate::i18n::Lang;
 use crate::icons::*;
+use crate::ux;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultSubTab {
@@ -28,19 +29,24 @@ pub fn VaultView(
     auto_lock_minutes: ReadSignal<u64>,
     vault_items: ReadSignal<Vec<VaultItemMetaDto>>,
     audit_events: ReadSignal<Vec<AuditEventDto>>,
-    prefill_hint: ReadSignal<Option<String>>,
-    set_prefill_hint: WriteSignal<Option<String>>,
+    unlock_mode: ReadSignal<String>,
+    prefill_hint: ReadSignal<Option<(String, String)>>,
+    set_prefill_hint: WriteSignal<Option<(String, String)>>,
     set_toast: WriteSignal<Option<String>>,
     on_hub_changed: Callback<()>,
 ) -> impl IntoView {
     let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
 
     let (vault_pass, set_vault_pass) = signal(String::new());
+    let (confirm_pass, set_confirm_pass) = signal(String::new());
+    let (unlocking, set_unlocking) = signal(false);
+    let (from_hint, set_from_hint) = signal(Option::<String>::None);
 
     // Modals: Record Create/Edit & Asset Upload
     let (show_record_modal, set_show_record_modal) = signal(false);
     let (show_asset_modal, set_show_asset_modal) = signal(false);
 
+    let (edit_version, set_edit_version) = signal(Option::<String>::None);
     let (editing_id, set_editing_id) = signal(Option::<String>::None);
     let (rec_id, set_rec_id) = signal(String::new());
     let (rec_kind, set_rec_kind) = signal("identity".to_string());
@@ -52,18 +58,6 @@ pub fn VaultView(
         ("full_name".to_string(), String::new()),
         ("phone".to_string(), String::new()),
     ]);
-
-    // Auto-open record modal when jumping from Inbox Vault Hint
-    Effect::new(move |_| {
-        if let Some(hint) = prefill_hint.get() {
-            set_editing_id.set(None);
-            set_rec_notes.set(hint);
-            set_prefill_hint.set(None);
-            if vault_unlocked.get_untracked() {
-                set_show_record_modal.set(true);
-            }
-        }
-    });
 
     // Binary asset upload modal state
     let (asset_id, set_asset_id) = signal(String::new());
@@ -79,6 +73,8 @@ pub fn VaultView(
     let (confirm_del_id, set_confirm_del_id) = signal(Option::<String>::None);
 
     let open_new_record_modal = move || {
+        set_edit_version.set(None);
+        set_from_hint.set(None);
         set_editing_id.set(None);
         set_rec_id.set(String::new());
         set_rec_kind.set("identity".into());
@@ -93,6 +89,94 @@ pub fn VaultView(
         set_show_record_modal.set(true);
     };
 
+    Effect::new(move |_| {
+        if vault_unlocked.get() {
+            if let Some((id, _)) = prefill_hint.get() {
+                open_new_record_modal();
+                set_from_hint.set(Some(id));
+                set_rec_kind.set("secret".into());
+                set_rec_rows.set(vec![
+                    ("api_key".into(), String::new()),
+                    ("provider".into(), String::new()),
+                ]);
+                set_prefill_hint.set(None);
+            }
+        } else {
+            set_edit_version.set(None);
+            set_from_hint.set(None);
+            set_confirm_del_id.set(None);
+            set_show_record_modal.set(false);
+            set_show_asset_modal.set(false);
+            set_vault_reveal_modal.set(None);
+            set_revealed_keys.set(vec![]);
+            set_rec_rows.set(vec![]);
+            set_rec_notes.set(String::new());
+            set_asset_b64.set(String::new());
+        }
+    });
+    let close_record = move || {
+        set_show_record_modal.set(false);
+        set_from_hint.set(None);
+        set_rec_rows.set(vec![]);
+        set_rec_notes.set(String::new());
+    };
+    let close_asset = move || {
+        set_show_asset_modal.set(false);
+        set_asset_b64.set(String::new());
+    };
+    let unlock = move |keychain: bool| {
+        if unlocking.get() {
+            return;
+        }
+        let init = !vault_initialized.get();
+        let pass = vault_pass.get();
+        if !keychain && init && (pass.chars().count() < 8 || pass != confirm_pass.get()) {
+            set_toast.set(Some(
+                t(
+                    "请使用至少 8 个字符的口令，两次输入需一致",
+                    "Use at least 8 characters and confirm the same passphrase",
+                )
+                .into(),
+            ));
+            return;
+        }
+        let body = if keychain {
+            json!({"use_keychain":true})
+        } else {
+            json!({"passphrase":pass})
+        };
+        let msg = t("保险库已解锁", "Vault unlocked").to_string();
+        let bad = t("口令错误，请重试", "Incorrect passphrase. Try again.").to_string();
+        set_unlocking.set(true);
+        spawn_local(async move {
+            let result = ux::post(
+                if init {
+                    "/api/vault/init"
+                } else {
+                    "/api/vault/unlock"
+                },
+                body,
+            )
+            .await;
+            set_unlocking.set(false);
+            match result {
+                Ok(_) => {
+                    set_vault_pass.set(String::new());
+                    set_confirm_pass.set(String::new());
+                    set_toast.set(Some(msg));
+                    on_hub_changed.run(());
+                }
+                Err(e) => set_toast.set(Some(
+                    if !keychain && !init && e.contains("decryption failed") {
+                        bad
+                    } else {
+                        e
+                    },
+                )),
+            }
+        });
+    };
+
     let open_new_asset_modal = move || {
         set_asset_id.set(String::new());
         set_asset_label.set(String::new());
@@ -105,13 +189,13 @@ pub fn VaultView(
 
     view! {
         <div>
-            <div class="page-header">
+            <div class="page-header vault-header">
                 <div>
                     <h2 class="page-title">{move || t("L0 加密保险库", "L0 Encrypted Vault")}</h2>
                     <div class="page-desc">
                         {move || t(
-                            "面向 AI Agent 的本地加密授权网关：保管实名身份、证件照与敏感凭证，永不写入提示词，仅在人工即时审批后限时放行。",
-                            "Local-first JIT credential & identity gateway for AI agents. Never injected into prompts; released only on explicit human approval."
+                            "资料在本机加密。工具申请资料时，由你逐次决定是否提供。",
+                            "Stored on this device. Review each request before sharing."
                         )}
                     </div>
                 </div>
@@ -140,7 +224,7 @@ pub fn VaultView(
                         <button class="btn danger sm" on:click=move |_| {
                             let msg = t("保险库已锁定", "Vault locked").to_string();
                             spawn_local(async move {
-                                let _ = Request::post("/api/vault/lock").json(&EmptyJson {}).unwrap().send().await;
+                                if let Err(e)=crate::ux::read_response(Request::post("/api/vault/lock").json(&EmptyJson {}).unwrap().send().await).await{set_toast.set(Some(e));return;}
                                 set_vault_reveal_modal.set(None);
                                 set_toast.set(Some(msg));
                                 on_hub_changed.run(());
@@ -158,7 +242,7 @@ pub fn VaultView(
                         on:click=move |_| set_subtab.set(VaultSubTab::Items)
                     >
                         <span>{move || t("加密资产", "Vault Catalog")}</span>
-                        <span class="pill">{move || vault_items.get().len()}</span>
+                        <Show when=move ||vault_unlocked.get()><span class="pill">{move || vault_items.get().len()}</span></Show>
                     </button>
                     <button
                         class=move || if subtab.get() == VaultSubTab::Audit { "seg-btn active" } else { "seg-btn" }
@@ -172,7 +256,7 @@ pub fn VaultView(
                 <button class="btn ghost xs" on:click=move |_| {
                     let msg = t("已触发一条模拟 JIT 审批弹窗", "Simulated JIT approval triggered").to_string();
                     spawn_local(async move {
-                        let _ = Request::post("/api/approvals/simulate").json(&EmptyJson {}).unwrap().send().await;
+                        if let Err(e)=crate::ux::read_response(Request::post("/api/approvals/simulate").json(&EmptyJson {}).unwrap().send().await).await{set_toast.set(Some(e));return;}
                         set_toast.set(Some(msg));
                     });
                 }>{move || t("模拟 JIT 审批演练", "Simulate JIT Request")}</button>
@@ -207,60 +291,36 @@ pub fn VaultView(
                                 {move || t("每条记录与证件照独立密文落盘", "Per-item AEAD encryption at rest")}
                             </div>
                             <div class="vault-feat">
-                                <strong>{move || t("零提示词泄露", "Zero Prompt Leak")}</strong>
+                                <strong>{move || t("独立于提示词", "Separate from prompts")}</strong>
                                 {move || t("绝不注入系统提示词，隔离会话", "Never injected into system prompts")}
                             </div>
                             <div class="vault-feat">
                                 <strong>{move || t("按次审批 + 覆零", "JIT + Auto-Wipe")}</strong>
-                                {move || t("限时解密，过期自动覆零销毁", "60s ephemeral lease with zeroize")}
+                                {move || t("临时文件到期后自动清理", "Temporary files expire automatically")}
                             </div>
                         </div>
 
-                        <div class="row-start" style="justify-content:center; margin-bottom:10px;">
-                            <input
-                                type="password"
-                                style="flex:1; max-width:240px;"
-                                placeholder=move || t("输入主口令...", "Master passphrase...")
-                                prop:value=move || vault_pass.get()
-                                on:input=move |ev| set_vault_pass.set(event_target_value(&ev))
-                            />
-                            <button class="btn sm" on:click=move |_| {
-                                let pass = vault_pass.get();
-                                let is_init = vault_initialized.get();
-                                let ok_msg = t("保险库已解锁", "Vault unlocked").to_string();
-                                let err_msg = t("口令错误或少于 4 位", "Wrong passphrase or too short").to_string();
-                                spawn_local(async move {
-                                    let url = if is_init { "/api/vault/unlock" } else { "/api/vault/init" };
-                                    let resp = Request::post(url).json(&json!({"passphrase": pass})).unwrap().send().await;
-                                    match resp {
-                                        Ok(r) if r.ok() => {
-                                            set_vault_pass.set(String::new());
-                                            set_toast.set(Some(ok_msg));
-                                        }
-                                        _ => set_toast.set(Some(err_msg)),
-                                    }
-                                    on_hub_changed.run(());
-                                });
-                            }>{move || if vault_initialized.get() { t("口令解锁", "Unlock") } else { t("口令初始化", "Init") }}</button>
-                        </div>
-
-                        <button class="btn secondary sm" style="width:100%; max-width:340px;" on:click=move |_| {
-                            let is_init = vault_initialized.get();
-                            let ok_msg = t("已通过系统钥匙串解锁", "Unlocked via OS Keychain").to_string();
-                            let err_msg = t("系统钥匙串暂不可用，请使用主口令", "OS Keychain unavailable; use passphrase").to_string();
-                            spawn_local(async move {
-                                let resp = if is_init {
-                                    Request::post("/api/vault/unlock").json(&json!({})).unwrap().send().await
-                                } else {
-                                    Request::post("/api/vault/init").json(&json!({"use_keychain": true})).unwrap().send().await
-                                };
-                                match resp {
-                                    Ok(r) if r.ok() => set_toast.set(Some(ok_msg)),
-                                    _ => set_toast.set(Some(err_msg)),
-                                }
-                                on_hub_changed.run(());
-                            });
-                        }>{move || if vault_initialized.get() { t("使用 macOS / 系统钥匙串解锁", "Unlock with OS Keychain") } else { t("使用系统钥匙串一键初始化（推荐）", "Initialize with OS Keychain (Recommended)") }}</button>
+                        <Show when=move||prefill_hint.get().is_some()>
+                            <p class="hint-copy">{move||t("原提示会留在收件箱，直至你保存记录。","The reminder stays in your inbox until you save a record.")}</p>
+                        </Show>
+                        <Show when=move||!vault_initialized.get() || unlock_mode.get()!="keychain">
+                            <div class="vault-pass">
+                                <input type="password" data-enter="vault-submit" aria-label=move||t("主口令","Passphrase")
+                                    placeholder=move||if vault_initialized.get(){t("输入主口令","Master passphrase")}else{t("设置主口令，至少 8 个字符","New passphrase, 8+ characters")}
+                                    prop:value=move||vault_pass.get() on:input=move|e|set_vault_pass.set(event_target_value(&e))/>
+                                <Show when=move||!vault_initialized.get()>
+                                    <input type="password" data-enter="vault-submit" autocomplete="new-password" placeholder=move||t("再次输入主口令","Repeat passphrase")
+                                      prop:value=move||confirm_pass.get() on:input=move|e|set_confirm_pass.set(event_target_value(&e))/>
+                                </Show>
+                                <button id="vault-submit" class="btn" disabled=move||unlocking.get()||vault_pass.get().is_empty()
+                                    on:click=move |_|unlock(false)>{move||if vault_initialized.get(){t("口令解锁","Unlock")}else{t("用口令创建保险库","Create vault")}}</button>
+                            </div>
+                        </Show>
+                        <Show when=move||!vault_initialized.get() || unlock_mode.get()=="keychain">
+                            <button class="btn secondary sm" style="width:100%;max-width:340px;" disabled=move||unlocking.get() on:click=move |_|unlock(true)>
+                                {move||if vault_initialized.get(){t("使用系统钥匙串解锁","Unlock with keychain")}else{t("使用系统钥匙串创建","Create with system keychain")}}
+                            </button>
+                        </Show>
                     </div>
                 </Show>
 
@@ -297,7 +357,7 @@ pub fn VaultView(
 
                         <For
                             each=move || vault_items.get()
-                            key=|v| format!("{}:{}:{}", v.id, v.label, v.policy)
+                            key=|v| format!("{}:{}", v.id, v.updated_at)
                             children=move |v| {
                                 let vid_open = v.id.clone();
                                 let vid_edit = v.id.clone();
@@ -342,9 +402,9 @@ pub fn VaultView(
                                                         if let Ok(dto) = r.json::<VaultRevealDto>().await {
                                                             set_editing_id.set(Some(dto.meta.id.clone()));
                                                             set_rec_id.set(dto.meta.id);
-                                                            if dto.meta.kind != "asset" {
-                                                                set_rec_kind.set(dto.meta.kind);
-                                                            }
+                                                            set_edit_version.set(Some(dto.meta.updated_at));
+                                                            set_from_hint.set(None);
+                                                            set_rec_kind.set(dto.meta.kind);
                                                             set_rec_label.set(dto.meta.label);
                                                             set_rec_scenes.set(dto.meta.scenes.join(","));
                                                             set_rec_policy.set(dto.meta.policy);
@@ -370,8 +430,8 @@ pub fn VaultView(
                                                             let id2 = id.clone();
                                                             set_confirm_del_id.set(None);
                                                             spawn_local(async move {
-                                                                let _ = Request::delete(&format!("/api/vault/items/{id2}")).send().await;
-                                                                set_toast.set(Some(if is_zh { format!("已覆零销毁 {id2}") } else { format!("Zeroized {id2}") }));
+                                                                if let Err(e)=crate::ux::read_response(Request::delete(&format!("/api/vault/items/{id2}")).send().await).await{set_toast.set(Some(e));return;}
+                                                                set_toast.set(Some(if is_zh { format!("已删除 {id2}") } else { format!("Deleted {id2}") }));
                                                                 on_hub_changed.run(());
                                                             });
                                                         }>{move || t("确认销毁", "Confirm")}</button>
@@ -457,8 +517,8 @@ pub fn VaultView(
             // MODAL: Create / Edit Encrypted Record
             // =================================================================
             <Show when=move || show_record_modal.get()>
-                <div class="modal-backdrop" on:click=move |_| set_show_record_modal.set(false)>
-                    <div class="modal-panel" on:click=move |ev| ev.stop_propagation()>
+                <div class="modal-backdrop" on:click=move |_|close_record()>
+                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header">
                             <h3>
                                 {move || if let Some(eid) = editing_id.get() {
@@ -467,9 +527,12 @@ pub fn VaultView(
                                     t("新增结构化加密资料", "New Encrypted Record").to_string()
                                 }}
                             </h3>
-                            <button class="btn ghost sm" on:click=move |_| set_show_record_modal.set(false)>"×"</button>
+                            <button class="btn ghost sm" on:click=move |_|close_record()>"×"</button>
                         </div>
 
+                        <Show when=move||from_hint.get().is_some()>
+                            <p class="subtle">{move||t("会话中的敏感值已过滤，请重新填写。保存后才会关闭提醒。","The original value was filtered. Enter it here to save and resolve the reminder.")}</p>
+                        </Show>
                         <Show when=move || editing_id.get().is_none()>
                             <div class="preset-bar">
                                 <span class="subtle">{move || t("快速模板：", "Templates:")}</span>
@@ -515,10 +578,11 @@ pub fn VaultView(
                             </div>
                             <div class="field-group">
                                 <label class="field-label">{move || t("类别", "Kind")}</label>
-                                <select prop:value=move || rec_kind.get() on:change=move |ev| set_rec_kind.set(event_target_value(&ev))>
-                                    <option value="identity">{move || t("实名身份", "Identity")}</option>
-                                    <option value="account">{move || t("账号密码", "Account")}</option>
-                                    <option value="secret">{move || t("API 密钥", "Secret")}</option>
+                                <select disabled=move || rec_kind.get()=="asset" prop:value=move || rec_kind.get() on:change=move |ev| set_rec_kind.set(event_target_value(&ev))>
+                                    <Show when=move || rec_kind.get()=="asset"><option value="asset" selected=move||rec_kind.get()=="asset">{move||t("附件","Attachment")}</option></Show>
+                                    <option value="identity" selected=move||rec_kind.get()=="identity">{move || t("实名身份", "Identity")}</option>
+                                    <option value="account" selected=move||rec_kind.get()=="account">{move || t("账号密码", "Account")}</option>
+                                    <option value="secret" selected=move||rec_kind.get()=="secret">{move || t("API 密钥", "Secret")}</option>
                                 </select>
                             </div>
                             <div class="field-group">
@@ -544,9 +608,9 @@ pub fn VaultView(
                         <div class="field-group" style="margin-bottom:12px;">
                             <label class="field-label">{move || t("授权策略", "Access Policy")}</label>
                             <select prop:value=move || rec_policy.get() on:change=move |ev| set_rec_policy.set(event_target_value(&ev))>
-                                <option value="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "JIT Approval (ask-each-time)")}</option>
-                                <option value="metadata-only">{move || t("仅可见目录 (metadata-only)", "Catalog Only (metadata-only)")}</option>
-                                <option value="deny">{move || t("禁止任何 Agent 读取 (deny)", "Deny All Agents (deny)")}</option>
+                                <option value="ask-each-time" selected=move||rec_policy.get()=="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "JIT Approval (ask-each-time)")}</option>
+                                <option value="metadata-only" selected=move||rec_policy.get()=="metadata-only">{move || t("仅可见目录 (metadata-only)", "Catalog Only (metadata-only)")}</option>
+                                <option value="deny" selected=move||rec_policy.get()=="deny">{move || t("禁止任何 Agent 读取 (deny)", "Deny All Agents (deny)")}</option>
                             </select>
                         </div>
 
@@ -554,12 +618,12 @@ pub fn VaultView(
                         <For
                             each={move || rec_rows.get().into_iter().enumerate().collect::<Vec<_>>()}
                             key=|(idx, _)| *idx
-                            children=move |(idx, (k, v))| view! {
+                            children=move |(idx, _)| view! {
                                 <div class="kv-row">
                                     <input
                                         type="text"
                                         placeholder="field_name"
-                                        prop:value=k
+                                        prop:value=move||rec_rows.with(|rows|rows.get(idx).map(|x|x.0.clone()).unwrap_or_default())
                                         on:input=move |ev| {
                                             let nv = event_target_value(&ev);
                                             set_rec_rows.update(|rows| if let Some(r) = rows.get_mut(idx) { r.0 = nv; });
@@ -568,7 +632,7 @@ pub fn VaultView(
                                     <input
                                         type="password"
                                         placeholder=move || t("敏感值（加密存储）", "Secret value")
-                                        prop:value=v
+                                        prop:value=move||rec_rows.with(|rows|rows.get(idx).map(|x|x.1.clone()).unwrap_or_default())
                                         on:input=move |ev| {
                                             let nv = event_target_value(&ev);
                                             set_rec_rows.update(|rows| if let Some(r) = rows.get_mut(idx) { r.1 = nv; });
@@ -599,9 +663,10 @@ pub fn VaultView(
                         <div class="modal-footer">
                             <span class="subtle">{move || t("XChaCha20-Poly1305 独立加密落盘", "Encrypted with XChaCha20-Poly1305")}</span>
                             <div class="row-start">
-                                <button class="btn ghost sm" on:click=move |_| set_show_record_modal.set(false)>{move || t("取消", "Cancel")}</button>
+                                <button class="btn ghost sm" on:click=move |_|close_record()>{move || t("取消", "Cancel")}</button>
                                 <button class="btn sm" on:click=move |_| {
                                     let ed = editing_id.get();
+                                    let version=edit_version.get();
                                     let id = rec_id.get();
                                     let kind = rec_kind.get();
                                     let label = rec_label.get();
@@ -609,17 +674,27 @@ pub fn VaultView(
                                     let scs: Vec<String> = rec_scenes.get().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                                     let mut fields = BTreeMap::new();
                                     for (k, v) in rec_rows.get() {
-                                        if !k.trim().is_empty() {
-                                            fields.insert(k.trim().to_string(), v);
+                                        if ed.is_some() && !k.trim().is_empty() && v.is_empty(){
+                                            set_toast.set(Some(t("请补全字段值，或用删除按钮移除该行","Enter a value or explicitly remove this field").into()));return;
+                                        }
+                                        if k.trim().is_empty() && !v.is_empty(){
+                                            set_toast.set(Some(t("请补全字段名称","Enter a name for every value").into()));return;
+                                        }
+                                        if !k.trim().is_empty() && !v.is_empty() && fields.insert(k.trim().to_string(),v).is_some() {
+                                            set_toast.set(Some(t("字段名重复，请修改后再保存","Use unique field names").into()));return;
                                         }
                                     }
                                     let notes = Some(rec_notes.get()).filter(|s| !s.trim().is_empty());
                                     let ok_msg = t("已加密保存至 L0 保险库", "Encrypted & saved").to_string();
-                                    let err_msg = t("保存失败，请检查小写英文 ID 与必填项", "Failed; verify lowercase ID").to_string();
+                                    if scs.is_empty(){set_toast.set(Some(t("请先选择归属场景","Choose a scene").into()));return;}
+                                    if id.trim().is_empty()||label.trim().is_empty()||(kind!="asset" && fields.is_empty() && notes.is_none()){
+                                        set_toast.set(Some(t("请填写 ID、显示名称和至少一项资料","Enter ID, label and at least one field").into()));return;
+                                    }
+                                    let hint=from_hint.get();
                                     spawn_local(async move {
                                         let resp = if let Some(eid) = ed {
                                             Request::put(&format!("/api/vault/items/{eid}"))
-                                                .json(&json!({"kind": kind, "label": label, "scenes": scs, "policy": policy, "fields": fields, "notes": notes}))
+                                                .json(&json!({"expected_updated_at":version,"kind": kind, "label": label, "scenes": scs, "policy": policy, "fields": fields, "notes": notes}))
                                                 .unwrap()
                                                 .send()
                                                 .await
@@ -630,12 +705,17 @@ pub fn VaultView(
                                                 .send()
                                                 .await
                                         };
-                                        if matches!(resp, Ok(r) if r.ok()) {
-                                            set_show_record_modal.set(false);
-                                            set_toast.set(Some(ok_msg));
-                                            on_hub_changed.run(());
-                                        } else {
-                                            set_toast.set(Some(err_msg));
+                                        match ux::read_response(resp).await{
+                                            Ok(_)=>{
+                                                close_record();
+                                                if let Some(candidate)=hint{
+                                                    if let Err(e)=ux::post(&format!("/api/inbox/{candidate}/dismiss"),json!({})).await{
+                                                        set_toast.set(Some(format!("{ok_msg} · {e}")));on_hub_changed.run(());return;
+                                                    }
+                                                }
+                                                set_toast.set(Some(ok_msg));on_hub_changed.run(());
+                                            }
+                                            Err(e)=>set_toast.set(Some(e)),
                                         }
                                     });
                                 }>{move || t("加密保存", "Encrypt & Save")}</button>
@@ -649,11 +729,11 @@ pub fn VaultView(
             // MODAL: Upload Encrypted ID Photo / Binary Asset
             // =================================================================
             <Show when=move || show_asset_modal.get()>
-                <div class="modal-backdrop" on:click=move |_| set_show_asset_modal.set(false)>
-                    <div class="modal-panel" on:click=move |ev| ev.stop_propagation()>
+                <div class="modal-backdrop" on:click=move |_|close_asset()>
+                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header">
                             <h3>{move || t("加密上传证件照 / 文档", "Upload Encrypted ID / Document")}</h3>
-                            <button class="btn ghost sm" on:click=move |_| set_show_asset_modal.set(false)>"×"</button>
+                            <button class="btn ghost sm" on:click=move |_|close_asset()>"×"</button>
                         </div>
                         <div class="form-grid">
                             <div class="field-group">
@@ -671,18 +751,22 @@ pub fn VaultView(
                             <div class="field-group">
                                 <label class="field-label">{move || t("授权策略", "Policy")}</label>
                                 <select prop:value=move || asset_policy.get() on:change=move |ev| set_asset_policy.set(event_target_value(&ev))>
-                                    <option value="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "ask-each-time")}</option>
-                                    <option value="metadata-only">{move || t("仅可见目录 (metadata-only)", "metadata-only")}</option>
-                                    <option value="deny">{move || t("禁止读取 (deny)", "deny")}</option>
+                                    <option value="ask-each-time" selected=move||asset_policy.get()=="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "ask-each-time")}</option>
+                                    <option value="metadata-only" selected=move||asset_policy.get()=="metadata-only">{move || t("仅可见目录 (metadata-only)", "metadata-only")}</option>
+                                    <option value="deny" selected=move||asset_policy.get()=="deny">{move || t("禁止读取 (deny)", "deny")}</option>
                                 </select>
                             </div>
                         </div>
                         <div class="field-group">
-                            <label class="field-label">{move || t("选择本地文件（图片或 PDF）", "Select File (Image or PDF)")}</label>
-                            <input type="file" on:change=move |ev| {
+                            <label class="field-label">{move || t("选择图片或 PDF，最大 16 MB", "Image or PDF, up to 16 MB")}</label>
+                            <input type="file" accept="image/png,image/jpeg,image/webp,application/pdf" on:change=move |ev| {
+                                set_asset_b64.set(String::new());
                                 if let Some(input) = ev.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) {
                                     if let Some(files) = input.files() {
                                         if let Some(file) = files.get(0) {
+                                            if file.size()>16.*1024.*1024. {
+                                                input.set_value("");set_toast.set(Some(t("文件不能超过 16 MB","File must be 16 MB or smaller").into()));return;
+                                            }
                                             set_asset_filename.set(file.name());
                                             if let Ok(reader) = FileReader::new() {
                                                 let reader_clone = reader.clone();
@@ -706,7 +790,7 @@ pub fn VaultView(
                         <div class="modal-footer">
                             <span class="subtle">{move || t("上传后仅以密文存储，绝不明文留盘", "Stored strictly encrypted at rest")}</span>
                             <div class="row-start">
-                                <button class="btn ghost sm" on:click=move |_| set_show_asset_modal.set(false)>{move || t("取消", "Cancel")}</button>
+                                <button class="btn ghost sm" on:click=move |_|close_asset()>{move || t("取消", "Cancel")}</button>
                                 <button class="btn sm" on:click=move |_| {
                                     let id = asset_id.get();
                                     let label = asset_label.get();
@@ -719,19 +803,16 @@ pub fn VaultView(
                                         return;
                                     }
                                     let ok_msg = t("证件文件已加密入库", "Document encrypted & stored").to_string();
-                                    let err_msg = t("上传失败，请检查 ID 格式", "Upload failed").to_string();
+
                                     spawn_local(async move {
                                         let resp = Request::post("/api/vault/assets")
                                             .json(&json!({"id": id, "label": label, "scenes": scs, "policy": policy, "filename": fname, "content_base64": b64}))
                                             .unwrap()
                                             .send()
                                             .await;
-                                        if matches!(resp, Ok(r) if r.ok()) {
-                                            set_show_asset_modal.set(false);
-                                            set_toast.set(Some(ok_msg));
-                                            on_hub_changed.run(());
-                                        } else {
-                                            set_toast.set(Some(err_msg));
+                                        match ux::read_response(resp).await{
+                                            Ok(_)=>{close_asset();set_toast.set(Some(ok_msg));on_hub_changed.run(());}
+                                            Err(e)=>set_toast.set(Some(e)),
                                         }
                                     });
                                 }>{move || t("加密入库", "Encrypt & Store")}</button>
@@ -753,7 +834,7 @@ pub fn VaultView(
                     let has_fields = !fields_vec.is_empty();
                     view! {
                         <div class="modal-backdrop" on:click=move |_| set_vault_reveal_modal.set(None)>
-                            <div class="modal-panel" on:click=move |ev| ev.stop_propagation()>
+                            <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                                 <div class="modal-header">
                                     <div class="row-start">
                                         <span class="pill warn">{dto.meta.kind}</span>
@@ -769,6 +850,7 @@ pub fn VaultView(
                                             let k_toggle = k.clone();
                                             let k_check = k.clone();
                                             let k_copy = k.clone();
+                                        let k_state=k.clone();
                                             let v_show = v.clone();
                                             let v_copy = v.clone();
                                             view! {
@@ -789,12 +871,17 @@ pub fn VaultView(
                                                             let key_lbl = k_copy.clone();
                                                             let is_zh = lang.get() == Lang::Zh;
                                                             if let Some(win) = web_sys::window() {
-                                                                let _ = win.navigator().clipboard().write_text(&val);
-                                                                set_toast.set(Some(if is_zh {
-                                                                    format!("已复制 {key_lbl}")
-                                                                } else {
-                                                                    format!("Copied {key_lbl}")
-                                                                }));
+                                                                let promise=win.navigator().clipboard().write_text(&val);
+                                                                spawn_local(async move{
+                                                                    let ok=wasm_bindgen_futures::JsFuture::from(promise).await.is_ok();
+                                                                    let msg=match (is_zh,ok){
+                                                                        (true,true)=>format!("已复制 {key_lbl}"),
+                                                                        (false,true)=>format!("Copied {key_lbl}"),
+                                                                        (true,false)=>"剪贴板不可用，请手动复制".into(),
+                                                                        _=>"Clipboard unavailable. Copy manually.".into()
+                                                                    };
+                                                                    set_toast.set(Some(msg));
+                                                                });
                                                             }
                                                         }>{move || t("复制", "Copy")}</button>
                                                         <button class="btn ghost xs" on:click=move |_| {
@@ -806,7 +893,7 @@ pub fn VaultView(
                                                                     list.push(key);
                                                                 }
                                                             });
-                                                        }>{move || t("显示", "Reveal")}</button>
+                                                        }>{move ||if revealed_keys.get().contains(&k_state){t("隐藏","Hide")}else{ t("显示", "Reveal")}}</button>
                                                     </div>
                                                 </div>
                                             }

@@ -5,13 +5,17 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   rust-workspace:
-    name: Rust Core, Vault, Adapters, Distill, MCP, Daemon & CLI
+    name: Rust, packaged CLI and Chrome
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,11 +24,74 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy (zero warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run full test suite
-        run: cargo test --workspace
-      - name: Check Leptos WASM UI
-        run: cargo clippy --manifest-path crates/pcontext-ui/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+        with:
+          workspaces: |
+            .
+            crates/pcontext-ui
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/ui/package-lock.json
+      - name: Format and lint
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/pcontext-ui/Cargo.toml -- --check
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/pcontext-ui/Cargo.toml --locked --target wasm32-unknown-unknown -- -D warnings
+      - name: Test the workspace
+        run: cargo test --workspace --locked
+      - name: Build from source including the embedded UI
+        run: |
+          ./scripts/build.sh
+          test "$(wc -c < "$(find crates/pcontext-daemon/ui-dist -name '*.wasm' -print -quit)")" -lt 4000000
+      - name: Exercise the shipped CLI and browser in disposable profiles
+        run: |
+          python3 tests/cli/smoke.py target/release/pcontext
+          npm ci --prefix tests/ui --ignore-scripts --no-fund --no-audit
+          CHROME_BIN="$(command -v google-chrome)" PCONTEXT_TEST_BIN="$PWD/target/release/pcontext" node tests/ui/smoke.mjs
+      - name: Keep isolated screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-diagnostics
+          path: tests/ui/artifacts/
+          if-no-files-found: ignore
+
+  desktop:
+    name: macOS desktop
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/pcontext-desktop
+            crates/pcontext-ui
+      - name: Format and lint desktop
+        run: |
+          cargo fmt --manifest-path apps/pcontext-desktop/Cargo.toml -- --check
+          cargo clippy --manifest-path apps/pcontext-desktop/Cargo.toml --locked --all-targets -- -D warnings
+      - uses: actions/setup-node@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          node-version: 22
+      - name: Build local test packages on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          ./scripts/package-macos.sh
+          python3 tests/cli/smoke.py artifacts/PContext-*/pcontext
+      - name: Keep packages for internal testing
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-local-test
+          path: |
+            artifacts/*.zip
+            artifacts/*.dmg
+            artifacts/*.sha256

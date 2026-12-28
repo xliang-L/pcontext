@@ -1,137 +1,114 @@
 # PContext
 
-<p align="center">
-  <strong>Personal Context, Owned by You.</strong><br/>
-  A local-first, Rust-powered personal context hub that unifies your encrypted JIT identity gateway (L0), long-term memories (L1), personal methodologies (L2), and skills (L3) — and selectively projects them into any AI harness by scene.
-</p>
+**English** · [简体中文](README.zh-CN.md) · [Adapter reference](docs/HARNESS-ADAPTERS.md) · [Architecture proposal](docs/RFC-0001-architecture.md)
 
-<p align="center">
-  <strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a>
-</p>
+**Maintain a rule once and choose which AI tools should see it.** Share a database migration checklist with Codex and Claude Code while keeping personal administration in a separate scene. Start with your existing instruction files. The vault and model integrations are optional.
 
-<p align="center">
-  <a href="./docs/RFC-0001-architecture.md">Architecture RFC</a> ·
-  <a href="./docs/HARNESS-ADAPTERS.md">Harness Adapters Spec</a> ·
-  <a href="#roadmap">Roadmap</a>
-</p>
+This checkout is **0.6.0-rc.1**, a release candidate. The architecture proposal also describes future work.
 
----
+## Try before connecting your tools
 
-## Why PContext?
+Extract the macOS package and double-click **PContext 体验.command**, run `pcontext demo` with an installed CLI, or use `./target/release/pcontext demo` after building. The browser opens a temporary example profile.
 
-Today, every AI coding agent and personal harness — **Claude Code**, **Codex**, **Antigravity**, **DeepSeek Harness (`dsh`)**, Cursor, and every new tool launched tomorrow — operates in its own isolated silo:
+1. In **Review Inbox**, compare the suggested release check with its current version and keep the original ID when updating it.
+2. Return to the dashboard and sync all tools.
+3. In **Agent Files**, inspect the two example Codex and Claude Code files. Both receive the new review step. The personal travel preference stays outside their scope.
+4. Confirm **End demo** or press `Ctrl+C` in the launch terminal. Closing a browser tab leaves the service running.
 
-- **Fragmented context**: Each harness maintains its own `CLAUDE.md`, `AGENTS.md`, `skills/`, MCP registry, and session logs. Onboarding a new harness means repeating who you are and rewiring everything from scratch.
-- **Stranded experience**: Your best workflows, recurring corrections, personal methodologies, and hard-won lessons stay trapped inside past session transcripts.
-- **All-or-nothing injection is broken**: Dumping personal accounts, ID photos, or life details into a coding harness is a security disaster; dumping unrelated hobbies into a backend debugging session bloats context and degrades model quality.
+The example library and tool directories are temporary. This mode disables external folders, credentials, model settings and backups. Use sample data only. Normal shutdown removes these files.
 
-**PContext** is a **sovereign, local-first Personal Context Hub** built end-to-end in **Rust**, with a **Magpie-style multi-surface experience** (session-authenticated local daemon + native Menu Bar Desktop App + embedded 6-tab bilingual Web UI + CLI + hot-reloading scoped MCP Server).
+## Open the console
 
-```text
-  Claude Code / Codex / Antigravity / DeepSeek Harness (dsh) / Any New Harness
-       │                                                              ▲
-       │  (1) Harvest & scrub sessions locally                        │  (4) Selective scene mount & 1-click sync
-       ▼                                                              │      • Static projection (CJK-aware budget + skills)
-  ┌───────────────────────────────────────────────────────────────────┴──┐
-  │                        PContext Local Daemon                         │
-  │   (127.0.0.1 · Session Auth · Web UI · Desktop · CLI · Hot MCP)      │
-  │                                                                      │
-  │   [L0 Vault · JIT Gateway]   Legal identity, ID photos & form fields │
-  │                              → NEVER in prompts · JIT + Auto-Lock    │
-  │   [L1 Profile & Memory]      Scene-tagged facts (editable & archivable)
-  │   [L2 Methodology & Rules]   How you think, code, write, decide      │
-  │   [L3 Skills & Tools]        Portable SKILL.md bundles (editable)    │
-  │                                                                      │
-  │   [Distiller + Batch Inbox]  Offline/LLM extract → batch review      │
-  └──────────────────────────────────────────────────────────────────────┘
-```
-
-## Core Capabilities
-
-- **Four-Layer Context Model (Hard Isolation + Full CRUD)**
-  - **L0 · Encrypted Vault (Agent JIT Gateway)**: Purpose-built for legal identity fields, ID documents, and recurring form credentials. Encrypted individually with XChaCha20-Poly1305 + OS Keychain / Argon2id; **never** injected into system prompts. Hardened with **per-boot 256-bit session token auth** (blocking unauthenticated local `curl` bypasses and foreign localhost origins), **idle auto-lock**, real-time **JIT human approval** (plus locked-vault wake notifications), 1-click copy, zero-disk in-memory `no-store` image preview, and an immutable audit log.
-  - **L1 · Profile & Long-Term Memory**: Git-versioned Markdown + YAML with full Create/Edit/Archive/Delete and dirty-aware SQLite FTS5 search.
-  - **L2 · Personal Methodology & Rules**: Engineering taste, decision frameworks, and checklists compiled with **CJK-aware multilingual token budgeting**.
-  - **L3 · Portable Skills & Batch Radar**: Auto-discovers and deduplicates existing skills across all local harnesses with **checkbox batch adoption & re-sync**, plus an inline `SKILL.md` + scene editor.
-- **Scene Isolation, Out-of-Sync Syncing & Hot-Reloading MCP**
-  - Organize assets into composable **Scenes** (`core`, `coding`, `life-admin`, custom) with **reference-integrity protection** on scene deletion.
-  - Automatically detects **Out-of-Sync** bound harnesses whenever context/skills change, offering **1-click Reproject All** (`pcontext reapply`) or optional **Auto-Reproject**.
-  - Patch-merges harness updates so `max_static_tokens`, `write_policy`, `allowed_scenes`, and `ephemeral_ttl_seconds` are never clobbered; running **MCP servers hot-reload binding updates** with zero harness restarts.
-- **Agent Files Radar & Visual Workbench**
-  - Automatically discovers global harness instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `dsh`) and workspace project files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `copilot-instructions.md`).
-  - Split-section editor cleanly separates hand-written rules from PContext's managed scene block with **Unified Diff preview**, **Auto-Deduplicate**, **Starter Templates**, **1-Click Backup Time Machine restore**, and **secret-scrubbed Reverse Absorb**.
-- **Cross-Harness Distillation & Batch Review Inbox**
-  - Incrementally harvests session logs across harnesses (including native Rust `zstd` decoding for `dsh`), deterministically scrubs secrets first, supports offline heuristic + OpenAI/DeepSeek/Magpie/Ollama LLM distillation with **connection self-test** and explicit fallback warnings.
-  - Inline-editable title/body/scenes/kind/priority, **batch approve/dismiss**, history view, 1-click Promote to L3 Skill, and dedicated **Vault Hint** routing so scrubbed secrets go straight to L0 Vault instead of plaintext memories.
-- **Streamlined 6-Tab Bilingual Console (`中文 / EN`) + 1-Click Harness Presets**
-  - Focused 6-tab IA: `Workspace`, `Review Inbox`, `Context & Skills (Memories / Skills / Scenes)`, `Agent Files`, `L0 Vault (Catalog / Audit Log)`, and `Settings`.
-  - Includes a **3-step Zero-Friction Onboarding Guide**, clickable stat cards, 2-step confirmation on all destructive actions, and 1-click adapter presets for **Cursor, Windsurf, OpenCode, Cline, and GitHub Copilot**.
-
-## Quick Start (v0.5.0)
+- **Local macOS package** — move `PContext.app` to a stable location before attaching tools. Closing its window keeps the service available. Reopen it from the Dock or the menu bar. Right-click the menu bar icon to quit. The standalone `pcontext` CLI also includes the console. Local builds are ad-hoc signed and have no Apple notarization.
+- **Installed CLI** — run `pcontext web`. It initializes a new home automatically. Keep the first terminal running. Subsequent invocations reuse the service for that home.
+- **From source** — install [Rust with rustup](https://rustup.rs/), a native C/C++ toolchain and Bash. From the repository root run the following commands. The script installs the WASM target and Trunk when missing, builds the release UI and embeds the result. The first build needs network access for dependencies, including wasm-bindgen and wasm-opt managed by Trunk.
 
 ```bash
-git clone https://github.com/xliang-L/pcontext.git
-cd pcontext
-
-# Optional: rebuild the pure-Rust Leptos WASM Web UI (embedded into pcontext-daemon)
-rustup target add wasm32-unknown-unknown
-(cd crates/pcontext-ui && trunk build --release)
-
-# Install the single Rust CLI binary (`pcontext`)
-cargo install --path crates/pcontext-cli
-
-# 1. Initialize ~/.pcontext + L0 encrypted vault (OS Keychain or passphrase)
-pcontext init
-pcontext vault init --keychain   # or: --passphrase "<your-passphrase>"
-pcontext doctor
-
-# 2. Zero cold start: scan existing instruction files & batch-adopt local skills
-pcontext scan --workspace ~/Projects
-pcontext absorb ~/.claude/CLAUDE.md --scenes coding
-pcontext skill adopt --all --scenes coding
-
-# 3. Manage rules, memories, and encrypted identity records
-pcontext methodology add --title "Rust Error Handling" --body "Use thiserror in library crates and anyhow in binaries." --scenes coding --priority high
-pcontext methodology edit rust-error-handling --priority critical
-pcontext vault add-record cn-identity --kind identity --label "Legal Identity" --scenes life-admin --policy ask-each-time --field full_name="..." --field phone="..."
-pcontext vault add-asset  cn-id-front ./id_front.jpg --label "ID Card Front" --scenes life-admin --policy ask-each-time
-
-# 4. Harvest & distill recent sessions across harnesses (scrubs secrets locally first)
-pcontext sync --offline          # zero-API offline mode (or configure DeepSeek/OpenAI/Magpie/Ollama in Settings)
-pcontext inbox list
-
-# 5. Selectively attach to harnesses by scene (with --dry-run, reapply, and clean detach)
-pcontext attach claude-code --scenes core,coding --vault deny --dry-run
-pcontext attach claude-code --scenes core,coding --vault deny
-pcontext attach codex       --scenes core,coding --vault deny
-pcontext attach antigravity --scenes core,coding --vault deny
-pcontext attach dsh         --scenes core,life-admin --vault ask-each-time
-pcontext reapply            # re-project all bound harnesses after editing context or skills
-
-# 6. Launch authenticated Web Control Center or Tauri v2 Desktop & Menu Bar App
-pcontext web                                                   # opens http://127.0.0.1:4720 with one-click session auth
-cargo run --manifest-path apps/pcontext-desktop/Cargo.toml     # native Tauri v2 Desktop & Menu Bar App
+./scripts/build.sh
+./target/release/pcontext web
 ```
 
-## Architecture & Docs
+Use `./scripts/build.sh --install` to install into Cargo’s binary directory or `./scripts/build.sh --desktop` for a desktop executable. On macOS, `./scripts/package-macos.sh` builds the app, CLI, a ZIP, a DMG and checksums under `artifacts/`. This requires the Xcode command line tools and Tauri CLI 2. The script uses a pinned Tauri CLI via npx if needed. Set `PCONTEXT_OUTPUT` to a fresh directory for another build.
 
-- **[RFC-0001: System Architecture](./docs/RFC-0001-architecture.md)** — Four-layer storage model, Scene compiler, L0 Vault cryptography & JIT approval protocol, cross-harness distillation pipeline, and unified Rust Cargo workspace layout.
-- **[Harness Adapters Specification](./docs/HARNESS-ADAPTERS.md)** — Exact wiring, surgical edit rules, session harvesting paths, and rollback guarantees for Claude Code, Codex, Antigravity, DeepSeek Harness (`dsh`), and custom `adapter.toml` definitions.
+If installing the crate directly, first run `trunk build --release --locked` inside `crates/pcontext-ui`. The release build checks for the UI. Set `PCONTEXT_CLI_ONLY=1` only for an intentional headless build.
 
-## Roadmap
+## Try one rule
 
-- [x] **V0.0 · Design & RFC** — Core architecture RFC, security model, and 4-harness adapter specification.
-- [x] **V0.1 · Rust Core + Static Mounting + Scoped MCP** — Cargo workspace, Scene DAG compiler, surgical `attach`/`detach` + `--dry-run`, declarative `adapter.toml`, SQLite FTS5 search, and scoped stdio MCP server.
-- [x] **V0.2 · Encrypted Vault + Daemon + Web & Desktop App** — `pcontext-vault` (XChaCha20-Poly1305 + Argon2id / OS Keychain + encrypted ID assets + TTL auto-zeroize + audit log), `pcontext-daemon`, Leptos 0.7 WASM Web UI, and Tauri v2 Menu Bar Desktop App.
-- [x] **V0.3 · Cross-Harness Session Distiller + Review Inbox** — Incremental harvesters (incl. `dsh` native Rust `zstd` decoder and T3 Code Antigravity paths), local secret scrubber, dual offline + LLM distillation.
-- [x] **V0.4 · Agent Files Workbench, External Skills Radar & Auto-Sync** — Global + workspace radar, split-section Diff editor, auto-deduplicate, Backup Time Machine restore, secret-scrubbed Reverse Absorb, and Route Check diagnostic.
-- [x] **V0.5 · Security Hardening, Full CRUD & Streamlined IA** — Per-boot 256-bit session token auth (blocking unauthenticated local shell bypass & foreign localhost origins), Vault idle auto-lock & locked-vault wake notifications, Out-of-Sync detection + 1-click Reproject All (`pcontext reapply`) & auto-reproject, MCP binding hot-reload, CJK-aware token estimation, full CRUD + Archive + reference-protected scene delete + 2-step destructive confirmations, batch Inbox & Skills Radar actions, 1-click Cursor/Windsurf/OpenCode/Cline/Copilot presets, and redesigned 6-tab bilingual Console with 3-step onboarding.
-- [ ] **V0.6 · Biometrics & Multi-Device Ecosystem** — macOS TouchID biometric unlock/approval, encrypted single-file migration bundle (`.pctx.enc`), external vault bridges (1Password / Bitwarden CLI), hybrid semantic + FTS retrieval, and automated GitHub Releases (`.dmg` + prebuilt CLI binaries).
+1. Use the sample rule or write one in the dashboard. Saving adds it to your library. If auto-reapply is enabled, existing bindings also update.
+2. Click **Preview** to check the exact instruction file, MCP configuration, skill links, scenes and estimated token budget. You can preview before installing a tool. Confirm before applying and reload the target tool afterwards.
+3. Use `⌘K` or `Ctrl+K` to search. Chinese words can match inside a sentence. Use the route check to see what a particular tool can retrieve.
+4. Open **Agent Files** to inspect `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.mdc` files. Register a workspace, compare the managed block with your own text, review a diff, or restore a snapshot. Drafts survive file switches within the page. Save before closing or refreshing.
 
-## Status
+**Try a disposable profile on macOS or Linux.** This example isolates both the hub and the external tool folders. Using just `--home` changes where the library lives while adapters still address the current user’s tool directories.
 
-🚀 **v0.5.0 Implemented & Verified** — Session-hardened daemon, L0 JIT Vault with auto-lock, hot-reloading MCP, full CRUD across all layers, Out-of-Sync reprojection, Agent Files Workbench, 6-tab bilingual Leptos WASM UI, and Tauri v2 Desktop & Menu Bar App are live and verified.
+```bash
+BIN="$PWD/target/release/pcontext"
+DEMO="$(mktemp -d)"
+mkdir -p "$DEMO/.codex" "$DEMO/work/demo"
+demo_pc() { HOME="$DEMO" PCONTEXT_HOME="$DEMO/.pcontext" "$BIN" "$@"; }
+demo_pc init
+demo_pc methodology add --id db-migration --title 'Database migration' \
+  --body 'Check the backup and rehearse rollback before migrating production.' --scenes coding
+demo_pc memory search backup --scenes coding
+demo_pc attach codex --scenes coding --dry-run
+demo_pc attach codex --scenes coding
+demo_pc mcp test --binding codex
+demo_pc scan --workspace "$DEMO/work"
+demo_pc project attach "$DEMO/work/demo/AGENTS.md" --scenes coding --dry-run
+demo_pc web --port 0 --no-open
+```
 
-## License
+The last command prints a single-use sign-in link valid for 90 seconds. Keep it private. Stop the temporary service with `Ctrl+C`.
 
-[MIT](./LICENSE) © 2026 xliang-L
+## Upgrading
+
+If an earlier vault is still open, make sure you have a usable backup before quitting that process. Leave the original vault directory intact if it cannot be unlocked. Initialization refuses to replace it. A credential that was never persisted cannot be recovered by the new build.
+
+After stopping the old service, run `pcontext doctor`. Preview existing Antigravity and dsh targets with `pcontext attach <tool> --scenes <existing-scenes> --dry-run`. Use `pcontext reapply` to retain current scene and permission choices. See the [adapter reference](docs/HARNESS-ADAPTERS.md) for the global Antigravity path change and the migration to dsh’s Cordis list format.
+
+## Everyday workflows
+
+The examples below use an installed CLI. Review targets and scenes before applying changes.
+
+| Goal | Command or action |
+| --- | --- |
+| Find existing files and skills | `pcontext scan --workspace "$HOME/work"` remembers the workspace. `pcontext absorb "$HOME/work/demo/AGENTS.md" --scenes coding` queues handwritten rules for review. |
+| Scope rules to one repository | `pcontext project attach "$HOME/work/demo/AGENTS.md" --scenes coding --dry-run` previews the diff. Omit `--dry-run` to apply. Only that file’s managed block changes. Global MCP access, vault access and skill links stay unchanged. Use `project list` and `project detach <file>` to manage it. |
+| Bind a tool | `pcontext attach codex --scenes coding --dry-run` previews the plan. Omit `--dry-run` to apply. `pcontext doctor` diagnoses drift, `pcontext reapply` updates bindings and `pcontext detach codex` removes managed changes. |
+| Check MCP | `pcontext mcp test --binding codex` starts the current CLI as a real stdio subprocess, checks its tool list and scene scope, inspects the projected files and prints both executable paths. Check the actual client separately after reloading it. |
+| Copy a skill | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding` leaves the source independent. A matching real directory will be reported as a conflict during projection. |
+| Link a source back to the library | Add `--take-over` to the previous command. PContext moves the original under `runtime/backups/skill-sources/` before linking it. Existing library contents win unless you explicitly select `--overwrite`. |
+| Update or release a skill | `pcontext skill edit review --body-file ./review.md` keeps extended metadata and scripts. `pcontext skill release "$HOME/.claude/skills/review"` restores the original source. Detach also attempts to restore managed sources. |
+| Harvest locally | `pcontext sync --offline --from codex,dsh --dry-run` previews suggestions. Omit `--dry-run` to queue changes and advance cursors. `--rescan` includes recent unchanged files while retaining review decisions. |
+| Review new or changed rules | Use `pcontext inbox list`, then `inbox approve <candidate>` or `inbox dismiss <candidate>`. Add `--update <old-id>` to keep the original ID, or `--supersede <old-id>` to archive the original and create a successor. Similarity suggestions require a human decision. |
+
+The default `coding` and `life-admin` scenes inherit `core`. Only put shared information in `core`. Static instructions use estimated token budgets per scene and tool. Items omitted from the static file may still be retrieved through authorized MCP tools. Check project diffs before committing any rules to a shared repository.
+
+## Privacy and the vault
+
+- The default home is `~/.pcontext`. Memories, rules, skills, candidates and projected instructions are ordinary local files. Vault fields and attachments are encrypted. Labels, field names, scenes and local audit details can be stored as plaintext metadata. Keep secrets out of names.
+- Models and background scans are disabled by default. Offline extraction runs locally. When enabled, the model receives locally filtered excerpts. Filtering can miss private details. Settings accepts a key saved through the OS credential service or an environment variable name. A connection test sends a test message. `sync --use-env` explicitly selects environment credentials for one run. Scheduled scans include all detected and permitted sources. Set the interval to zero to disable them.
+- `pcontext vault init` uses a hidden interactive prompt. Alternatively, `pcontext vault init --keychain` requires an available native credential service. `pcontext vault add-record demo --label Demo --field account` and `pcontext vault edit demo --field account` prompt without echoing values. Avoid putting credentials in command arguments or logs.
+- `pcontext vault reveal demo --field account` displays plaintext on your terminal. Piping also requires `--allow-non-tty`. Tool bindings default to deny. Set `--vault metadata-only` or `--vault ask-each-time` explicitly. Individual approvals require a running service and cover only requested fields or attachments. Expiry cannot retract copies or guarantee physical erasure.
+- The console binds to loopback. Reserve `daemon --show-token` for trusted local integrations. Programs running under your OS account can launch the console and read local files. Treat those programs as trusted. Local audit history is editable by the account owner.
+
+## Backup and migration
+
+Export from Settings or use these commands. Store the separate backup passphrase safely.
+
+```bash
+pcontext export "$HOME/context.pctx.enc"
+pcontext import "$HOME/context.pctx.enc" --verify
+pcontext --home "$HOME/.pcontext-restored" import "$HOME/context.pctx.enc"
+pcontext --home "$HOME/.pcontext-restored" status
+```
+
+Restore into a **new, nonexistent directory** under an existing parent. Verification uses a temporary location and leaves the active profile unchanged. Archives include scenes, memories, rules, skills, inbox and any initialized vault that can be unlocked. `--without-vault` excludes it. The restored vault opens with the **backup passphrase**, including when the source used the OS keychain.
+
+Archives accept up to 512 MiB of file data and 50,000 files. Symlinks and special files are rejected. Machine-specific settings, tool bindings, adapters, OS credentials, local runtime data and file history stay on the original machine. Review the restored library before reattaching tools. Detach a tool from its previous profile before moving it to the new one.
+
+## Development and scope
+
+See [Testing and packaging](docs/TESTING.md) and the [adapter reference](docs/HARNESS-ADAPTERS.md). Touch ID approval, third-party password manager bridges and vector search remain future work.
+
+[MIT](LICENSE) © 2026 xliang-L

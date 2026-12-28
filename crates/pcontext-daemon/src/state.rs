@@ -68,12 +68,14 @@ pub enum DaemonEvent {
 #[derive(Clone)]
 pub struct AppState {
     pub store: PContextStore,
+    pub demo_end: Option<Arc<tokio::sync::Notify>>,
     pub home_dir: PathBuf,
     pub pcontext_bin: String,
     pub vault: Arc<Mutex<Option<VaultStore>>>,
     pub last_vault_activity: Arc<Mutex<Instant>>,
     pub pending_approvals: Arc<AsyncMutex<HashMap<String, PendingApprovalEntry>>>,
     pub events_tx: broadcast::Sender<DaemonEvent>,
+    pub(crate) instance: String,
     admin_token: Arc<String>,
     listen_port: Arc<AtomicU16>,
 }
@@ -87,12 +89,14 @@ impl AppState {
 
         Self {
             store,
+            demo_end: None,
             home_dir,
             pcontext_bin,
             vault: Arc::new(Mutex::new(initial_vault)),
             last_vault_activity: Arc::new(Mutex::new(Instant::now())),
             pending_approvals: Arc::new(AsyncMutex::new(HashMap::new())),
             events_tx,
+            instance: uuid::Uuid::new_v4().simple().to_string(),
             admin_token: Arc::new(generate_session_token()),
             listen_port: Arc::new(AtomicU16::new(default_port)),
         }
@@ -139,7 +143,7 @@ impl AppState {
     }
 }
 
-fn generate_session_token() -> String {
+pub(crate) fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
     let mut out = String::with_capacity(64);

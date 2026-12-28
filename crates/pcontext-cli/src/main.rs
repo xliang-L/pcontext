@@ -1,22 +1,26 @@
+mod demo;
+
 use std::collections::BTreeMap;
-use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, IsTerminal};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use zeroize::Zeroizing;
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pcontext_adapters::{
-    absorb_agent_file, adopt_external_skills_with_options, scan_agent_files, scan_external_skills,
-    AdapterRegistry, PlannedAction,
+    absorb_agent_file, scan_agent_files, scan_external_skills, AdapterRegistry, PlannedAction,
 };
+use pcontext_core::endpoint::Endpoint;
 use pcontext_core::{
     compile_for_binding, new_context_item, slugify, ContextKind, HarnessBinding, ItemStatus,
     PContextStore, Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
 };
-use pcontext_daemon::{serve_with_state, AppState};
+use pcontext_daemon::{
+    launch::{launch_url, LocalDaemon},
+    AppState,
+};
 use pcontext_distill::{run_sync, SyncOptions};
 use pcontext_mcp::McpServer;
 use pcontext_vault::{AuditLog, VaultItemKind, VaultStore};
@@ -42,6 +46,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Try synthetic tools, example files and review suggestions in a temporary profile
+    Demo {
+        /// Print the private one-time URL instead of opening the browser
+        #[arg(long)]
+        no_open: bool,
+    },
+
     /// Initialize ~/.pcontext hub, starter scenes, and FTS5 index
     Init,
 
@@ -50,6 +61,21 @@ enum Commands {
 
     /// Inspect local environment, detect installed harnesses, and verify bindings
     Doctor,
+
+    /// Create an encrypted portable backup. Prompts for a new backup passphrase.
+    Export {
+        file: PathBuf,
+        /// Omit vault records and encrypted attachments
+        #[arg(long)]
+        without_vault: bool,
+    },
+    /// Verify a backup or restore into a new --home directory
+    Import {
+        file: PathBuf,
+        /// Validate all files without publishing the restored hub
+        #[arg(long)]
+        verify: bool,
+    },
 
     /// Manage context scenes (core, coding, life-admin, ...)
     Scene {
@@ -90,6 +116,12 @@ enum Commands {
         action: InboxAction,
     },
 
+    /// Manage static instructions in one registered project without changing global permissions
+    Project {
+        #[command(subcommand)]
+        action: ProjectCommand,
+    },
+
     /// Selectively attach PContext to a harness by scene (claude-code, codex, antigravity, dsh, or custom)
     Attach(AttachArgs),
 
@@ -106,11 +138,16 @@ enum Commands {
     Mcp {
         /// Harness binding id
         #[arg(long)]
-        binding: String,
+        binding: Option<String>,
+        #[command(subcommand)]
+        action: Option<McpAction>,
     },
 
     /// Start the local loopback Rust daemon (127.0.0.1) serving API, SSE JIT approvals, and embedded Web UI
     Daemon {
+        /// Print the private admin token for use by a trusted local API client
+        #[arg(long)]
+        show_token: bool,
         #[arg(long)]
         host: Option<String>,
         #[arg(long)]
@@ -126,7 +163,7 @@ enum Commands {
         no_open: bool,
     },
 
-    /// View immutable L0 Vault access audit trail
+    /// View the local vault access audit trail
     Audit {
         #[arg(long, default_value_t = 30)]
         limit: usize,
@@ -259,6 +296,32 @@ enum MethodologyAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    List,
+    Attach {
+        file: PathBuf,
+        #[arg(long, value_delimiter = ',', required = true)]
+        scenes: Vec<String>,
+        #[arg(long, default_value_t = 2400)]
+        max_tokens: usize,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Detach {
+        file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpAction {
+    /// Start a child stdio session and verify protocol, scope and available tools
+    Test {
+        #[arg(long)]
+        binding: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SkillAction {
     List,
     Show {
@@ -276,6 +339,22 @@ enum SkillAction {
     Delete {
         name: String,
     },
+    /// Edit a skill while preserving its metadata, scripts and references
+    Edit {
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scenes: Option<Vec<String>>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, conflicts_with = "body")]
+        body_file: Option<PathBuf>,
+    },
+    /// Restore a directory previously backed up by skill adopt --take-over
+    Release {
+        source: PathBuf,
+    },
     /// Adopt one or all discovered external skills from local harnesses into PContext
     Adopt {
         /// Skill name to adopt (omit with --all to adopt every un-adopted external skill)
@@ -286,6 +365,12 @@ enum SkillAction {
         all: bool,
         #[arg(long)]
         overwrite: bool,
+        /// Back up this source and link it to PContext (existing canonical version wins unless --overwrite)
+        #[arg(long)]
+        take_over: bool,
+        /// Disambiguate two installations with the same skill name
+        #[arg(long, conflicts_with = "all")]
+        source: Option<PathBuf>,
     },
 }
 
@@ -293,7 +378,7 @@ enum SkillAction {
 enum VaultAction {
     /// Initialize the encrypted L0 Vault using OS Keychain or a passphrase
     Init {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "passphrase")]
         keychain: bool,
         #[arg(long)]
         passphrase: Option<String>,
@@ -314,7 +399,7 @@ enum VaultAction {
         scenes: Vec<String>,
         #[arg(long, value_enum, default_value_t = VaultArg::AskEachTime)]
         policy: VaultArg,
-        /// Key=value field pairs (repeatable, e.g. --field phone=138...)
+        /// Repeat --field NAME for a hidden prompt, or --field NAME=value for automation
         #[arg(long = "field")]
         fields: Vec<String>,
         #[arg(long)]
@@ -339,7 +424,36 @@ enum VaultAction {
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// Delete and zeroize a stored vault item
+    /// Update selected fields, leaving other fields and attachments intact
+    Edit {
+        id: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scenes: Option<Vec<String>>,
+        #[arg(long, value_enum)]
+        policy: Option<VaultArg>,
+        #[arg(long = "field")]
+        fields: Vec<String>,
+        #[arg(long = "remove-field")]
+        remove: Vec<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+    },
+    /// Explicitly reveal only the requested fields on this terminal
+    Reveal {
+        id: String,
+        #[arg(long = "field", required = true, value_delimiter = ',')]
+        fields: Vec<String>,
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Authorize output to a pipe or redirection
+        #[arg(long)]
+        allow_non_tty: bool,
+    },
+    /// Remove a stored vault item and its encrypted attachment
     Delete {
         id: String,
         #[arg(long)]
@@ -349,12 +463,18 @@ enum VaultAction {
 
 #[derive(Debug, Args)]
 struct SyncArgs {
+    /// Include unchanged recent sessions in this run. Existing inbox decisions are retained.
+    #[arg(long)]
+    rescan: bool,
     /// Comma-separated harness ids (default: all detected harnesses)
     #[arg(long, value_delimiter = ',')]
     from: Vec<String>,
     /// Use offline deterministic extractor only (no LLM API calls)
     #[arg(long)]
     offline: bool,
+    /// Explicitly use an LLM provider from the environment for this run
+    #[arg(long, conflicts_with = "offline")]
+    use_env: bool,
     /// Preview extracted candidates without queuing into Inbox or updating cursors
     #[arg(long)]
     dry_run: bool,
@@ -371,6 +491,12 @@ enum InboxAction {
     },
     Approve {
         id: String,
+        /// Replace this active item's contents and retain its ID
+        #[arg(long, conflicts_with = "supersede")]
+        update: Option<String>,
+        /// Archive this item and create a new item with the candidate ID
+        #[arg(long)]
+        supersede: Option<String>,
         #[arg(long, value_delimiter = ',')]
         scenes: Option<Vec<String>>,
     },
@@ -451,21 +577,60 @@ impl From<PriorityArg> for Priority {
 }
 
 fn open_store(home_override: Option<PathBuf>) -> Result<PContextStore> {
-    match home_override {
-        Some(path) => Ok(PContextStore::new(path)),
-        None => Ok(PContextStore::open_default()?),
-    }
+    let path = match home_override {
+        Some(path) => path,
+        None => PContextStore::default_root()?,
+    };
+    Ok(PContextStore::new(std::path::absolute(path)?))
 }
 
 fn parse_kv_fields(raw: &[String]) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     for entry in raw {
-        let Some((k, v)) = entry.split_once('=') else {
-            bail!("invalid --field '{entry}': expected KEY=VALUE");
+        let (key, value) = if let Some((k, v)) = entry.split_once('=') {
+            (k.trim(), v.to_string())
+        } else {
+            let key = entry.trim();
+            if !io::stdin().is_terminal() {
+                bail!("Field values without '=' require an interactive terminal");
+            }
+            (
+                key,
+                rpassword::prompt_password(format!("Value for {key}: "))?,
+            )
         };
-        map.insert(k.trim().to_string(), v.to_string());
+        if key.is_empty() || map.insert(key.to_string(), value).is_some() {
+            bail!("Missing or duplicate field name");
+        }
     }
     Ok(map)
+}
+
+fn passphrase_prompt(label: &str, env: &str, confirm: bool) -> Result<Zeroizing<String>> {
+    if let Ok(value) = std::env::var(env) {
+        if !value.is_empty() {
+            return Ok(Zeroizing::new(value));
+        }
+    }
+    if !io::stdin().is_terminal() {
+        bail!("Use an interactive terminal or supply {env} from your secret manager");
+    }
+    let value = Zeroizing::new(rpassword::prompt_password(format!("{label}: "))?);
+    if confirm && value != Zeroizing::new(rpassword::prompt_password("Confirm passphrase: ")?) {
+        bail!("Passphrases did not match. No changes made.");
+    }
+    Ok(value)
+}
+
+fn open_vault(store: &PContextStore, explicit: Option<String>) -> Result<VaultStore> {
+    let pass = explicit.map(Zeroizing::new);
+    match VaultStore::unlock_auto(store, pass.as_ref().map(|s| s.as_str())) {
+        Err(pcontext_vault::VaultError::Locked) => {
+            let pass = passphrase_prompt("Vault passphrase", "PCONTEXT_VAULT_PASSPHRASE", false)?;
+            Ok(VaultStore::unlock_with_passphrase(store, &pass)?)
+        }
+        other => Ok(other?),
+    }
 }
 
 fn resolve_home_dir() -> Result<PathBuf> {
@@ -488,11 +653,107 @@ fn open_in_browser(url: &str) {
     let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
 }
 
+fn test_mcp(store: &PContextStore, binding: &str, as_json: bool) -> Result<()> {
+    use serde_json::{json, Value};
+    use std::io::Write;
+    use std::process::Stdio;
+    let b = store.get_binding(binding)?;
+    let compiled = compile_for_binding(store, &b)?;
+    let registry = AdapterRegistry::load_default(store)?;
+    let mut issues = registry.projection_issues(store, &b, &compiled)?;
+    if !b.projection.mcp || registry.get(binding)?.mcp.is_none() {
+        issues.push("MCP projection is disabled or has no configuration path".into());
+    }
+    if b.last_projected_fingerprint.as_deref() != Some(&compiled.content_fingerprint) {
+        issues.push("Projection has changed. Review with pcontext doctor and reapply.".into());
+    }
+    // An adapter file is user-editable. Never execute a command taken from it.
+    let checked_bin = std::env::current_exe()?;
+    let mut child = Command::new(&checked_bin)
+        .arg("--home")
+        .arg(store.root())
+        .args(["mcp", "--binding", binding])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    {
+        let mut input = child.stdin.take().context("No MCP stdin")?;
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"pcontext-check","version":env!("CARGO_PKG_VERSION")}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pcontext_scenes","arguments":{}}}),
+        ] {
+            writeln!(input, "{message}")?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    let replies: Vec<Value> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    if !output.status.success()
+        || replies.len() != 3
+        || replies[0]["result"]["serverInfo"]["name"] != "pcontext-mcp"
+    {
+        bail!("MCP initialization failed");
+    }
+    let names: Vec<_> = replies[1]["result"]["tools"]
+        .as_array()
+        .context("No tools returned")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    let scope: Value = serde_json::from_str(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .context("No scope returned")?,
+    )?;
+    if scope["mounted_scenes"] != json!(compiled.resolved_scenes)
+        || !names.contains(&"pcontext_search")
+        || names.contains(&"pcontext_vault_request") != (b.vault.policy == VaultAccess::AskEachTime)
+        || names.contains(&"pcontext_memory_propose")
+            != (b.write_policy == pcontext_core::WritePolicy::Propose)
+    {
+        bail!("MCP tools or scenes do not match the saved binding");
+    }
+    if as_json {
+        println!(
+            "{}",
+            json!({"ok":issues.is_empty(),"stdio":true,"tested_executable":checked_bin,"configured_executable":b.last_projected_command,"tools":names,"scope":scope,"projection_issues":issues})
+        );
+    } else {
+        println!(
+            "MCP stdio OK · {binding} · scenes [{}]\nTools: {}\nDaemon endpoint: {}",
+            compiled.resolved_scenes.join(", "),
+            names.join(", "),
+            scope["daemon_url"]
+                .as_str()
+                .unwrap_or("offline (local retrieval is available)")
+        );
+        println!("Tested executable: {}", checked_bin.display());
+        if let Some(configured) = b.last_projected_command {
+            println!("Configured executable: {configured}");
+        }
+        for issue in &issues {
+            eprintln!("Warning: {issue}");
+        }
+    }
+    if !issues.is_empty() {
+        bail!("Review projection issues above");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Commands::Demo { no_open } = cli.command {
+        return demo::launch(no_open);
+    }
     let store = open_store(cli.home)?;
 
     match cli.command {
+        Commands::Demo { .. } => unreachable!(),
         Commands::Init => {
             let created = store.init()?;
             let mut idx = SearchIndex::open_for_store(&store)?;
@@ -517,6 +778,53 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::Export {
+            file,
+            without_vault,
+        } => {
+            let vault = if !without_vault && VaultStore::is_initialized(&store) {
+                Some(open_vault(&store, None)?)
+            } else {
+                None
+            };
+            let pass = passphrase_prompt(
+                "New backup passphrase (8+ characters)",
+                "PCONTEXT_BACKUP_PASSPHRASE",
+                true,
+            )?;
+            let report = pcontext_vault::migration::export(&store, vault.as_ref(), &pass, &file)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!(
+                    "Exported {} files to {} (includes vault: {}).",
+                    report.file_count,
+                    file.display(),
+                    report.with_vault
+                );
+            }
+        }
+        Commands::Import { file, verify } => {
+            let pass = passphrase_prompt("Backup passphrase", "PCONTEXT_BACKUP_PASSPHRASE", false)?;
+            let report = pcontext_vault::migration::import(&file, store.root(), &pass, verify)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else if verify {
+                println!(
+                    "Verified {} files. No changes published.",
+                    report.file_count
+                );
+            } else {
+                println!(
+                    "Restored {} files to {}. Review tools and reattach on this machine.",
+                    report.file_count,
+                    store.root().display()
+                );
+                if report.with_vault {
+                    println!("Unlock the restored vault with the backup passphrase.");
+                }
+            }
+        }
         Commands::Status => {
             store.ensure_initialized()?;
             let scenes = store.list_scenes()?;
@@ -564,6 +872,9 @@ fn main() -> Result<()> {
                             .map(|c| {
                                 if b.last_projected_fingerprint.as_deref()
                                     == Some(c.content_fingerprint.as_str())
+                                    && registry
+                                        .projection_issues(&store, b, &c)
+                                        .is_ok_and(|issues| issues.is_empty())
                                 {
                                     "synced"
                                 } else {
@@ -603,11 +914,34 @@ fn main() -> Result<()> {
                 Vec::new()
             };
 
+            let ui = pcontext_daemon::routes::has_embedded_ui();
+            let endpoint = Endpoint::active(&store)?.map(|e| e.base());
+            let mut issues = Vec::new();
+            for b in &bindings {
+                match compile_for_binding(&store, b) {
+                    Err(e) => issues.push(format!("{}: {e}", b.harness)),
+                    Ok(comp) => {
+                        let mut found = registry
+                            .projection_issues(&store, b, &comp)
+                            .unwrap_or_else(|e| vec![e.to_string()]);
+                        if found.is_empty()
+                            && b.last_projected_fingerprint.as_deref()
+                                != Some(&comp.content_fingerprint)
+                        {
+                            found.push("Projection stale. Run pcontext reapply.".into());
+                        }
+                        for issue in found {
+                            issues.push(format!("{}: {issue}", b.harness));
+                        }
+                    }
+                }
+            }
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "home": store.root(),
+                        "web_ui_embedded":ui,"daemon_url":endpoint,"issues":issues,
                         "initialized": initialized,
                         "vault_initialized": vault_init,
                         "bindings_count": bindings.len(),
@@ -626,9 +960,26 @@ fn main() -> Result<()> {
                     if vault_init {
                         "initialized"
                     } else {
-                        "not initialized (run `pcontext vault init`)"
+                        "optional. Run pcontext vault init for a hidden passphrase prompt or add --keychain"
                     }
                 );
+                println!(
+                    "[{}] Web UI: {}",
+                    if ui { "OK" } else { "WARN" },
+                    if ui {
+                        "embedded"
+                    } else {
+                        "missing. Build with ./scripts/build.sh"
+                    }
+                );
+                if let Some(url) = endpoint {
+                    println!("[OK] Local service: {url}");
+                } else {
+                    println!("[INFO] Run pcontext web to start the local console.");
+                }
+                for issue in &issues {
+                    println!("[WARN] {issue}");
+                }
                 for d in &detected {
                     let state = if d.installed { "FOUND" } else { "MISS " };
                     println!(
@@ -673,7 +1024,7 @@ fn main() -> Result<()> {
                         vault_access: vault.into(),
                     },
                 };
-                let path = store.save_scene(&scene)?;
+                let path = store.create_scene(&scene)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&scene)?);
                 } else {
@@ -681,7 +1032,7 @@ fn main() -> Result<()> {
                 }
             }
             SceneAction::Delete { id } => {
-                let deleted = store.delete_scene(&id)?;
+                let deleted = VaultStore::delete_scene_if_unused(&store, &id)?;
                 if cli.json {
                     println!(
                         "{}",
@@ -743,7 +1094,7 @@ fn main() -> Result<()> {
                     priority.into(),
                     body,
                 );
-                let path = store.save_context_item(&item)?;
+                let path = store.create_context_item(&item)?;
                 let mut idx = SearchIndex::open_for_store(&store)?;
                 idx.rebuild(&store)?;
                 if cli.json {
@@ -902,7 +1253,7 @@ fn main() -> Result<()> {
                     priority.into(),
                     body,
                 );
-                let path = store.save_context_item(&item)?;
+                let path = store.create_context_item(&item)?;
                 let mut idx = SearchIndex::open_for_store(&store)?;
                 idx.rebuild(&store)?;
                 if cli.json {
@@ -1050,11 +1401,40 @@ fn main() -> Result<()> {
                     println!("Skill '{name}' not found.");
                 }
             }
+            SkillAction::Edit {
+                name,
+                description,
+                scenes,
+                body,
+                body_file,
+            } => {
+                let body = if let Some(path) = body_file {
+                    Some(std::fs::read_to_string(path)?)
+                } else {
+                    body
+                };
+                let updated = store.update_skill(&name, description, scenes, body)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
+                } else {
+                    println!("Updated {}", updated.skill_md_path.display());
+                }
+            }
+            SkillAction::Release { source } => {
+                pcontext_adapters::release_skill(&store, &source)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({"restored":source}));
+                } else {
+                    println!("Restored {}", source.display());
+                }
+            }
             SkillAction::Adopt {
                 name,
                 scenes,
                 all,
                 overwrite,
+                take_over,
+                source,
             } => {
                 store.ensure_initialized()?;
                 let home_dir = resolve_home_dir()?;
@@ -1063,28 +1443,42 @@ fn main() -> Result<()> {
                 let selections: Vec<(PathBuf, Vec<String>)> = if all {
                     discovered
                         .into_iter()
-                        .filter(|s| overwrite || !s.already_in_pcontext)
+                        .filter(|s| overwrite || take_over || !s.already_in_pcontext)
                         .map(|s| (s.source_dir, scenes.clone()))
                         .collect()
-                } else if let Some(target_name) = name {
-                    let found = discovered
-                        .into_iter()
-                        .find(|s| s.name == target_name)
-                        .with_context(|| format!("external skill '{target_name}' not found"))?;
-                    vec![(found.source_dir, scenes)]
                 } else {
-                    bail!("specify a skill name or pass --all");
+                    if name.is_none() && source.is_none() {
+                        bail!("Specify a skill name, --source or --all");
+                    }
+                    let mut matching = discovered.into_iter().filter(|s| {
+                        name.as_ref().is_none_or(|n| &s.name == n)
+                            && source.as_ref().is_none_or(|p| p == &s.source_dir)
+                    });
+                    let found = matching
+                        .next()
+                        .context("External skill not found. Run pcontext scan.")?;
+                    if matching.next().is_some() {
+                        bail!("Multiple sources. Use --source with an absolute path shown by pcontext scan.");
+                    }
+                    vec![(found.source_dir, scenes)]
                 };
-                let report = adopt_external_skills_with_options(
+                let report = pcontext_adapters::adopt_skills(
                     &store,
                     &registry,
                     &home_dir,
                     &selections,
                     overwrite,
+                    take_over,
                 )?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
+                    for p in &report.linked {
+                        println!("Linked {}", p.display());
+                    }
+                    for p in &report.backups {
+                        println!("Backup {}", p.display());
+                    }
                     println!(
                         "Adopted {} skill(s): [{}] (skipped: {})",
                         report.adopted.len(),
@@ -1100,12 +1494,23 @@ fn main() -> Result<()> {
                 keychain,
                 passphrase,
             } => {
+                if !store.is_initialized() {
+                    store.init()?;
+                }
+                if VaultStore::is_initialized(&store) {
+                    bail!("Vault already initialized. Existing data was left intact.");
+                }
                 let vault = if keychain {
                     VaultStore::init_with_keychain(&store)?
                 } else {
-                    let pass = passphrase
-                        .or_else(|| std::env::var("PCONTEXT_VAULT_PASSPHRASE").ok())
-                        .context("provide --passphrase <PASS>, --keychain, or set PCONTEXT_VAULT_PASSPHRASE")?;
+                    let pass = match passphrase {
+                        Some(p) => Zeroizing::new(p),
+                        None => passphrase_prompt(
+                            "New vault passphrase (8+ characters)",
+                            "PCONTEXT_VAULT_PASSPHRASE",
+                            true,
+                        )?,
+                    };
                     VaultStore::init_with_passphrase(&store, &pass)?
                 };
                 if cli.json {
@@ -1119,7 +1524,7 @@ fn main() -> Result<()> {
                 }
             }
             VaultAction::List { passphrase } => {
-                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let vault = open_vault(&store, passphrase)?;
                 let items = vault.list_metadata(None)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&items)?);
@@ -1154,9 +1559,11 @@ fn main() -> Result<()> {
                 notes,
                 passphrase,
             } => {
-                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let vault = open_vault(&store, passphrase)?;
+                store.validate_scenes(&scenes)?;
+                vault.ensure_new_item(&id)?;
                 let kv = parse_kv_fields(&fields)?;
-                let meta = vault.put_record(
+                let meta = vault.write_record(
                     &id,
                     kind.into(),
                     &label,
@@ -1164,6 +1571,7 @@ fn main() -> Result<()> {
                     policy.into(),
                     kv,
                     notes,
+                    pcontext_vault::RecordWrite::Create,
                 )?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&meta)?);
@@ -1186,7 +1594,9 @@ fn main() -> Result<()> {
                 notes,
                 passphrase,
             } => {
-                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let vault = open_vault(&store, passphrase)?;
+                store.validate_scenes(&scenes)?;
+                vault.ensure_new_item(&id)?;
                 let kv = parse_kv_fields(&fields)?;
                 let meta =
                     vault.put_asset(&id, &label, &scenes, policy.into(), &file, kv, notes)?;
@@ -1204,8 +1614,64 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            VaultAction::Edit {
+                id,
+                label,
+                scenes,
+                policy,
+                fields,
+                remove,
+                notes,
+                passphrase,
+            } => {
+                let vault = open_vault(&store, passphrase)?;
+                let old = vault.get_metadata(&id)?;
+                let mut secret = vault.reveal_secret(&id)?;
+                for field in remove {
+                    if secret.fields.remove(&field).is_none() {
+                        bail!("Unknown field: {field}");
+                    }
+                }
+                secret.fields.extend(parse_kv_fields(&fields)?);
+                let scenes = scenes.unwrap_or(old.scenes);
+                store.validate_scenes(&scenes)?;
+                let meta = vault.write_record(
+                    &id,
+                    old.kind,
+                    &label.unwrap_or(old.label),
+                    &scenes,
+                    policy.map(Into::into).unwrap_or(old.policy),
+                    secret.fields,
+                    notes.or(secret.notes),
+                    pcontext_vault::RecordWrite::Update(old.updated_at),
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                } else {
+                    println!("Updated vault item '{}'.", meta.id);
+                }
+            }
+            VaultAction::Reveal {
+                id,
+                fields,
+                passphrase,
+                allow_non_tty,
+            } => {
+                if !io::stdout().is_terminal() && !allow_non_tty {
+                    bail!("Secret output requires a terminal. Use --allow-non-tty for intentional redirection.");
+                }
+                let vault = open_vault(&store, passphrase)?;
+                let selected = vault.reveal_fields(&id, &fields)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string(&selected)?);
+                } else {
+                    for (field, val) in selected {
+                        println!("{field}: {val}");
+                    }
+                }
+            }
             VaultAction::Delete { id, passphrase } => {
-                let vault = VaultStore::unlock_auto(&store, passphrase.as_deref())?;
+                let vault = open_vault(&store, passphrase)?;
                 let deleted = vault.delete_item(&id)?;
                 if cli.json {
                     println!(
@@ -1232,7 +1698,15 @@ fn main() -> Result<()> {
                 offline_only: args.offline,
                 dry_run: args.dry_run,
                 max_sessions_per_harness: args.max_sessions,
-                llm_config: None,
+                rescan: args.rescan,
+                llm_config: if args.use_env {
+                    Some(
+                        pcontext_distill::LlmDistillConfig::from_env()
+                            .context("No provider environment configured")?,
+                    )
+                } else {
+                    None
+                },
             };
             let report = run_sync(&store, &registry, &home_dir, &opts)?;
             if cli.json {
@@ -1254,17 +1728,35 @@ fn main() -> Result<()> {
                 println!("  Sessions scanned:   {}", report.sessions_scanned);
                 println!("  Turns processed:    {}", report.turns_processed);
                 println!("  Secrets scrubbed:   {}", report.secrets_scrubbed);
-                println!("  Candidates queued:  {}", report.candidates_queued);
+                if args.dry_run {
+                    println!(
+                        "  Candidates found:   {} (preview only)",
+                        report.candidates_queued
+                    );
+                } else {
+                    println!("  Candidates queued:  {}", report.candidates_queued);
+                }
                 println!("  Duplicates skipped: {}", report.duplicates_skipped);
                 for w in &report.warnings {
                     println!("  [WARN] {w}");
                 }
                 if !report.candidates.is_empty() {
-                    println!("\nReview Inbox additions:");
+                    println!(
+                        "\n{}",
+                        if args.dry_run {
+                            "Preview (no changes):"
+                        } else {
+                            "Review Inbox additions:"
+                        }
+                    );
                     for c in &report.candidates {
                         println!("  - [{}] ({}) {}", c.kind, c.scenes.join(","), c.title);
                     }
-                    println!("\nRun `pcontext inbox list` or `pcontext web` to review & approve.");
+                    if !args.dry_run {
+                        println!(
+                            "\nUse pcontext inbox list or pcontext web to review suggestions."
+                        );
+                    }
                 }
             }
         }
@@ -1289,19 +1781,43 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            InboxAction::Approve { id, scenes } => {
-                let item = store.approve_inbox_candidate(&id, scenes)?;
-                let mut idx = SearchIndex::open_for_store(&store)?;
-                idx.rebuild(&store)?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&item)?);
+            InboxAction::Approve {
+                id,
+                scenes,
+                update,
+                supersede,
+            } => {
+                use pcontext_core::{ApprovedOutcome, ReviewAction, ReviewEdit};
+                let action = if update.is_some() {
+                    ReviewAction::Update
+                } else if supersede.is_some() {
+                    ReviewAction::Supersede
                 } else {
+                    ReviewAction::Create
+                };
+                let outcome = store.review(
+                    &id,
+                    ReviewEdit {
+                        action,
+                        scenes,
+                        target_id: update.or(supersede),
+                        ..Default::default()
+                    },
+                )?;
+                let (target, id, scenes) = match outcome {
+                    ApprovedOutcome::Context(item) => {
+                        SearchIndex::open_for_store(&store)?.sync_if_stale(&store)?;
+                        (item.kind.to_string(), item.id, item.scenes)
+                    }
+                    ApprovedOutcome::Skill(s) => ("skill".into(), s.name, s.scenes),
+                };
+                if cli.json {
                     println!(
-                        "Approved '{}' into {}s (scenes: {}).",
-                        item.id,
-                        item.kind,
-                        item.scenes.join(", ")
+                        "{}",
+                        serde_json::json!({"target":target,"id":id,"scenes":scenes,"action":action})
                     );
+                } else {
+                    println!("Approved {target} '{id}' (scenes: {}).", scenes.join(", "));
                 }
             }
             InboxAction::Dismiss { id } => {
@@ -1319,6 +1835,65 @@ fn main() -> Result<()> {
             }
         },
 
+        Commands::Project { action } => {
+            use pcontext_adapters::projects::{project, ProjectAction};
+            let registry = AdapterRegistry::load_default(&store)?;
+            let (path, scenes, max_tokens, action) = match action {
+                ProjectCommand::List => {
+                    let projects = store.load_config()?.projects;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&projects)?);
+                    } else {
+                        for p in projects {
+                            println!(
+                                "{} [{}] max {}",
+                                p.path.display(),
+                                p.scenes.join(", "),
+                                p.max_tokens
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                ProjectCommand::Detach { file } => (file, vec![], 0, ProjectAction::Detach),
+                ProjectCommand::Attach {
+                    file,
+                    scenes,
+                    max_tokens,
+                    dry_run,
+                } => (
+                    file,
+                    scenes,
+                    max_tokens,
+                    if dry_run {
+                        ProjectAction::Preview
+                    } else {
+                        ProjectAction::Apply
+                    },
+                ),
+            };
+            let target = pcontext_core::ProjectBinding {
+                path: std::path::absolute(path)?,
+                scenes,
+                max_tokens,
+            };
+            let report = project(&store, &registry, target, action, None)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{action:?} {} · +{} -{} · {} deferred",
+                    report.path.display(),
+                    report.diff.added,
+                    report.diff.removed,
+                    report.omitted_items
+                );
+                if action == ProjectAction::Preview {
+                    println!("{}", report.diff.proposed_raw);
+                }
+            }
+        }
+
         Commands::Attach(args) => {
             store.ensure_initialized()?;
             let mut binding = store.get_binding(&args.harness).unwrap_or_else(|_| {
@@ -1332,14 +1907,13 @@ fn main() -> Result<()> {
                 binding.vault.allowed_scenes = binding.scenes.clone();
             }
             if let Some(max_tok) = args.max_tokens {
-                binding.projection.max_static_tokens = max_tok;
+                binding.projection.max_static_tokens = max_tok.clamp(200, 16_000);
             }
 
             let compiled = compile_for_binding(&store, &binding)?;
             let registry = AdapterRegistry::load_default(&store)?;
-            let plan = registry.plan_attach(&store, &binding, &compiled)?;
-
             if args.dry_run {
+                let plan = registry.plan_attach(&store, &binding, &compiled)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&plan)?);
                 } else {
@@ -1372,6 +1946,10 @@ fn main() -> Result<()> {
                             PlannedAction::RemoveStaleSkillLink { name, link_path } => {
                                 println!("  - Prune stale skill '{name}': {}", link_path.display())
                             }
+                            PlannedAction::RemoveLegacyMcp { path } => println!(
+                                "  - Remove old PContext server entry only: {}",
+                                path.display()
+                            ),
                             PlannedAction::UpsertMcpConfig {
                                 path,
                                 format,
@@ -1384,10 +1962,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
-            binding.last_projected_fingerprint = Some(compiled.content_fingerprint.clone());
-            binding.last_projected_at = Some(Utc::now());
-            store.save_binding(&binding)?;
-            let report = registry.attach(&store, &binding, &compiled)?;
+            let report = registry.attach_and_save(&store, &mut binding, &compiled)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1424,8 +1999,7 @@ fn main() -> Result<()> {
         Commands::Detach { harness } => {
             store.ensure_initialized()?;
             let registry = AdapterRegistry::load_default(&store)?;
-            let report = registry.detach(&store, &harness)?;
-            store.delete_binding(&harness)?;
+            let report = registry.detach_and_forget(&store, &harness)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1441,22 +2015,37 @@ fn main() -> Result<()> {
             let registry = AdapterRegistry::load_default(&store)?;
             let bindings = store.list_bindings()?;
             let mut reprojected = Vec::new();
-            for mut b in bindings {
-                let compiled = compile_for_binding(&store, &b)?;
-                registry.attach(&store, &b, &compiled)?;
-                b.last_projected_fingerprint = Some(compiled.content_fingerprint);
-                b.last_projected_at = Some(Utc::now());
-                store.save_binding(&b)?;
-                reprojected.push(b.harness);
+            let mut errors = Vec::new();
+            for mut b in bindings.into_iter().filter(|b| b.enabled) {
+                let result = compile_for_binding(&store, &b)
+                    .map_err(pcontext_adapters::AdapterError::from)
+                    .and_then(|c| registry.attach_and_save(&store, &mut b, &c));
+                match result {
+                    Ok(rep) if rep.skills_skipped_conflicts.is_empty() => {
+                        reprojected.push(b.harness)
+                    }
+                    Ok(rep) => errors.push(format!(
+                        "{}: Skill conflict: {}",
+                        b.harness,
+                        rep.skills_skipped_conflicts.join(", ")
+                    )),
+                    Err(e) => errors.push(format!("{}: {e}", b.harness)),
+                }
             }
+            pcontext_adapters::projects::sync_projects(
+                &store,
+                &registry,
+                &mut reprojected,
+                &mut errors,
+            )?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
-                        "reprojected": reprojected,
+                        "reprojected": reprojected, "errors": errors,
                     }))?
                 );
-            } else if reprojected.is_empty() {
+            } else if reprojected.is_empty() && errors.is_empty() {
                 println!("(no harnesses bound yet — run `pcontext attach <harness>`)");
             } else {
                 println!(
@@ -1465,63 +2054,79 @@ fn main() -> Result<()> {
                     reprojected.join(", ")
                 );
             }
+            if !errors.is_empty() {
+                bail!("Incomplete sync: {}", errors.join(" | "));
+            }
         }
 
-        Commands::Mcp { binding } => {
-            let mut server = McpServer::new(store, &binding)
-                .with_context(|| format!("failed to start scoped MCP server for '{binding}'"))?;
-            let stdin = io::stdin();
-            let stdout = io::stdout();
-            server.run_io(stdin.lock(), stdout.lock())?;
-        }
+        Commands::Mcp { binding, action } => match (action, binding) {
+            (Some(McpAction::Test { binding }), None) => test_mcp(&store, &binding, cli.json)?,
+            (None, Some(binding)) => {
+                let mut server = McpServer::new(store, &binding)
+                    .with_context(|| format!("Failed to start MCP for '{binding}'"))?;
+                server.run_io(io::stdin().lock(), io::stdout().lock())?;
+            }
+            _ => bail!("Use pcontext mcp --binding <id> or pcontext mcp test --binding <id>"),
+        },
 
-        Commands::Daemon { host, port } => {
-            store.ensure_initialized()?;
+        Commands::Daemon {
+            host,
+            port,
+            show_token,
+        } => {
+            if !store.is_initialized() {
+                store.init()?;
+            }
             let cfg = store.load_config()?;
-            let host = host.unwrap_or(cfg.daemon_host);
-            let port = port.unwrap_or(cfg.daemon_port);
-            let addr: SocketAddr = format!("{host}:{port}").parse()?;
-            let home_dir = resolve_home_dir()?;
-            let state = AppState::new(store, home_dir, current_bin_str());
-            let auth_url = format!("http://{addr}/auth?token={}", state.admin_token());
-            println!("PContext daemon listening on http://{addr}");
-            println!("Authenticated Web UI URL (one-click login):\n  {auth_url}");
-            println!("Session token (keep private): {}", state.admin_token());
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(serve_with_state(state, addr))?;
+            let addr = SocketAddr::new(
+                host.unwrap_or(cfg.daemon_host).parse()?,
+                port.unwrap_or(cfg.daemon_port),
+            );
+            let state = AppState::new(store.clone(), resolve_home_dir()?, current_bin_str());
+            let daemon = LocalDaemon::bind(state.clone(), addr)?;
+            println!("PContext daemon listening on {}", daemon.endpoint()?.base());
+            println!("Open the console with pcontext web");
+            if show_token {
+                println!("Session token (keep private): {}", state.admin_token());
+            }
+            tokio::runtime::Runtime::new()?.block_on(daemon.serve())?;
         }
 
         Commands::Web { port, no_open } => {
-            store.ensure_initialized()?;
+            if !store.is_initialized() {
+                store.init()?;
+            }
             let cfg = store.load_config()?;
-            let host = cfg.daemon_host;
-            let port = port.unwrap_or(cfg.daemon_port);
-            let addr: SocketAddr = format!("{host}:{port}").parse()?;
-            let url = format!("http://{addr}");
-
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-                println!("PContext daemon already running at {url}");
-                println!("Tip: if prompted for a session token, open via PContext Menu Bar → 'Open Web UI in Browser', or paste the token from your running `pcontext daemon` terminal.");
-                if !no_open {
-                    open_in_browser(&url);
+            let daemon = if let Some(endpoint) = Endpoint::active(&store)? {
+                if port.is_some_and(|p| p != 0 && p != endpoint.addr.port()) {
+                    bail!(
+                        "This PContext home already uses {}. Omit --port to reuse it.",
+                        endpoint.base()
+                    );
                 }
-                return Ok(());
+                println!("Reusing PContext at {}", endpoint.base());
+                None
+            } else {
+                let addr =
+                    SocketAddr::new(cfg.daemon_host.parse()?, port.unwrap_or(cfg.daemon_port));
+                let state = AppState::new(store.clone(), resolve_home_dir()?, current_bin_str());
+                let daemon = if port.is_some() {
+                    LocalDaemon::bind(state, addr)?
+                } else {
+                    LocalDaemon::bind_preferred(state, addr)?
+                };
+                println!("PContext Web UI at {}", daemon.endpoint()?.base());
+                Some(daemon)
+            };
+            let url = launch_url(&store)?;
+            if no_open {
+                println!("One-time login URL (90 seconds): {url}");
+            } else {
+                open_in_browser(&url);
             }
-
-            let home_dir = resolve_home_dir()?;
-            let state = AppState::new(store, home_dir, current_bin_str());
-            let auth_url = format!("{url}/auth?token={}", state.admin_token());
-            println!("Starting PContext Web UI at {url}");
-            println!("Authenticated URL: {auth_url}");
-            if !no_open {
-                let open_url = auth_url.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(400));
-                    open_in_browser(&open_url);
-                });
+            if let Some(daemon) = daemon {
+                tokio::runtime::Runtime::new()?.block_on(daemon.serve())?;
             }
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(serve_with_state(state, addr))?;
         }
 
         Commands::Audit { limit } => {
@@ -1551,12 +2156,22 @@ fn main() -> Result<()> {
         Commands::Scan { workspaces } => {
             store.ensure_initialized()?;
             let mut cfg = store.load_config()?;
+            let home_dir = resolve_home_dir()?;
+            let mut changed = false;
             for w in workspaces {
+                let root = pcontext_adapters::surgical::expand_home(&w, &home_dir);
+                if !root.is_dir() {
+                    bail!("Workspace directory does not exist: {w}");
+                }
+                let w = root.canonicalize()?.display().to_string();
                 if !cfg.workspace_roots.contains(&w) {
                     cfg.workspace_roots.push(w);
+                    changed = true;
                 }
             }
-            let home_dir = resolve_home_dir()?;
+            if changed {
+                store.save_config(&cfg)?;
+            }
             let registry = AdapterRegistry::load(&store, home_dir.clone(), current_bin_str())?;
             let files = scan_agent_files(&registry, &home_dir, &cfg.workspace_roots);
             let ext_skills = scan_external_skills(&store, &registry, &home_dir);

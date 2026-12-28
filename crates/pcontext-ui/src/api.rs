@@ -160,6 +160,7 @@ pub struct SceneDto {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ContextItemDto {
+    pub updated_at: String,
     pub id: String,
     pub kind: String,
     pub title: String,
@@ -193,6 +194,7 @@ pub struct SkillMetaDto {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct VaultItemMetaDto {
+    pub updated_at: String,
     pub id: String,
     pub kind: String,
     pub label: String,
@@ -256,6 +258,8 @@ pub struct TokenBudgetDto {
     pub omitted_items: usize,
     #[serde(default)]
     pub out_of_sync: bool,
+    #[serde(default)]
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -283,6 +287,8 @@ pub struct InspectedAgentFileDto {
     pub display_path: String,
     pub exists: bool,
     pub user_content: String,
+    pub raw_content: String,
+    pub read_only: bool,
     pub managed_block: Option<String>,
     pub managed_scenes: Vec<String>,
     pub estimated_tokens: usize,
@@ -322,6 +328,8 @@ pub struct RouteSkillDto {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RouteCheckResultDto {
+    #[serde(default)]
+    pub draft: bool,
     pub resolved_scenes: Vec<String>,
     pub vault_policy: String,
     pub token_budget: TokenBudgetDto,
@@ -333,6 +341,10 @@ pub struct RouteCheckResultDto {
 pub struct SyncReportDto {
     #[serde(default)]
     pub sessions_scanned: usize,
+    #[serde(default)]
+    pub duplicates_skipped: usize,
+    #[serde(default)]
+    pub llm_failed_sessions: usize,
     #[serde(default)]
     pub secrets_scrubbed: usize,
     #[serde(default)]

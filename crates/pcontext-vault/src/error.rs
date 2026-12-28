@@ -38,6 +38,11 @@ pub enum VaultError {
     #[error("OS keychain error: {0}")]
     Keyring(String),
 
+    #[error(
+        "条目已在其他位置修改，请重新打开后再编辑。 / This item changed. Reopen it before saving."
+    )]
+    Changed,
+
     #[error("invalid vault input: {0}")]
     InvalidInput(String),
 }

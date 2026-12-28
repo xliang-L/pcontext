@@ -1,6 +1,6 @@
 [package]
 name = "pcontext-ui"
-version = "0.5.0"
+version = "0.6.0-rc.1"
 edition = "2021"
 license = "MIT"
 
@@ -22,7 +22,7 @@ web-sys = { version = "0.3", features = [
     "HtmlInputElement",
     "MessageEvent",
     "Navigator",
-    "Window",
+    "Window", "Storage", "Document", "Element", "NodeList", "HtmlElement", "KeyboardEvent", "EventTarget", "DomTokenList",
 ] }
 
 [profile.release]

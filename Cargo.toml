@@ -15,7 +15,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0-rc.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/xliang-L/pcontext"
@@ -31,13 +31,14 @@ clap = { version = "4", features = ["derive"] }
 dirs = "5"
 futures-core = "0.3"
 glob = "0.3"
-keyring = "3"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
+rpassword = "7"
 mime_guess = "2"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-rust-embed = "8"
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -58,3 +59,6 @@ pcontext-adapters = { path = "crates/pcontext-adapters" }
 pcontext-distill = { path = "crates/pcontext-distill" }
 pcontext-mcp = { path = "crates/pcontext-mcp" }
 pcontext-daemon = { path = "crates/pcontext-daemon" }
+
+[profile.release]
+strip = "symbols"

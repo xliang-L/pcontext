@@ -1,8 +1,13 @@
 pub mod compiler;
+pub mod endpoint;
 pub mod error;
+pub mod files;
 pub mod index;
 pub mod markdown;
 pub mod model;
+pub mod review;
+pub use review::{ReviewAction, ReviewEdit};
+pub mod scrubber;
 pub mod store;
 
 pub use compiler::{compile_for_binding, estimate_tokens, resolve_scenes, CompiledContext};
@@ -11,8 +16,8 @@ pub use index::{SearchHit, SearchIndex};
 pub use model::{
     slugify, validate_id, CandidateStatus, ContextItem, ContextKind, DistillSettings,
     HarnessBinding, HarvestConfig, HubConfig, InboxCandidate, ItemSource, ItemStatus, Priority,
-    ProjectionConfig, Scene, SceneDefaults, SkillMeta, VaultAccess, VaultBindingPolicy,
-    WritePolicy,
+    ProjectBinding, ProjectionConfig, Scene, SceneDefaults, SkillMeta, VaultAccess,
+    VaultBindingPolicy, WritePolicy,
 };
 pub use store::{new_context_item, ApprovedOutcome, PContextStore};
 
@@ -39,29 +44,169 @@ mod tests {
         let store = PContextStore::new(dir.path().to_path_buf());
         store.init().unwrap();
 
-        store
-            .save_scene(&Scene {
-                id: "a".into(),
-                name: "A".into(),
-                description: String::new(),
-                inherits: vec!["b".into()],
-                token_budget: 500,
-                defaults: SceneDefaults::default(),
-            })
-            .unwrap();
-        store
-            .save_scene(&Scene {
-                id: "b".into(),
-                name: "B".into(),
-                description: String::new(),
-                inherits: vec!["a".into()],
-                token_budget: 500,
-                defaults: SceneDefaults::default(),
-            })
-            .unwrap();
+        let mut parent = store.get_scene("coding").unwrap();
+        let mut child = parent.clone();
+        child.id = "child".into();
+        child.inherits = vec![parent.id.clone()];
+        store.save_scene(&child).unwrap();
+        let original = std::fs::read(store.scenes_dir().join("coding.toml")).unwrap();
+        for target in ["child", "absent", "coding"] {
+            parent.inherits = vec![target.into()];
+            assert!(store.save_scene(&parent).is_err());
+            assert_eq!(
+                std::fs::read(store.scenes_dir().join("coding.toml")).unwrap(),
+                original
+            );
+        }
+        assert_eq!(
+            resolve_scenes(&store, &["child".into()]).unwrap(),
+            ["core", "coding", "child"]
+        );
+    }
 
-        let err = resolve_scenes(&store, &["a".into()]).unwrap_err();
-        assert!(matches!(err, CoreError::CycleDetected(_)));
+    #[test]
+    fn cjk_recall_and_kind_filter_before_limit() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().into());
+        store.init().unwrap();
+        for i in 0..12 {
+            store
+                .create_context_item(&new_context_item(
+                    format!("item-{i}"),
+                    if i == 0 {
+                        ContextKind::Memory
+                    } else {
+                        ContextKind::Methodology
+                    },
+                    "数据库变更前必须备份".into(),
+                    vec![if i == 0 {
+                        "coding".into()
+                    } else {
+                        "life-admin".into()
+                    }],
+                    Priority::High,
+                    format!(
+                        "{}任何生产环境迁移前，先测试全栈开发的Rust服务。",
+                        "一".repeat(300)
+                    ),
+                ))
+                .unwrap();
+        }
+        let mut idx = SearchIndex::open_for_store(&store).unwrap();
+        idx.sync_if_stale(&store).unwrap();
+        for q in [
+            "备份",
+            "生产环境",
+            "全栈开发",
+            "栈",
+            "RUS",
+            "全栈开发的rust",
+            "备份 Rust",
+            "",
+        ] {
+            let hits = idx
+                .search(q, &["coding".into()], Some(ContextKind::Memory), 1)
+                .unwrap();
+            assert_eq!(hits.len(), 1, "query: {q}");
+            assert_eq!(hits[0].id, "item-0");
+            if q == "全栈开发" {
+                assert!(hits[0].snippet.contains(q));
+            }
+        }
+        assert!(idx
+            .search("全栈开发", &["core".into()], None, 5)
+            .unwrap()
+            .is_empty());
+        store
+            .delete_context_item(ContextKind::Memory, "item-0")
+            .unwrap();
+        idx.sync_if_stale(&store).unwrap();
+        assert!(idx
+            .search("全栈开发", &["coding".into()], None, 5)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn skill_edits_preserve_metadata_and_update_projection() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().into());
+        store.init().unwrap();
+        let path = store
+            .create_skill("test", "Hello", &["coding".into()], "old")
+            .unwrap();
+        std::fs::write(
+            &path,
+            "---\nname: test\nmetadata:\n  version: '7'\nscenes:\n  - coding\n---\nold",
+        )
+        .unwrap();
+        let mut b = HarnessBinding::new("dsh", vec!["coding".into()], VaultAccess::AskEachTime);
+        b.write_policy = WritePolicy::ReadOnly;
+        let before = compile_for_binding(&store, &b).unwrap();
+        assert!(before.static_markdown.contains("pcontext_vault_request"));
+        assert!(!before.static_markdown.contains("pcontext_memory_propose"));
+        store
+            .update_skill("test", None, None, Some("new".into()))
+            .unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().contains("version:"));
+        assert_ne!(
+            before.content_fingerprint,
+            compile_for_binding(&store, &b).unwrap().content_fingerprint
+        );
+        assert!(store
+            .create_skill("test", "test", &["coding".into()], "overwrite")
+            .is_err());
+        b.vault.policy = VaultAccess::MetadataOnly;
+        let md = compile_for_binding(&store, &b).unwrap().static_markdown;
+        assert!(md.contains("pcontext_vault_list") && !md.contains("pcontext_vault_request"));
+        for budget in [0, 30, 120, 150, 400] {
+            b.projection.max_static_tokens = budget;
+            assert!(compile_for_binding(&store, &b).unwrap().estimated_tokens <= budget);
+        }
+        b.projection.mcp = false;
+        assert!(!compile_for_binding(&store, &b)
+            .unwrap()
+            .static_markdown
+            .contains("pcontext_search"));
+    }
+
+    #[test]
+    fn per_scene_budget_is_enforced_and_items_remain_searchable() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().into());
+        store.init().unwrap();
+        let mut coding = store.get_scene("coding").unwrap();
+        coding.token_budget = 0;
+        store.save_scene(&coding).unwrap();
+        for sc in ["core", "coding"] {
+            store
+                .create_context_item(&new_context_item(
+                    sc.into(),
+                    ContextKind::Methodology,
+                    format!("{sc} rule"),
+                    vec![sc.into()],
+                    Priority::High,
+                    "数据库备份".into(),
+                ))
+                .unwrap();
+        }
+        let c = compile_for_binding(
+            &store,
+            &HarnessBinding::new("codex", vec!["coding".into()], VaultAccess::Deny),
+        )
+        .unwrap();
+        assert!(c.static_markdown.contains("core rule"));
+        assert!(!c.static_markdown.contains("coding rule"));
+        assert_eq!((c.included_items, c.omitted_items), (1, 1));
+        let mut index = SearchIndex::open_for_store(&store).unwrap();
+        index.rebuild(&store).unwrap();
+        assert_eq!(
+            index
+                .search("备份", &c.resolved_scenes, None, 20)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]
@@ -119,6 +264,7 @@ mod tests {
         assert_ne!(a, b);
         validate_id(&a).unwrap();
         validate_id(&b).unwrap();
+        assert_ne!(slugify("Rust 错误规范"), slugify("Rust 代码风格"));
     }
 
     #[test]
@@ -156,7 +302,7 @@ mod tests {
         let item = store
             .approve_inbox_candidate("prefer-surgical-diffs", None)
             .unwrap();
-        assert_eq!(item.id, "prefer-surgical-diffs");
+        assert!(matches!(item, ApprovedOutcome::Context(item) if item.id=="prefer-surgical-diffs"));
         assert_eq!(store.list_inbox(true).unwrap().len(), 0);
 
         let binding = HarnessBinding::new("claude-code", vec!["coding".into()], VaultAccess::Deny);

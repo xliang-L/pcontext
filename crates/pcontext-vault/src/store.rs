@@ -37,6 +37,14 @@ pub struct VaultHeader {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum RecordWrite {
+    Create,
+    Update(DateTime<Utc>),
+    /// Compatibility with the original library API. Interactive clients use Create or Update.
+    Upsert,
+}
+
 pub struct VaultStore {
     vault_dir: PathBuf,
     runtime_dir: PathBuf,
@@ -75,12 +83,66 @@ impl VaultStore {
         Ok(serde_json::from_str(&raw)?)
     }
 
+    fn reserve_new(store: &PContextStore) -> Result<fs::File> {
+        let guard = store.lock("vault-init")?;
+        let dir = store.vault_dir();
+        if Self::header_path(&dir).try_exists()?
+            || Self::db_path(&dir).try_exists()?
+            || (Self::blobs_dir(&dir).is_dir()
+                && fs::read_dir(Self::blobs_dir(&dir))?.next().is_some())
+        {
+            return Err(VaultError::InvalidInput(
+                "Vault data already exists. Unlock or restore it, do not initialize again.".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    fn owner(&self) -> Result<PContextStore> {
+        let root = self
+            .runtime_dir
+            .parent()
+            .ok_or_else(|| VaultError::InvalidInput("Missing vault root".into()))?;
+        Ok(PContextStore::new(root.into()))
+    }
+
+    /// Check only scene IDs in the catalog. This also protects records while the vault is locked.
+    pub fn delete_scene_if_unused(store: &PContextStore, id: &str) -> pcontext_core::Result<bool> {
+        let _guard = store.lock("vault-write")?;
+        let path = Self::db_path(&store.vault_dir());
+        if path.try_exists()? {
+            let conn =
+                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let count:u64=conn.query_row(
+                "SELECT COUNT(*) FROM vault_items WHERE EXISTS (SELECT 1 FROM json_each(vault_items.scenes_json) WHERE value=?1)",
+                [id], |row|row.get(0))?;
+            if count > 0 {
+                return Err(pcontext_core::CoreError::SceneInUse {
+                    id: id.to_string(),
+                    references: vec![format!("vault ({count})")],
+                });
+            }
+        }
+        store.delete_scene(id)
+    }
+
+    pub fn ensure_new_item(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        match self.get_metadata(id) {
+            Err(VaultError::ItemNotFound(_)) => Ok(()),
+            Ok(_) => Err(VaultError::InvalidInput(format!(
+                "Item '{id}' already exists. Edit it or choose a different ID."
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Initialize an encrypted L0 Vault sealed by an Argon2id-derived KEK from a passphrase.
     pub fn init_with_passphrase(store: &PContextStore, passphrase: &str) -> Result<Self> {
-        store.ensure_initialized()?;
-        if passphrase.len() < 4 {
+        let _guard = Self::reserve_new(store)?;
+        if passphrase.chars().count() < 8 || passphrase.trim().is_empty() {
             return Err(VaultError::InvalidInput(
-                "passphrase must be at least 4 characters".into(),
+                "passphrase must be at least 8 characters".into(),
             ));
         }
         let vault_dir = store.vault_dir();
@@ -101,8 +163,8 @@ impl VaultStore {
             wrapped_dek_b64: Some(B64.encode(wrapped)),
             created_at: Utc::now(),
         };
-        fs::write(
-            Self::header_path(&vault_dir),
+        pcontext_core::files::create_new(
+            &Self::header_path(&vault_dir),
             serde_json::to_string_pretty(&header)?,
         )?;
 
@@ -118,18 +180,15 @@ impl VaultStore {
 
     /// Initialize an encrypted L0 Vault whose 256-bit DEK is stored in the OS Keychain.
     pub fn init_with_keychain(store: &PContextStore) -> Result<Self> {
-        store.ensure_initialized()?;
+        let _guard = Self::reserve_new(store)?;
         let vault_dir = store.vault_dir();
         fs::create_dir_all(Self::blobs_dir(&vault_dir))?;
         restrict_dir_mode(&vault_dir);
 
         let vault_id = Uuid::new_v4().to_string();
         let dek = MasterKey::random();
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &vault_id)
-            .map_err(|e| VaultError::Keyring(e.to_string()))?;
-        entry
-            .set_password(&B64.encode(dek.0))
-            .map_err(|e| VaultError::Keyring(e.to_string()))?;
+        let encoded = zeroize::Zeroizing::new(B64.encode(dek.0));
+        crate::keychain::save_verified(KEYRING_SERVICE, &vault_id, &encoded)?;
 
         let header = VaultHeader {
             version: 1,
@@ -139,8 +198,8 @@ impl VaultStore {
             wrapped_dek_b64: None,
             created_at: Utc::now(),
         };
-        fs::write(
-            Self::header_path(&vault_dir),
+        pcontext_core::files::create_new(
+            &Self::header_path(&vault_dir),
             serde_json::to_string_pretty(&header)?,
         )?;
 
@@ -188,6 +247,11 @@ impl VaultStore {
         dek_bytes.zeroize();
 
         let vault_dir = store.vault_dir();
+        if !Self::db_path(&vault_dir).is_file() {
+            return Err(VaultError::InvalidInput(
+                "Missing vault database. Restore from backup before unlocking.".into(),
+            ));
+        }
         let conn = open_vault_db(&Self::db_path(&vault_dir))?;
         Ok(Self {
             vault_dir,
@@ -219,6 +283,11 @@ impl VaultStore {
         raw.zeroize();
 
         let vault_dir = store.vault_dir();
+        if !Self::db_path(&vault_dir).is_file() {
+            return Err(VaultError::InvalidInput(
+                "Missing vault database. Restore from backup before unlocking.".into(),
+            ));
+        }
         let conn = open_vault_db(&Self::db_path(&vault_dir))?;
         Ok(Self {
             vault_dir,
@@ -248,6 +317,38 @@ impl VaultStore {
         }
     }
 
+    /// Export a consistent SQLite snapshot (including WAL) with a portable wrapper
+    /// around the existing data key. Never export the keychain entry or change the source.
+    pub(crate) fn portable_snapshot(&self, dir: &Path, passphrase: &str) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        let salt = random_salt();
+        let key = derive_key_argon2id(passphrase, &salt)?;
+        let mut header = self.header.clone();
+        header.unlock_mode = UnlockMode::Passphrase;
+        header.argon2_salt_b64 = Some(B64.encode(salt));
+        header.wrapped_dek_b64 =
+            Some(B64.encode(encrypt_aead(&key, header.vault_id.as_bytes(), &self.key.0)?));
+        pcontext_core::files::create_new(
+            &Self::header_path(dir),
+            serde_json::to_vec_pretty(&header)?,
+        )?;
+        self.conn
+            .backup(rusqlite::DatabaseName::Main, Self::db_path(dir), None)?;
+        let conn = Connection::open(Self::db_path(dir))?;
+        let mut statement = conn.prepare("SELECT id FROM vault_items WHERE has_blob=1")?;
+        fs::create_dir_all(Self::blobs_dir(dir))?;
+        for row in statement.query_map([], |r| r.get::<_, String>(0))? {
+            let id = row?;
+            validate_id(&id)?;
+            let name = format!("{id}.enc");
+            fs::copy(
+                Self::blobs_dir(&self.vault_dir).join(&name),
+                Self::blobs_dir(dir).join(&name),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn header(&self) -> &VaultHeader {
         &self.header
     }
@@ -264,11 +365,61 @@ impl VaultStore {
         fields: BTreeMap<String, String>,
         notes: Option<String>,
     ) -> Result<VaultItemMeta> {
-        validate_id(id)?;
-        for s in scenes {
-            validate_id(s)?;
-        }
+        self.write_record(
+            id,
+            kind,
+            label,
+            scenes,
+            policy,
+            fields,
+            notes,
+            RecordWrite::Upsert,
+        )
+    }
 
+    /// Serialize read/compare/write across desktop, CLI and the web service. Never hold
+    /// this lock while prompting a user for values or a passphrase.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_record(
+        &self,
+        id: &str,
+        kind: VaultItemKind,
+        label: &str,
+        scenes: &[String],
+        policy: VaultAccess,
+        fields: BTreeMap<String, String>,
+        notes: Option<String>,
+        mode: RecordWrite,
+    ) -> Result<VaultItemMeta> {
+        validate_id(id)?;
+        let store = self.owner()?;
+        let _guard = store.lock("vault-write")?;
+        store.validate_scenes(scenes)?;
+        if label.trim().is_empty() || fields.keys().any(|s| s.trim().is_empty()) {
+            return Err(VaultError::InvalidInput(
+                "Label and field names cannot be blank".into(),
+            ));
+        }
+        match mode {
+            RecordWrite::Create => self.ensure_new_item(id)?,
+            RecordWrite::Update(expected) => {
+                let current = self.get_metadata(id)?;
+                if current.updated_at != expected {
+                    return Err(VaultError::Changed);
+                }
+                if current.has_blob != (kind == VaultItemKind::Asset) {
+                    return Err(VaultError::InvalidInput(
+                        "Keep the existing attachment type".into(),
+                    ));
+                }
+            }
+            RecordWrite::Upsert => {}
+        }
+        if matches!(mode, RecordWrite::Create) && kind == VaultItemKind::Asset {
+            return Err(VaultError::InvalidInput(
+                "Upload attachments using add-asset".into(),
+            ));
+        }
         let field_names: Vec<String> = fields.keys().cloned().collect();
         let secret = VaultItemSecret { fields, notes };
         let mut pt = serde_json::to_vec(&secret)?;
@@ -327,23 +478,59 @@ impl VaultStore {
             )));
         }
 
-        let mut raw_bytes = fs::read(src_path)?;
-        let blob_size = raw_bytes.len() as u64;
+        let raw = zeroize::Zeroizing::new(fs::read(src_path)?);
         let filename = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset.bin");
+        self.put_asset_bytes(
+            id,
+            label,
+            scenes,
+            policy,
+            filename,
+            &raw,
+            extra_fields,
+            notes,
+        )
+    }
+
+    /// Accept uploaded bytes in memory so the original name is preserved and there is no
+    /// temporary unencrypted upload file to leak across a crash.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_asset_bytes(
+        &self,
+        id: &str,
+        label: &str,
+        scenes: &[String],
+        policy: VaultAccess,
+        filename: &str,
+        raw_bytes: &[u8],
+        extra_fields: BTreeMap<String, String>,
+        notes: Option<String>,
+    ) -> Result<VaultItemMeta> {
+        let store = self.owner()?;
+        let _guard = store.lock("vault-write")?;
+        store.validate_scenes(scenes)?;
+        self.ensure_new_item(id)?;
+        if label.trim().is_empty() || raw_bytes.is_empty() {
+            return Err(VaultError::InvalidInput(
+                "Provide a label and non-empty attachment".into(),
+            ));
+        }
+        let filename = Path::new(filename)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("asset.bin")
             .to_string();
+        let blob_size = raw_bytes.len() as u64;
         let mime = guess_mime(&filename).to_string();
 
         let blob_aad = format!("blob:{id}");
-        let enc_blob = encrypt_aead(&self.key, blob_aad.as_bytes(), &raw_bytes)?;
-        raw_bytes.zeroize();
+        let enc_blob = encrypt_aead(&self.key, blob_aad.as_bytes(), raw_bytes)?;
 
         fs::create_dir_all(Self::blobs_dir(&self.vault_dir))?;
         let blob_path = Self::blobs_dir(&self.vault_dir).join(format!("{id}.enc"));
-        fs::write(&blob_path, enc_blob)?;
-        restrict_file_mode(&blob_path);
 
         let field_names: Vec<String> = extra_fields.keys().cloned().collect();
         let secret = VaultItemSecret {
@@ -356,22 +543,11 @@ impl VaultStore {
         pt.zeroize();
 
         let now = Utc::now();
-        self.conn.execute(
+        pcontext_core::files::create_new(&blob_path, enc_blob)?;
+        let write_result = self.conn.execute(
             "INSERT INTO vault_items
                 (id, kind, label, scenes_json, field_names_json, policy, has_blob, blob_filename, blob_mime, blob_size, secret_envelope, updated_at)
-             VALUES (?1, 'asset', ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO UPDATE SET
-                kind='asset',
-                label=excluded.label,
-                scenes_json=excluded.scenes_json,
-                field_names_json=excluded.field_names_json,
-                policy=excluded.policy,
-                has_blob=1,
-                blob_filename=excluded.blob_filename,
-                blob_mime=excluded.blob_mime,
-                blob_size=excluded.blob_size,
-                secret_envelope=excluded.secret_envelope,
-                updated_at=excluded.updated_at",
+             VALUES (?1, 'asset', ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 label,
@@ -384,7 +560,11 @@ impl VaultStore {
                 ct,
                 now.to_rfc3339(),
             ],
-        )?;
+        );
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&blob_path);
+            return Err(e.into());
+        }
 
         self.get_metadata(id)
     }
@@ -505,11 +685,11 @@ impl VaultStore {
             .unwrap_or("bin");
         let dst = eph_dir.join(format!("{lease_id}.{ext}"));
 
-        fs::write(&dst, &pt)?;
+        pcontext_core::files::create_new(&dst, &pt)?;
         pt.zeroize();
         restrict_file_mode(&dst);
 
-        let expires_at = Utc::now() + Duration::seconds(ttl_seconds.max(5) as i64);
+        let expires_at = Utc::now() + Duration::seconds(ttl_seconds.clamp(1, 300) as i64);
         Ok(EphemeralLease {
             lease_id,
             path: dst,
@@ -518,6 +698,8 @@ impl VaultStore {
     }
 
     pub fn delete_item(&self, id: &str) -> Result<bool> {
+        validate_id(id)?;
+        let _guard = self.owner()?.lock("vault-write")?;
         let affected = self
             .conn
             .execute("DELETE FROM vault_items WHERE id = ?1", params![id])?;
@@ -531,7 +713,7 @@ impl VaultStore {
 
 /// Overwrite a temporary decrypted file with zeros before unlinking it.
 pub fn zeroize_and_remove_file(path: &Path) -> Result<()> {
-    if !path.is_file() {
+    if path.is_symlink() || !path.is_file() {
         return Ok(());
     }
     if let Ok(meta) = fs::metadata(path) {
@@ -596,7 +778,8 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> Result<VaultItemMeta> {
     let policy = match policy_raw.as_str() {
         "deny" => VaultAccess::Deny,
         "metadata-only" => VaultAccess::MetadataOnly,
-        _ => VaultAccess::AskEachTime,
+        "ask-each-time" => VaultAccess::AskEachTime,
+        _ => VaultAccess::Deny,
     };
     let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
         .map(|d| d.with_timezone(&Utc))

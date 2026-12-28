@@ -102,3 +102,22 @@ pub fn parse_skill_md(raw: &str, dir: &Path, skill_md_path: &Path) -> Result<Ski
         })
     }
 }
+
+/// Retain extension fields (e.g. allowed-tools, metadata, license) when editing a skill.
+pub fn render_skill_md(
+    old: Option<&str>,
+    name: &str,
+    description: &str,
+    scenes: &[String],
+    body: &str,
+) -> Result<String> {
+    let mut fields = match old.and_then(|raw| split_frontmatter(raw, Path::new("SKILL.md")).ok()) {
+        Some((yaml, _)) => serde_yaml::from_str::<serde_yaml::Mapping>(yaml)?,
+        None => serde_yaml::Mapping::new(),
+    };
+    fields.insert("name".into(), name.into());
+    fields.insert("description".into(), description.into());
+    fields.insert("scenes".into(), serde_yaml::to_value(scenes)?);
+    let yaml = serde_yaml::to_string(&fields)?;
+    Ok(format!("---\n{}---\n\n{}\n", yaml, body.trim()))
+}

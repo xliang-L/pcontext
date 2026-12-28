@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
-use std::fs;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
@@ -15,7 +14,7 @@ use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_core::Stream;
 use pcontext_adapters::{
-    harness_templates, AdapterRegistry, AdapterSource, AdapterSpec, ConfigFormat, InstructionMode,
+    AdapterRegistry, AdapterSource, AdapterSpec, ConfigFormat, InstructionMode,
 };
 use pcontext_core::{
     compile_for_binding, new_context_item, resolve_scenes, slugify, ApprovedOutcome, ContextKind,
@@ -24,7 +23,6 @@ use pcontext_core::{
 };
 use pcontext_distill::{run_sync, test_llm_connection, LlmDistillConfig, SyncOptions};
 use pcontext_vault::{zeroize_and_remove_file, AuditLog, AuditOutcome, VaultItemKind, VaultStore};
-use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -40,9 +38,7 @@ use crate::state::{
 const SESSION_COOKIE_NAME: &str = "pcontext_session";
 const TOKEN_HEADER_NAME: &str = "x-pcontext-token";
 
-#[derive(Embed)]
-#[folder = "ui-dist/"]
-struct UiAssets;
+include!(concat!(env!("OUT_DIR"), "/web.rs"));
 
 pub fn build_router(state: AppState) -> Router {
     let public_and_mcp_api = Router::new()
@@ -58,8 +54,10 @@ pub fn build_router(state: AppState) -> Router {
     let admin_api = Router::new()
         // Overview & settings
         .route("/overview", get(overview))
+        .route("/demo/finish", post(finish_demo))
         .route("/settings", get(get_settings).post(save_settings))
         .route("/settings/test-llm", post(test_llm_settings))
+        .route("/backup", post(crate::migration::run))
         // Scenes (Full CRUD)
         .route("/scenes", get(list_scenes).post(create_scene))
         .route("/scenes/:id", put(update_scene).delete(delete_scene))
@@ -81,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         // Agent Files Radar, Visual Split Editor, Diff, Backup Restore & Absorb
         .route("/agent-files", get(agent_files_api::list_agent_files))
         .route("/agent-files/inspect", post(agent_files_api::inspect_file))
+        .route("/agent-files/project", post(agent_files_api::project_file))
         .route("/agent-files/diff", post(agent_files_api::diff_file))
         .route("/agent-files/save", post(agent_files_api::save_file))
         .route("/agent-files/restore", post(agent_files_api::restore_file))
@@ -115,7 +114,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/vault/items/:id/secret", get(vault_reveal_secret))
         .route("/vault/items/:id/blob", get(vault_preview_blob))
-        .route("/vault/assets", post(vault_put_asset))
+        .route(
+            "/vault/assets",
+            post(vault_put_asset).layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         // JIT Vault Approval Admin & Real-Time SSE
         .route("/approvals/pending", get(list_pending_approvals))
         .route("/approvals/simulate", post(simulate_vault_approval))
@@ -150,6 +152,15 @@ async fn enforce_loopback_origin(
     req: Request,
     next: Next,
 ) -> Response {
+    if state.demo_end.is_some() {
+        let path = req.uri().path().trim_start_matches("/api/");
+        let feature = path.trim_start_matches('/').split('/').next().unwrap_or("");
+        if matches!(feature, "backup" | "vault" | "adapters")
+            || (feature == "settings" && req.method() != axum::http::Method::GET)
+        {
+            return api_err(StatusCode::FORBIDDEN,"体验模式仅使用示例资料，不支持外部目录、模型或凭据。 / This feature is disabled in the disposable demo.").into_response();
+        }
+    }
     if let Some(site) = req
         .headers()
         .get("sec-fetch-site")
@@ -178,7 +189,16 @@ async fn enforce_loopback_origin(
         }
     }
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
 }
 
 fn is_allowed_loopback_origin(origin: &str, listen_port: u16) -> bool {
@@ -194,6 +214,7 @@ fn is_allowed_loopback_origin(origin: &str, listen_port: u16) -> bool {
     }
     lower == format!("http://127.0.0.1:{listen_port}")
         || lower == format!("http://localhost:{listen_port}")
+        || lower == format!("http://[::1]:{listen_port}")
 }
 
 /// Enforce the per-boot Admin Session Token (via `HttpOnly` cookie or `X-PContext-Token` header)
@@ -209,7 +230,9 @@ async fn enforce_admin_auth(State(state): State<AppState>, req: Request, next: N
         )
             .into_response();
     }
-    state.touch_vault_activity();
+    if req.uri().path().starts_with("/vault/") && req.uri().path() != "/vault/status" {
+        state.touch_vault_activity();
+    }
     next.run(req).await
 }
 
@@ -223,7 +246,9 @@ fn is_admin_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
         for part in cookie_hdr.split(';') {
             let trimmed = part.trim();
             if let Some((k, v)) = trimmed.split_once('=') {
-                if k.trim() == SESSION_COOKIE_NAME && state.verify_admin_token(v.trim()) {
+                if k.trim() == format!("{SESSION_COOKIE_NAME}_{}", state.listen_port())
+                    && state.verify_admin_token(v.trim())
+                {
                     return true;
                 }
             }
@@ -244,9 +269,11 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCod
     }
 }
 
-fn session_cookie_header(token: &str) -> HeaderValue {
+fn session_cookie_header(state: &AppState) -> HeaderValue {
+    let token = state.admin_token();
+    let port = state.listen_port();
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/"
+        "{SESSION_COOKIE_NAME}_{port}={token}; HttpOnly; SameSite=Strict; Path=/api"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
@@ -254,13 +281,21 @@ fn session_cookie_header(token: &str) -> HeaderValue {
 #[derive(Deserialize)]
 struct AuthQuery {
     token: Option<String>,
+    ticket: Option<String>,
 }
 
 async fn auth_redirect(State(state): State<AppState>, Query(q): Query<AuthQuery>) -> Response {
-    let Some(token) = q.token else {
+    if q.ticket.is_none() && q.token.is_none() {
         return Redirect::to("/").into_response();
-    };
-    if !state.verify_admin_token(token.trim()) {
+    }
+    if !(q
+        .ticket
+        .as_deref()
+        .is_some_and(|t| crate::launch::consume_ticket(&state, t))
+        || q.token
+            .as_deref()
+            .is_some_and(|t| state.verify_admin_token(t.trim())))
+    {
         return (
             StatusCode::UNAUTHORIZED,
             "Invalid or expired PContext session token.",
@@ -268,10 +303,14 @@ async fn auth_redirect(State(state): State<AppState>, Query(q): Query<AuthQuery>
             .into_response();
     }
     let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(
-        header::SET_COOKIE,
-        session_cookie_header(state.admin_token()),
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie_header(&state));
     resp
 }
 
@@ -291,10 +330,8 @@ async fn auth_session(State(state): State<AppState>, Json(req): Json<AuthSession
         return api_err(StatusCode::UNAUTHORIZED, "invalid session token").into_response();
     }
     let mut resp = Json(json!({ "authenticated": true })).into_response();
-    resp.headers_mut().insert(
-        header::SET_COOKIE,
-        session_cookie_header(state.admin_token()),
-    );
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie_header(&state));
     resp
 }
 
@@ -327,20 +364,24 @@ fn reproject_all_sync(
     let mut reprojected = Vec::new();
     let mut errors = Vec::new();
 
-    for mut b in bindings {
+    for mut b in bindings.into_iter().filter(|b| b.enabled) {
         match compile_for_binding(store, &b) {
-            Ok(compiled) => match registry.attach(store, &b, &compiled) {
-                Ok(_) => {
-                    b.last_projected_fingerprint = Some(compiled.content_fingerprint);
-                    b.last_projected_at = Some(Utc::now());
-                    let _ = store.save_binding(&b);
-                    reprojected.push(b.harness);
+            Ok(compiled) => match registry.attach_and_save(store, &mut b, &compiled) {
+                Ok(report) if report.skills_skipped_conflicts.is_empty() => {
+                    reprojected.push(b.harness)
                 }
+                Ok(report) => errors.push(format!(
+                    "{}: Skill conflict: {}",
+                    b.harness,
+                    report.skills_skipped_conflicts.join(", ")
+                )),
                 Err(e) => errors.push(format!("{}: {e}", b.harness)),
             },
             Err(e) => errors.push(format!("{}: {e}", b.harness)),
         }
     }
+    pcontext_adapters::projects::sync_projects(store, &registry, &mut reprojected, &mut errors)
+        .map_err(|e| e.to_string())?;
     Ok((reprojected, errors))
 }
 
@@ -350,10 +391,17 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "home": state.store.root(),
-        "vault_initialized": VaultStore::is_initialized(&state.store),
-        "vault_unlocked": state.is_vault_unlocked(),
+        "instance": state.instance,
     }))
+}
+
+async fn finish_demo(State(state): State<AppState>) -> Response {
+    if let Some(end) = &state.demo_end {
+        end.notify_one();
+        Json(json!({"ending":true})).into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
 }
 
 async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -402,6 +450,19 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let detected = registry.detect_all();
+    let harvest_sources: Vec<_> = detected
+        .iter()
+        .filter(|d| {
+            d.installed
+                && registry
+                    .get(&d.id)
+                    .is_ok_and(|s| s.harvest.as_ref().is_some_and(|h| !h.globs.is_empty()))
+                && !bindings
+                    .iter()
+                    .any(|b| b.harness == d.id && (!b.enabled || !b.harvest.enabled))
+        })
+        .map(|d| (d.id.clone(), d.display_name.clone()))
+        .collect();
     let custom_adapters: Vec<AdapterSpec> = registry
         .list_specs()
         .into_iter()
@@ -420,30 +481,59 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         })
         .unwrap_or(0);
 
+    let project_issues: Vec<String> = cfg
+        .projects
+        .iter()
+        .filter_map(|project| {
+            let label = project.path.display().to_string();
+            match pcontext_adapters::projects::project(
+                &state.store,
+                &registry,
+                project.clone(),
+                pcontext_adapters::projects::ProjectAction::Preview,
+                None,
+            ) {
+                Ok(report) if report.diff.changed => Some(label),
+                Err(e) => Some(format!("{label}: {e}")),
+                _ => None,
+            }
+        })
+        .collect();
     let mut binding_budgets = serde_json::Map::new();
     let mut out_of_sync_harnesses = Vec::new();
     for b in &bindings {
-        if let Ok(comp) = compile_for_binding(&state.store, b) {
-            let is_stale =
-                b.last_projected_fingerprint.as_deref() != Some(&comp.content_fingerprint);
-            if is_stale {
+        match compile_for_binding(&state.store, b) {
+            Err(e) => {
                 out_of_sync_harnesses.push(b.harness.clone());
+                binding_budgets.insert(b.harness.clone(),json!({"used":0,"max":b.projection.max_static_tokens,"included_items":0,"omitted_items":0,"out_of_sync":true,"issues":[e.to_string()]}));
             }
-            binding_budgets.insert(
-                b.harness.clone(),
-                json!({
-                    "used": comp.estimated_tokens,
-                    "max": b.projection.max_static_tokens,
-                    "included_items": comp.included_items,
-                    "omitted_items": comp.omitted_items,
-                    "out_of_sync": is_stale,
-                }),
-            );
+            Ok(comp) => {
+                let issues = registry
+                    .projection_issues(&state.store, b, &comp)
+                    .unwrap_or_else(|e| vec![e.to_string()]);
+                let is_stale = !issues.is_empty()
+                    || b.last_projected_fingerprint.as_deref() != Some(&comp.content_fingerprint);
+                if is_stale {
+                    out_of_sync_harnesses.push(b.harness.clone());
+                }
+                binding_budgets.insert(
+                    b.harness.clone(),
+                    json!({
+                        "used": comp.estimated_tokens,
+                        "max": b.projection.max_static_tokens,
+                        "included_items": comp.included_items,
+                        "omitted_items": comp.omitted_items,
+                        "out_of_sync": is_stale,
+                        "issues": issues,
+                    }),
+                );
+            }
         }
     }
 
     Ok(Json(json!({
         "home": state.store.root(),
+        "demo":state.demo_end.is_some(),
         "counts": {
             "scenes": scenes.len(),
             "memories": active_memories,
@@ -463,11 +553,13 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         },
         "auto_reproject": cfg.auto_reproject,
         "out_of_sync_harnesses": out_of_sync_harnesses,
+        "project_issues":project_issues,
+        "harvest_sources":harvest_sources,
         "harnesses": detected,
         "bindings": bindings,
         "binding_budgets": binding_budgets,
         "custom_adapters": custom_adapters,
-        "harness_templates": harness_templates(),
+        "harness_templates": pcontext_adapters::builtins::harness_templates_for_home(&state.home_dir),
     })))
 }
 
@@ -487,11 +579,15 @@ async fn get_settings(
     Ok(Json(json!({
         "config": cfg,
         "env_key_present": env_key_present,
+        "keychain_configured":cfg.distill.keychain_id.is_some(),
     })))
 }
 
 #[derive(Deserialize)]
 struct SaveSettingsReq {
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_key: bool,
     #[serde(default)]
     distill: Option<DistillSettings>,
     #[serde(default)]
@@ -506,19 +602,63 @@ async fn save_settings(
     State(state): State<AppState>,
     Json(req): Json<SaveSettingsReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let _lock = state
+        .store
+        .lock("settings")
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
     let mut cfg = state
         .store
         .load_config()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some(d) = req.distill {
+    let saved = cfg.distill.clone();
+    if let Some(mut d) = req.distill {
+        d.model = d.model.trim().to_string();
+        d.base_url = d.base_url.trim().trim_end_matches('/').to_string();
+        d.api_key_env = d.api_key_env.trim().into();
+        if d.enabled || req.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+            LlmDistillConfig::validate_url(&d.base_url)
+                .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+            if d.model.is_empty() {
+                return Err(api_err(StatusCode::BAD_REQUEST, "Model name required"));
+            }
+        }
+        // A UI request never chooses a Keychain item by ID.
+        d.keychain_id = saved.keychain_id.clone();
         cfg.distill = d;
     }
+    let roots_changed = req.workspace_roots.is_some();
     if let Some(roots) = req.workspace_roots {
-        cfg.workspace_roots = roots
-            .into_iter()
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-            .collect();
+        let mut validated = Vec::new();
+        for root in roots {
+            let root = root.trim();
+            if root.is_empty() {
+                continue;
+            }
+            let dir = pcontext_adapters::surgical::expand_home(root, &state.home_dir);
+            if (!dir.is_absolute() || !dir.is_dir())
+                && !cfg.workspace_roots.iter().any(|r| r == root)
+            {
+                return Err(api_err(StatusCode::BAD_REQUEST,"Directory unavailable. Use an absolute path or ~/… / 目录不存在，请使用绝对路径或 ~/…"));
+            }
+            if !validated.iter().any(|r| r == root) {
+                validated.push(root.to_string());
+            }
+        }
+        cfg.workspace_roots = validated;
+    }
+    if roots_changed
+        && cfg.projects.iter().any(|p| {
+            !cfg.workspace_roots.iter().any(|root| {
+                pcontext_adapters::surgical::expand_home(root, &state.home_dir)
+                    .canonicalize()
+                    .is_ok_and(|root| p.path.starts_with(root))
+            })
+        })
+    {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "Detach project rules before removing their workspace / 请先解除该工作区的项目挂载",
+        ));
     }
     if let Some(mins) = req.vault_auto_lock_minutes {
         cfg.vault_auto_lock_minutes = mins.min(24 * 60);
@@ -526,34 +666,115 @@ async fn save_settings(
     if let Some(auto) = req.auto_reproject {
         cfg.auto_reproject = auto;
     }
-    state
-        .store
-        .save_config(&cfg)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "config": cfg })))
+    let replacement = req
+        .api_key
+        .map(zeroize::Zeroizing::new)
+        .filter(|s| !s.trim().is_empty());
+    if req.clear_key && replacement.is_some() {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Choose save or remove, not both",
+        ));
+    }
+    if saved.keychain_id.is_some()
+        && cfg.distill.base_url != saved.base_url.trim_end_matches('/')
+        && !req.clear_key
+        && replacement.is_none()
+    {
+        return Err(api_err(StatusCode::CONFLICT,"Remove or replace the stored key before changing provider / 更改地址前请先移除或更换已保存的密钥"));
+    }
+    if req.clear_key {
+        cfg.distill.keychain_id = None;
+    }
+    if let Some(key) = replacement {
+        let id = Uuid::new_v4().to_string();
+        let account = LlmDistillConfig::account(&id, &cfg.distill.base_url);
+        pcontext_vault::keychain::save_verified(
+            pcontext_distill::LLM_SERVICE,
+            &account,
+            key.trim(),
+        )
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        cfg.distill.keychain_id = Some(id);
+    }
+    if let Err(e) = state.store.save_config(&cfg) {
+        if cfg.distill.keychain_id != saved.keychain_id {
+            if let Some(id) = &cfg.distill.keychain_id {
+                let _ = pcontext_vault::keychain::delete(
+                    pcontext_distill::LLM_SERVICE,
+                    &LlmDistillConfig::account(id, &cfg.distill.base_url),
+                );
+            }
+        }
+        return Err(api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
+    if saved.keychain_id != cfg.distill.keychain_id {
+        if let Some(id) = saved.keychain_id {
+            if let Err(e) = pcontext_vault::keychain::delete(
+                pcontext_distill::LLM_SERVICE,
+                &LlmDistillConfig::account(&id, &saved.base_url),
+            ) {
+                let mut previous = cfg.clone();
+                previous.distill.keychain_id = Some(id);
+                previous.distill.base_url = saved.base_url;
+                state
+                    .store
+                    .save_config(&previous)
+                    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                if let Some(id) = cfg.distill.keychain_id {
+                    let _ = pcontext_vault::keychain::delete(
+                        pcontext_distill::LLM_SERVICE,
+                        &LlmDistillConfig::account(&id, &cfg.distill.base_url),
+                    );
+                }
+                return Err(api_err(StatusCode::BAD_REQUEST, e.to_string()));
+            }
+        }
+    }
+    Ok(Json(
+        json!({ "config": cfg, "keychain_configured":cfg.distill.keychain_id.is_some() }),
+    ))
 }
 
 #[derive(Deserialize, Default)]
 struct TestLlmReq {
     distill: Option<DistillSettings>,
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_key: bool,
 }
 
 async fn test_llm_settings(
     State(state): State<AppState>,
     Json(req): Json<TestLlmReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut settings = req
-        .distill
-        .unwrap_or_else(|| state.store.load_config().unwrap_or_default().distill);
+    let saved = state
+        .store
+        .load_config()
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
+        .distill;
+    let mut settings = req.distill.unwrap_or_else(|| saved.clone());
     settings.enabled = true;
-    let Some(llm_cfg) = LlmDistillConfig::from_hub_or_env(&settings) else {
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "missing API key environment variable '{}' (or provide a localhost base URL)",
-                settings.api_key_env
-            ),
-        ));
+    settings.keychain_id = if !req.clear_key
+        && settings.base_url.trim_end_matches('/') == saved.base_url.trim_end_matches('/')
+    {
+        saved.keychain_id
+    } else {
+        None
+    };
+    LlmDistillConfig::validate_url(&settings.base_url)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if settings.model.trim().is_empty() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Model name required"));
+    }
+    let llm_cfg = if let Some(api_key) = req.api_key.filter(|s| !s.trim().is_empty()) {
+        LlmDistillConfig {
+            api_key,
+            base_url: settings.base_url,
+            model: settings.model,
+        }
+    } else {
+        LlmDistillConfig::from_hub_or_env(&settings).ok_or_else(||api_err(StatusCode::BAD_REQUEST,"Enter an API key, use the system keychain or configure an environment variable / 请填写密钥、使用系统钥匙串或设置环境变量"))?
     };
     let reply = tokio::task::spawn_blocking(move || test_llm_connection(&llm_cfg))
         .await
@@ -621,7 +842,7 @@ async fn create_scene(
     };
     state
         .store
-        .save_scene(&scene)
+        .create_scene(&scene)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     maybe_auto_reproject(&state);
     Ok(Json(json!({ "scene": scene })))
@@ -637,11 +858,7 @@ async fn update_scene(
         .store
         .get_scene(&id)
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
-    let inherits = if id == "core" {
-        Vec::new()
-    } else {
-        req.inherits.into_iter().filter(|p| p != &id).collect()
-    };
+    let inherits = req.inherits;
     let scene = Scene {
         id: id.clone(),
         name: req.name,
@@ -656,10 +873,6 @@ async fn update_scene(
         .store
         .save_scene(&scene)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    // Verify no inheritance cycle was introduced
-    if let Err(e) = resolve_scenes(&state.store, &[id]) {
-        return Err(api_err(StatusCode::BAD_REQUEST, e.to_string()));
-    }
     maybe_auto_reproject(&state);
     Ok(Json(json!({ "scene": scene })))
 }
@@ -668,7 +881,7 @@ async fn delete_scene(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match state.store.delete_scene(&id) {
+    match VaultStore::delete_scene_if_unused(&state.store, &id) {
         Ok(deleted) => {
             maybe_auto_reproject(&state);
             Ok(Json(json!({ "deleted": deleted, "id": id })))
@@ -751,7 +964,7 @@ async fn create_item(
     let item = new_context_item(id, req.kind, req.title, scenes, req.priority, req.body);
     state
         .store
-        .save_context_item(&item)
+        .create_context_item(&item)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
         let _ = idx.rebuild(&state.store);
@@ -989,7 +1202,7 @@ async fn reproject_all_harnesses(
 }
 
 #[derive(Deserialize)]
-struct AttachReq {
+pub(crate) struct AttachReq {
     scenes: Vec<String>,
     #[serde(default)]
     vault: VaultAccess,
@@ -1005,7 +1218,7 @@ struct AttachReq {
     ephemeral_ttl_seconds: Option<u64>,
 }
 
-fn build_merged_binding(
+pub(crate) fn build_merged_binding(
     store: &pcontext_core::PContextStore,
     id: &str,
     req: &AttachReq,
@@ -1077,14 +1290,8 @@ async fn attach_harness(
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         return Ok(Json(json!({ "plan": plan, "compiled": compiled })));
     }
-    binding.last_projected_fingerprint = Some(compiled.content_fingerprint.clone());
-    binding.last_projected_at = Some(Utc::now());
-    state
-        .store
-        .save_binding(&binding)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let report = registry
-        .attach(&state.store, &binding, &compiled)
+        .attach_and_save(&state.store, &mut binding, &compiled)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     state.emit(DaemonEvent::ContextChanged);
     Ok(Json(json!({ "report": report, "binding": binding })))
@@ -1101,9 +1308,8 @@ async fn detach_harness(
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let report = registry
-        .detach(&state.store, &id)
+        .detach_and_forget(&state.store, &id)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let _ = state.store.delete_binding(&id);
     state.emit(DaemonEvent::ContextChanged);
     Ok(Json(json!({ "report": report })))
 }
@@ -1192,7 +1398,7 @@ async fn list_adapters(
         .collect();
     Ok(Json(json!({
         "custom": custom,
-        "templates": harness_templates(),
+        "templates": pcontext_adapters::builtins::harness_templates_for_home(&state.home_dir),
     })))
 }
 
@@ -1201,6 +1407,15 @@ async fn create_custom_adapter(
     Json(req): Json<CreateAdapterReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let id = req.id.clone();
+    let registry = AdapterRegistry::load(
+        &state.store,
+        state.home_dir.clone(),
+        state.pcontext_bin.clone(),
+    )
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if registry.get(&id).is_ok() {
+        return Err(api_err(StatusCode::CONFLICT,"Adapter already exists. Edit the existing tool instead. / 工具已存在，请编辑已有配置。"));
+    }
     let spec = req_to_adapter_spec(id, req);
     let path = AdapterRegistry::save_custom_adapter(&state.store, &spec)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1212,6 +1427,21 @@ async fn update_custom_adapter(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<CreateAdapterReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    pcontext_core::validate_id(&id).map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !state
+        .store
+        .adapters_dir()
+        .join(format!("{id}.toml"))
+        .is_file()
+    {
+        return Err(api_err(StatusCode::NOT_FOUND, "Unknown custom adapter"));
+    }
+    if state.store.get_binding(&id).is_ok() {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "Detach this tool before changing its paths / 请先断开工具再修改路径",
+        ));
+    }
     let spec = req_to_adapter_spec(id, req);
     let path = AdapterRegistry::save_custom_adapter(&state.store, &spec)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1231,6 +1461,10 @@ async fn delete_custom_adapter(
 
 #[derive(Deserialize, Default)]
 struct SyncReq {
+    expected_endpoint: Option<String>,
+    expected_model: Option<String>,
+    #[serde(default)]
+    rescan: bool,
     #[serde(default)]
     harnesses: Vec<String>,
     #[serde(default)]
@@ -1246,15 +1480,25 @@ async fn trigger_sync(
     let store = state.store.clone();
     let home = state.home_dir.clone();
     let bin = state.pcontext_bin.clone();
-    let opts = SyncOptions {
+    let mut opts = SyncOptions {
         harnesses: req.harnesses,
-        offline_only: req.offline_only,
+        offline_only: req.offline_only || state.demo_end.is_some(),
+        rescan: req.rescan,
         dry_run: req.dry_run,
         ..Default::default()
     };
 
     let report = tokio::task::spawn_blocking(move || {
         let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
+        if !opts.offline_only && req.expected_endpoint.is_some() {
+            let cfg = store.load_config()?.distill;
+            if req.expected_endpoint.as_deref() != Some(&cfg.base_url) || req.expected_model.as_deref() != Some(&cfg.model) || !cfg.enabled {
+                return Err(pcontext_distill::DistillError::Distill("模型设置已变更，请刷新后重试。 / Model settings changed. Reload and try again.".into()));
+            }
+            opts.llm_config = Some(LlmDistillConfig::from_hub_or_env(&cfg).ok_or_else(||pcontext_distill::DistillError::Distill(
+                "未找到可用的模型密钥，请检查设置或选择离线采集。 / Check your provider key or choose offline sync.".into()
+            ))?);
+        }
         run_sync(&store, &registry, &home, &opts)
     })
     .await
@@ -1284,35 +1528,22 @@ async fn list_inbox(
         .store
         .list_inbox(!q.all)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "candidates": items })))
-}
-
-#[derive(Deserialize, Default)]
-struct ApproveInboxReq {
-    title: Option<String>,
-    body: Option<String>,
-    scenes: Option<Vec<String>>,
-    kind: Option<ContextKind>,
-    priority: Option<Priority>,
-    promote_as_skill: Option<String>,
+    let existing = state
+        .store
+        .list_context_items(None)
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let matches = pcontext_core::review::suggestions(&items, &existing);
+    Ok(Json(json!({ "candidates": items, "matches":matches })))
 }
 
 async fn approve_inbox(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<ApproveInboxReq>,
+    Json(req): Json<pcontext_core::ReviewEdit>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let outcome = state
         .store
-        .approve_inbox_full(
-            &id,
-            req.title,
-            req.body,
-            req.scenes,
-            req.kind,
-            req.priority,
-            req.promote_as_skill,
-        )
+        .review(&id, req)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
         let _ = idx.rebuild(&state.store);
@@ -1367,6 +1598,9 @@ async fn batch_inbox(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut processed = 0usize;
     let mut errors = Vec::new();
+    if !matches!(req.action.as_str(), "approve" | "dismiss") {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Unknown inbox action"));
+    }
     let approve = req.action == "approve";
     for id in &req.ids {
         let res = if approve {
@@ -1482,7 +1716,8 @@ async fn vault_list_items(
             .store
             .get_binding(binding_name)
             .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
-        if binding.vault.policy == VaultAccess::Deny {
+        if !binding.enabled || !binding.projection.mcp || binding.vault.policy == VaultAccess::Deny
+        {
             return Err(api_err(
                 StatusCode::FORBIDDEN,
                 format!("vault access denied for binding '{binding_name}'"),
@@ -1514,9 +1749,12 @@ async fn vault_list_items(
     let Some(ref vault) = *guard else {
         return Err(api_err(StatusCode::LOCKED, "vault is locked"));
     };
-    let items = vault
+    let mut items = vault
         .list_metadata(allowed_scenes.as_deref())
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if q.binding.is_some() {
+        items.retain(|item| item.policy != VaultAccess::Deny);
+    }
     Ok(Json(json!({ "items": items })))
 }
 
@@ -1536,6 +1774,7 @@ struct VaultPutRecordReq {
 
 #[derive(Deserialize)]
 struct VaultUpdateRecordReq {
+    expected_updated_at: Option<chrono::DateTime<Utc>>,
     kind: Option<VaultItemKind>,
     label: String,
     #[serde(default)]
@@ -1566,9 +1805,29 @@ async fn vault_put_record(
     let Some(ref vault) = *guard else {
         return Err(api_err(StatusCode::LOCKED, "vault is locked"));
     };
+    state
+        .store
+        .validate_scenes(&scenes)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    vault
+        .ensure_new_item(&req.id)
+        .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    if req.kind == VaultItemKind::Asset {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Upload an asset using the asset form",
+        ));
+    }
     let meta = vault
-        .put_record(
-            &req.id, req.kind, &req.label, &scenes, req.policy, req.fields, req.notes,
+        .write_record(
+            &req.id,
+            req.kind,
+            &req.label,
+            &scenes,
+            req.policy,
+            req.fields,
+            req.notes,
+            pcontext_vault::RecordWrite::Create,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "item": meta })))
@@ -1591,13 +1850,17 @@ async fn vault_update_record(
     let existing = vault
         .get_metadata(&id)
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    state
+        .store
+        .validate_scenes(&scenes)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let effective_kind = if existing.has_blob {
         VaultItemKind::Asset
     } else {
         req.kind.unwrap_or(existing.kind)
     };
     let meta = vault
-        .put_record(
+        .write_record(
             &id,
             effective_kind,
             &req.label,
@@ -1605,8 +1868,20 @@ async fn vault_update_record(
             req.policy,
             req.fields,
             req.notes,
+            pcontext_vault::RecordWrite::Update(
+                req.expected_updated_at.unwrap_or(existing.updated_at),
+            ),
         )
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .map_err(|e| {
+            api_err(
+                if matches!(e, pcontext_vault::VaultError::Changed) {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                e.to_string(),
+            )
+        })?;
     Ok(Json(json!({ "item": meta })))
 }
 
@@ -1638,30 +1913,27 @@ async fn vault_put_asset(
         req.scenes
     };
 
-    let eph = state.store.runtime_dir().join("ephemeral");
-    fs::create_dir_all(&eph)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let safe_name = std::path::Path::new(&req.filename)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("asset.bin");
-    let staging = eph.join(format!("upload-{}-{safe_name}", Uuid::new_v4()));
-    fs::write(&staging, &bytes)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let result = {
-        let guard = state.vault.lock().unwrap();
-        let Some(ref vault) = *guard else {
-            let _ = zeroize_and_remove_file(&staging);
-            return Err(api_err(StatusCode::LOCKED, "vault is locked"));
-        };
-        vault.put_asset(
-            &req.id, &req.label, &scenes, req.policy, &staging, req.fields, req.notes,
-        )
+    let bytes = zeroize::Zeroizing::new(bytes);
+    state
+        .store
+        .validate_scenes(&scenes)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let guard = state.vault.lock().unwrap();
+    let Some(ref vault) = *guard else {
+        return Err(api_err(StatusCode::LOCKED, "vault is locked"));
     };
-    let _ = zeroize_and_remove_file(&staging);
-
-    let meta = result.map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let meta = vault
+        .put_asset_bytes(
+            &req.id,
+            &req.label,
+            &scenes,
+            req.policy,
+            &req.filename,
+            &bytes,
+            req.fields,
+            req.notes,
+        )
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "item": meta })))
 }
 
@@ -1816,7 +2088,10 @@ async fn request_vault_approval(
         .get_binding(&req.harness)
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
 
-    if binding.vault.policy != VaultAccess::AskEachTime {
+    if !binding.enabled
+        || !binding.projection.mcp
+        || binding.vault.policy != VaultAccess::AskEachTime
+    {
         let _ = audit.record(
             &req.harness,
             "-",
@@ -1834,18 +2109,20 @@ async fn request_vault_approval(
 
     let resolved_scenes = resolve_scenes(&state.store, &binding.scenes)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let allowed_scenes: HashSet<&str> = if binding.vault.allowed_scenes.is_empty() {
-        resolved_scenes.iter().map(String::as_str).collect()
-    } else {
-        binding
-            .vault
-            .allowed_scenes
-            .iter()
-            .map(String::as_str)
-            .collect()
-    };
-
-    let (item_label, matched_scene) = {
+    let allowed_scenes: HashSet<&str> = resolved_scenes
+        .iter()
+        .filter(|s| {
+            binding.vault.allowed_scenes.is_empty() || binding.vault.allowed_scenes.contains(*s)
+        })
+        .map(String::as_str)
+        .collect();
+    if req.reason.trim().is_empty() || (req.fields.is_empty() && !req.include_blob) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "Request specific fields or a file and supply a reason",
+        ));
+    }
+    let (item_label, matched_scene, version) = {
         let guard = state.vault.lock().unwrap();
         let Some(ref vault) = *guard else {
             // Proactively wake up Desktop App / Web UI so the user knows an agent is waiting!
@@ -1862,6 +2139,29 @@ async fn request_vault_approval(
         let meta = vault
             .get_metadata(&req.item_id)
             .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+        if meta.policy != VaultAccess::AskEachTime {
+            let _ = audit.record(
+                &req.harness,
+                "-",
+                &req.item_id,
+                &req.fields,
+                &req.reason,
+                AuditOutcome::BlockedByPolicy,
+                None,
+            );
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Item policy blocks secret access",
+            ));
+        }
+        if (req.include_blob && !meta.has_blob)
+            || req.fields.iter().any(|f| !meta.field_names.contains(f))
+        {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "Requested field or asset is unavailable",
+            ));
+        }
         let scene = meta
             .scenes
             .iter()
@@ -1885,7 +2185,7 @@ async fn request_vault_approval(
                 ),
             ));
         };
-        (meta.label, scene)
+        (meta.label, scene, meta.updated_at)
     };
 
     let request_id = Uuid::new_v4().to_string();
@@ -1919,7 +2219,48 @@ async fn request_vault_approval(
 
     match decision {
         Ok(Ok(dec)) if dec.approved => {
-            let ttl = dec.ttl_seconds.clamp(1, 300);
+            // Binding and item permissions can change while a prompt is open.
+            let current = state.store.get_binding(&req.harness).ok().filter(|b| {
+                b.enabled
+                    && b.projection.mcp
+                    && b.vault.policy == VaultAccess::AskEachTime
+                    && (b.vault.allowed_scenes.is_empty()
+                        || b.vault.allowed_scenes.contains(&matched_scene))
+                    && resolve_scenes(&state.store, &b.scenes)
+                        .is_ok_and(|scenes| scenes.contains(&matched_scene))
+            });
+            let still_valid = state
+                .vault
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref()?.get_metadata(&req.item_id).ok())
+                .is_some_and(|m| {
+                    m.policy == VaultAccess::AskEachTime
+                        && m.updated_at == version
+                        && m.scenes.contains(&matched_scene)
+                });
+            let Some(current) = current.filter(|_| still_valid) else {
+                let _ = audit.record(
+                    &req.harness,
+                    &matched_scene,
+                    &req.item_id,
+                    &req.fields,
+                    &req.reason,
+                    AuditOutcome::BlockedByPolicy,
+                    None,
+                );
+                state.emit(DaemonEvent::ApprovalResolved {
+                    request_id,
+                    outcome: "blocked-by-policy".into(),
+                });
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Permissions or item changed during review. Request again.",
+                ));
+            };
+            let ttl = dec
+                .ttl_seconds
+                .clamp(1, current.vault.ephemeral_ttl_seconds.clamp(1, 300));
             let (fields_map, lease_opt) = {
                 let guard = state.vault.lock().unwrap();
                 let Some(ref vault) = *guard else {
@@ -1928,7 +2269,7 @@ async fn request_vault_approval(
                         "vault was locked before release",
                     ));
                 };
-                let revealed = if !req.fields.is_empty() || !req.include_blob {
+                let revealed = if !req.fields.is_empty() {
                     vault
                         .reveal_fields(&req.item_id, &req.fields)
                         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
@@ -2034,7 +2375,12 @@ async fn decide_vault_approval(
         ));
     };
     let approved = decision.approved;
-    let _ = entry.tx.send(decision);
+    if entry.view.expires_at <= Utc::now() || entry.tx.send(decision).is_err() {
+        return Err(api_err(
+            StatusCode::GONE,
+            "Request expired or was cancelled",
+        ));
+    }
     Ok(Json(json!({ "request_id": id, "approved": approved })))
 }
 
@@ -2065,26 +2411,78 @@ async fn sse_events(
 
 // ---- Embedded Web UI (Leptos WASM compiled into ui-dist/) ----
 
-async fn serve_ui(uri: Uri) -> Response {
-    let path = uri.path().trim_start_matches('/');
-    let asset_path = if path.is_empty() { "index.html" } else { path };
+pub fn has_embedded_ui() -> bool {
+    embedded_ui("index.html").is_some()
+}
 
-    if let Some(file) = UiAssets::get(asset_path).or_else(|| UiAssets::get("index.html")) {
-        let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, mime.as_ref().to_string())],
-            file.data,
-        )
-            .into_response()
+async fn serve_ui(uri: Uri, headers: HeaderMap) -> Response {
+    use std::io::Read;
+    let path = uri.path().trim_start_matches('/');
+    let asset = if path.is_empty() { "index.html" } else { path };
+    let Some(bytes) = embedded_ui(asset) else {
+        return if asset == "index.html" {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                FALLBACK_INDEX_HTML,
+            )
+                .into_response()
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        };
+    };
+    let gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|part| {
+                let mut it = part.trim().split(';');
+                it.next() == Some("gzip")
+                    && !it.any(|s| {
+                        s.trim()
+                            .strip_prefix("q=")
+                            .and_then(|n| n.parse::<f32>().ok())
+                            == Some(0.)
+                    })
+            })
+        });
+    let mut resp = if gzip {
+        ([(header::CONTENT_ENCODING, "gzip")], bytes).into_response()
     } else {
-        (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
-            FALLBACK_INDEX_HTML,
-        )
-            .into_response()
-    }
+        let mut decoded = Vec::new();
+        if flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut decoded)
+            .is_err()
+        {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        decoded.into_response()
+    };
+    let mime = mime_guess::from_path(asset).first_or_octet_stream();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime.as_ref()).unwrap(),
+    );
+    h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(if asset == "index.html" {
+            "no-cache"
+        } else {
+            "public, max-age=31536000, immutable"
+        }),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
@@ -2104,8 +2502,8 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
   <p>The local Rust daemon API is active at <code>/api/health</code>.</p>
   <div class="card">
     <strong>Build the full Rust Leptos WASM Web UI:</strong>
-    <pre><code>cd crates/pcontext-ui && trunk build --release</code></pre>
-    <p>Then rebuild or restart <code>pcontext daemon</code> / <code>PContext Desktop</code>.</p>
+    <pre><code>./scripts/build.sh --install</code></pre>
+    <p>Restart the installed app. / 构建并安装后，重新启动 PContext。</p>
   </div>
 </body>
 </html>
