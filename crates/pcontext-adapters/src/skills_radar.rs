@@ -129,6 +129,16 @@ pub fn adopt_external_skills(
     home_dir: &Path,
     selections: &[(PathBuf, Vec<String>)],
 ) -> Result<AdoptSkillsReport> {
+    adopt_external_skills_with_options(store, registry, home_dir, selections, false)
+}
+
+pub fn adopt_external_skills_with_options(
+    store: &PContextStore,
+    registry: &AdapterRegistry,
+    home_dir: &Path,
+    selections: &[(PathBuf, Vec<String>)],
+    overwrite: bool,
+) -> Result<AdoptSkillsReport> {
     store.ensure_initialized()?;
 
     // Verify every source_dir came from an authorized discovered external skill directory
@@ -154,8 +164,12 @@ pub fn adopt_external_skills(
         let dst_dir = store.skills_dir().join(&safe_name);
 
         if dst_dir.exists() {
-            skipped.push(safe_name);
-            continue;
+            if overwrite {
+                fs::remove_dir_all(&dst_dir)?;
+            } else {
+                skipped.push(safe_name);
+                continue;
+            }
         }
 
         copy_dir_recursive(src_dir, &dst_dir)?;

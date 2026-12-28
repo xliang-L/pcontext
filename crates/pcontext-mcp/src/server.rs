@@ -127,6 +127,17 @@ impl McpServer {
         Ok(())
     }
 
+    /// Hot-reload the harness binding & resolved scenes from disk so live MCP sessions pick up
+    /// scene or vault-policy updates made in the Web UI / CLI without restarting the harness.
+    fn refresh_binding(&mut self) {
+        if let Ok(latest) = self.store.get_binding(&self.binding.harness) {
+            if let Ok(resolved) = resolve_scenes(&self.store, &latest.scenes) {
+                self.binding = latest;
+                self.resolved_scenes = resolved;
+            }
+        }
+    }
+
     fn handle_request(&mut self, id: Value, method: &str, params: &Value) -> JsonRpcResponse {
         match method {
             "initialize" => {
@@ -149,8 +160,12 @@ impl McpServer {
                 )
             }
             "ping" => ok_response(id, json!({})),
-            "tools/list" => ok_response(id, json!({ "tools": self.tool_definitions() })),
+            "tools/list" => {
+                self.refresh_binding();
+                ok_response(id, json!({ "tools": self.tool_definitions() }))
+            }
             "tools/call" => {
+                self.refresh_binding();
                 let name = params
                     .get("name")
                     .and_then(Value::as_str)
@@ -357,7 +372,7 @@ impl McpServer {
                 let mut index = SearchIndex::open_for_store(&self.store)
                     .map_err(|e| format!("failed to open index: {e}"))?;
                 index
-                    .rebuild(&self.store)
+                    .sync_if_stale(&self.store)
                     .map_err(|e| format!("failed to refresh index: {e}"))?;
                 let hits = index
                     .search(query, &effective_scenes, kind_filter, limit)
@@ -463,6 +478,7 @@ impl McpServer {
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
                     skill_name: None,
+                    is_vault_hint: false,
                 };
                 self.store
                     .add_inbox_candidate(&candidate)
@@ -701,5 +717,39 @@ mod tests {
         // Proposing a memory queues it into Review Inbox without mutating canonical items
         assert_eq!(store.list_inbox(true).unwrap().len(), 1);
         assert_eq!(store.list_context_items(None).unwrap().len(), 2);
+
+        // Hot-reload test: update binding on disk to include `life-admin` + `metadata-only`
+        // without recreating McpServer -> next tools/list and search immediately reflect new scope!
+        let upgraded = HarnessBinding::new(
+            "codex",
+            vec!["coding".into(), "life-admin".into()],
+            VaultAccess::MetadataOnly,
+        );
+        store.save_binding(&upgraded).unwrap();
+        let hot_input = [
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pcontext_search","arguments":{"query":"dentist"}}}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut hot_out = Vec::new();
+        server
+            .run_io(Cursor::new(hot_input.as_bytes()), &mut hot_out)
+            .unwrap();
+        let hot_lines: Vec<Value> = String::from_utf8(hot_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let upgraded_tools = hot_lines[0]["result"]["tools"].as_array().unwrap();
+        assert!(upgraded_tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("pcontext_vault_list")));
+        let hot_search = hot_lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(hot_search.contains("life-secret"));
     }
 }

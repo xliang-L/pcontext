@@ -4,22 +4,25 @@ use std::fs;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_core::Stream;
-use pcontext_adapters::{AdapterRegistry, AdapterSpec, ConfigFormat, InstructionMode};
+use pcontext_adapters::{
+    harness_templates, AdapterRegistry, AdapterSource, AdapterSpec, ConfigFormat, InstructionMode,
+};
 use pcontext_core::{
     compile_for_binding, new_context_item, resolve_scenes, slugify, ApprovedOutcome, ContextKind,
-    DistillSettings, HarnessBinding, Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
+    CoreError, DistillSettings, HarnessBinding, ItemStatus, Priority, Scene, SceneDefaults,
+    SearchIndex, VaultAccess, WritePolicy,
 };
-use pcontext_distill::{run_sync, SyncOptions};
+use pcontext_distill::{run_sync, test_llm_connection, LlmDistillConfig, SyncOptions};
 use pcontext_vault::{zeroize_and_remove_file, AuditLog, AuditOutcome, VaultItemKind, VaultStore};
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -34,31 +37,47 @@ use crate::state::{
     AppState, ApprovalDecision, DaemonEvent, PendingApprovalEntry, PendingApprovalView,
 };
 
+const SESSION_COOKIE_NAME: &str = "pcontext_session";
+const TOKEN_HEADER_NAME: &str = "x-pcontext-token";
+
 #[derive(Embed)]
 #[folder = "ui-dist/"]
 struct UiAssets;
 
 pub fn build_router(state: AppState) -> Router {
-    let api = Router::new()
-        // Overview, health & settings
+    let public_and_mcp_api = Router::new()
         .route("/health", get(health))
+        .route("/auth/status", get(auth_status))
+        .route("/auth/session", post(auth_session))
+        // GET /vault/items?binding=<id> is MCP-callable (metadata only, strictly scoped);
+        // GET /vault/items (without binding) and POST /vault/items enforce Admin Session Token inline.
+        .route("/vault/items", get(vault_list_items).post(vault_put_record))
+        // MCP JIT approval request: never reveals data without human approval in authenticated UI.
+        .route("/approvals/request", post(request_vault_approval));
+
+    let admin_api = Router::new()
+        // Overview & settings
         .route("/overview", get(overview))
         .route("/settings", get(get_settings).post(save_settings))
-        // Scenes
+        .route("/settings/test-llm", post(test_llm_settings))
+        // Scenes (Full CRUD)
         .route("/scenes", get(list_scenes).post(create_scene))
-        .route("/scenes/:id", delete(delete_scene))
-        // Memories & Methodologies (L1 / L2)
+        .route("/scenes/:id", put(update_scene).delete(delete_scene))
+        // Memories & Methodologies (L1 / L2 Full CRUD + Archive)
         .route("/items", get(list_items).post(create_item))
-        .route("/items/:kind/:id", delete(delete_item))
+        .route("/items/:kind/:id", put(update_item).delete(delete_item))
         .route("/search", get(search_items))
-        // Skills (L3) & External Skills Radar
+        // Skills (L3 Full CRUD) & External Skills Radar
         .route("/skills", get(list_skills).post(create_skill))
         .route(
             "/skills/discover",
             get(agent_files_api::discover_external_skills),
         )
         .route("/skills/adopt", post(agent_files_api::adopt_skills))
-        .route("/skills/:name", get(get_skill).delete(delete_skill))
+        .route(
+            "/skills/:name",
+            get(get_skill).put(update_skill).delete(delete_skill),
+        )
         // Agent Files Radar, Visual Split Editor, Diff, Backup Restore & Absorb
         .route("/agent-files", get(agent_files_api::list_agent_files))
         .route("/agent-files/inspect", post(agent_files_api::inspect_file))
@@ -70,44 +89,67 @@ pub fn build_router(state: AppState) -> Router {
         .route("/route-check", post(agent_files_api::route_check))
         // Harnesses, Custom Adapters & Bindings
         .route("/harnesses", get(list_harnesses))
+        .route("/harnesses/reproject-all", post(reproject_all_harnesses))
         .route("/harnesses/:id/preview", post(preview_harness))
         .route("/harnesses/:id/attach", post(attach_harness))
         .route("/harnesses/:id/detach", post(detach_harness))
-        .route("/adapters", post(create_custom_adapter))
-        .route("/adapters/:id", delete(delete_custom_adapter))
+        .route("/adapters", get(list_adapters).post(create_custom_adapter))
+        .route(
+            "/adapters/:id",
+            put(update_custom_adapter).delete(delete_custom_adapter),
+        )
         // Cross-Harness Sync / Distillation & Review Inbox
         .route("/sync", post(trigger_sync))
         .route("/inbox", get(list_inbox))
+        .route("/inbox/batch", post(batch_inbox))
         .route("/inbox/:id/approve", post(approve_inbox))
         .route("/inbox/:id/dismiss", post(dismiss_inbox))
-        // L0 Encrypted Vault
+        // L0 Encrypted Vault Admin Endpoints
         .route("/vault/status", get(vault_status))
         .route("/vault/init", post(vault_init))
         .route("/vault/unlock", post(vault_unlock))
         .route("/vault/lock", post(vault_lock))
-        .route("/vault/items", get(vault_list_items).post(vault_put_record))
-        .route("/vault/items/:id", delete(vault_delete_item))
+        .route(
+            "/vault/items/:id",
+            put(vault_update_record).delete(vault_delete_item),
+        )
         .route("/vault/items/:id/secret", get(vault_reveal_secret))
         .route("/vault/items/:id/blob", get(vault_preview_blob))
         .route("/vault/assets", post(vault_put_asset))
-        // JIT Vault Approval Broker + Real-Time SSE
+        // JIT Vault Approval Admin & Real-Time SSE
         .route("/approvals/pending", get(list_pending_approvals))
-        .route("/approvals/request", post(request_vault_approval))
         .route("/approvals/simulate", post(simulate_vault_approval))
         .route("/approvals/:id/decide", post(decide_vault_approval))
         .route("/audit", get(list_audit_events))
         .route("/events", get(sse_events))
-        .layer(middleware::from_fn(enforce_loopback_origin));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_admin_auth,
+        ));
+
+    let api = public_and_mcp_api
+        .merge(admin_api)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_loopback_origin,
+        ));
 
     Router::new()
+        .route("/auth", get(auth_redirect))
         .nest("/api", api)
         .fallback(serve_ui)
         .with_state(state)
 }
 
-/// Hard-block cross-site browser requests against the local loopback API (prevents malicious web pages
-/// from reading vault metadata or approving JIT requests via localhost CSRF/CORS).
-async fn enforce_loopback_origin(req: Request, next: Next) -> Response {
+// ---- Security Guards & Session Auth ----
+
+/// Hard-block cross-site browser requests and unrelated localhost origins (e.g. dev servers on
+/// another port) from touching the PContext loopback API.
+async fn enforce_loopback_origin(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
     if let Some(site) = req
         .headers()
         .get("sec-fetch-site")
@@ -127,7 +169,7 @@ async fn enforce_loopback_origin(req: Request, next: Next) -> Response {
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        if !is_allowed_loopback_origin(origin) {
+        if !is_allowed_loopback_origin(origin, state.listen_port()) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({ "error": format!("origin '{origin}' is not allowed on PContext loopback API") })),
@@ -139,20 +181,170 @@ async fn enforce_loopback_origin(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn is_allowed_loopback_origin(origin: &str) -> bool {
-    let lower = origin.to_ascii_lowercase();
-    lower == "tauri://localhost"
+fn is_allowed_loopback_origin(origin: &str, listen_port: u16) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    if lower == "tauri://localhost"
         || lower == "http://tauri.localhost"
         || lower == "https://tauri.localhost"
-        || lower.starts_with("http://127.0.0.1:")
-        || lower == "http://127.0.0.1"
-        || lower.starts_with("http://localhost:")
-        || lower == "http://localhost"
+    {
+        return true;
+    }
+    if listen_port == 0 {
+        return false;
+    }
+    lower == format!("http://127.0.0.1:{listen_port}")
+        || lower == format!("http://localhost:{listen_port}")
+}
+
+/// Enforce the per-boot Admin Session Token (via `HttpOnly` cookie or `X-PContext-Token` header)
+/// so unauthenticated local processes or prompt-injected shell agents (`curl 127.0.0.1:4720/...`)
+/// cannot read vault secrets, alter context bindings, or self-approve JIT requests.
+async fn enforce_admin_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if !is_admin_authenticated(&state, req.headers()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "authentication required: open via `pcontext web`, PContext Desktop, or supply X-PContext-Token"
+            })),
+        )
+            .into_response();
+    }
+    state.touch_vault_activity();
+    next.run(req).await
+}
+
+fn is_admin_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    if let Some(tok) = headers.get(TOKEN_HEADER_NAME).and_then(|v| v.to_str().ok()) {
+        if state.verify_admin_token(tok.trim()) {
+            return true;
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == SESSION_COOKIE_NAME && state.verify_admin_token(v.trim()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    if is_admin_authenticated(state, headers) {
+        state.touch_vault_activity();
+        Ok(())
+    } else {
+        Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "authentication required: open via `pcontext web`, PContext Desktop, or supply X-PContext-Token",
+        ))
+    }
+}
+
+fn session_cookie_header(token: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+#[derive(Deserialize)]
+struct AuthQuery {
+    token: Option<String>,
+}
+
+async fn auth_redirect(State(state): State<AppState>, Query(q): Query<AuthQuery>) -> Response {
+    let Some(token) = q.token else {
+        return Redirect::to("/").into_response();
+    };
+    if !state.verify_admin_token(token.trim()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Invalid or expired PContext session token.",
+        )
+            .into_response();
+    }
+    let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header(state.admin_token()),
+    );
+    resp
+}
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    Json(json!({
+        "authenticated": is_admin_authenticated(&state, &headers),
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuthSessionReq {
+    token: String,
+}
+
+async fn auth_session(State(state): State<AppState>, Json(req): Json<AuthSessionReq>) -> Response {
+    if !state.verify_admin_token(req.token.trim()) {
+        return api_err(StatusCode::UNAUTHORIZED, "invalid session token").into_response();
+    }
+    let mut resp = Json(json!({ "authenticated": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header(state.admin_token()),
+    );
+    resp
 }
 
 fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
 }
+
+// ---- Projection Sync Helper ----
+
+pub(crate) fn maybe_auto_reproject(state: &AppState) {
+    let auto = state
+        .store
+        .load_config()
+        .map(|c| c.auto_reproject)
+        .unwrap_or(false);
+    if auto {
+        let _ = reproject_all_sync(&state.store, &state.home_dir, &state.pcontext_bin);
+    }
+    state.emit(DaemonEvent::ContextChanged);
+}
+
+fn reproject_all_sync(
+    store: &pcontext_core::PContextStore,
+    home_dir: &std::path::Path,
+    pcontext_bin: &str,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let registry = AdapterRegistry::load(store, home_dir.to_path_buf(), pcontext_bin.to_string())
+        .map_err(|e| e.to_string())?;
+    let bindings = store.list_bindings().map_err(|e| e.to_string())?;
+    let mut reprojected = Vec::new();
+    let mut errors = Vec::new();
+
+    for mut b in bindings {
+        match compile_for_binding(store, &b) {
+            Ok(compiled) => match registry.attach(store, &b, &compiled) {
+                Ok(_) => {
+                    b.last_projected_fingerprint = Some(compiled.content_fingerprint);
+                    b.last_projected_at = Some(Utc::now());
+                    let _ = store.save_binding(&b);
+                    reprojected.push(b.harness);
+                }
+                Err(e) => errors.push(format!("{}: {e}", b.harness)),
+            },
+            Err(e) => errors.push(format!("{}: {e}", b.harness)),
+        }
+    }
+    Ok((reprojected, errors))
+}
+
+// ---- Health & Overview ----
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
@@ -170,6 +362,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         .ensure_initialized()
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
+    let cfg = state.store.load_config().unwrap_or_default();
     let scenes = state
         .store
         .list_scenes()
@@ -178,10 +371,18 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         .store
         .list_context_items(Some(ContextKind::Memory))
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let active_memories = memories
+        .iter()
+        .filter(|i| i.status == ItemStatus::Active)
+        .count();
     let methodologies = state
         .store
         .list_context_items(Some(ContextKind::Methodology))
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let active_methodologies = methodologies
+        .iter()
+        .filter(|i| i.status == ItemStatus::Active)
+        .count();
     let skills = state
         .store
         .list_skills()
@@ -201,6 +402,12 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let detected = registry.detect_all();
+    let custom_adapters: Vec<AdapterSpec> = registry
+        .list_specs()
+        .into_iter()
+        .filter(|(_, src)| *src == AdapterSource::Declarative)
+        .map(|(spec, _)| spec)
+        .collect();
     let pending_approvals = state.pending_approvals.lock().await.len();
     let vault_items_count = state
         .vault
@@ -214,8 +421,14 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         .unwrap_or(0);
 
     let mut binding_budgets = serde_json::Map::new();
+    let mut out_of_sync_harnesses = Vec::new();
     for b in &bindings {
         if let Ok(comp) = compile_for_binding(&state.store, b) {
+            let is_stale =
+                b.last_projected_fingerprint.as_deref() != Some(&comp.content_fingerprint);
+            if is_stale {
+                out_of_sync_harnesses.push(b.harness.clone());
+            }
             binding_budgets.insert(
                 b.harness.clone(),
                 json!({
@@ -223,6 +436,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
                     "max": b.projection.max_static_tokens,
                     "included_items": comp.included_items,
                     "omitted_items": comp.omitted_items,
+                    "out_of_sync": is_stale,
                 }),
             );
         }
@@ -232,22 +446,28 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         "home": state.store.root(),
         "counts": {
             "scenes": scenes.len(),
-            "memories": memories.len(),
-            "methodologies": methodologies.len(),
+            "memories": active_memories,
+            "methodologies": active_methodologies,
             "skills": skills.len(),
             "pending_inbox": inbox.len(),
             "bindings": bindings.len(),
             "vault_items": vault_items_count,
             "pending_approvals": pending_approvals,
+            "out_of_sync": out_of_sync_harnesses.len(),
         },
         "vault": {
             "initialized": VaultStore::is_initialized(&state.store),
             "unlocked": state.is_vault_unlocked(),
             "unlock_mode": VaultStore::load_header(&state.store).ok().map(|h| h.unlock_mode),
+            "auto_lock_minutes": cfg.vault_auto_lock_minutes,
         },
+        "auto_reproject": cfg.auto_reproject,
+        "out_of_sync_harnesses": out_of_sync_harnesses,
         "harnesses": detected,
         "bindings": bindings,
         "binding_budgets": binding_budgets,
+        "custom_adapters": custom_adapters,
+        "harness_templates": harness_templates(),
     })))
 }
 
@@ -276,6 +496,10 @@ struct SaveSettingsReq {
     distill: Option<DistillSettings>,
     #[serde(default)]
     workspace_roots: Option<Vec<String>>,
+    #[serde(default)]
+    vault_auto_lock_minutes: Option<u64>,
+    #[serde(default)]
+    auto_reproject: Option<bool>,
 }
 
 async fn save_settings(
@@ -296,6 +520,12 @@ async fn save_settings(
             .filter(|r| !r.is_empty())
             .collect();
     }
+    if let Some(mins) = req.vault_auto_lock_minutes {
+        cfg.vault_auto_lock_minutes = mins.min(24 * 60);
+    }
+    if let Some(auto) = req.auto_reproject {
+        cfg.auto_reproject = auto;
+    }
     state
         .store
         .save_config(&cfg)
@@ -303,7 +533,36 @@ async fn save_settings(
     Ok(Json(json!({ "config": cfg })))
 }
 
-// ---- Scenes ----
+#[derive(Deserialize, Default)]
+struct TestLlmReq {
+    distill: Option<DistillSettings>,
+}
+
+async fn test_llm_settings(
+    State(state): State<AppState>,
+    Json(req): Json<TestLlmReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut settings = req
+        .distill
+        .unwrap_or_else(|| state.store.load_config().unwrap_or_default().distill);
+    settings.enabled = true;
+    let Some(llm_cfg) = LlmDistillConfig::from_hub_or_env(&settings) else {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "missing API key environment variable '{}' (or provide a localhost base URL)",
+                settings.api_key_env
+            ),
+        ));
+    };
+    let reply = tokio::task::spawn_blocking(move || test_llm_connection(&llm_cfg))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(json!({ "ok": true, "reply": reply })))
+}
+
+// ---- Scenes (Full CRUD + Reference Protection) ----
 
 async fn list_scenes(
     State(state): State<AppState>,
@@ -318,6 +577,19 @@ async fn list_scenes(
 #[derive(Deserialize)]
 struct CreateSceneReq {
     id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    inherits: Vec<String>,
+    #[serde(default = "default_budget")]
+    token_budget: usize,
+    #[serde(default)]
+    vault_access: VaultAccess,
+}
+
+#[derive(Deserialize)]
+struct UpdateSceneReq {
     name: String,
     #[serde(default)]
     description: String,
@@ -351,6 +623,44 @@ async fn create_scene(
         .store
         .save_scene(&scene)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    maybe_auto_reproject(&state);
+    Ok(Json(json!({ "scene": scene })))
+}
+
+async fn update_scene(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<UpdateSceneReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // Ensure scene exists first
+    let _ = state
+        .store
+        .get_scene(&id)
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let inherits = if id == "core" {
+        Vec::new()
+    } else {
+        req.inherits.into_iter().filter(|p| p != &id).collect()
+    };
+    let scene = Scene {
+        id: id.clone(),
+        name: req.name,
+        description: req.description,
+        inherits,
+        token_budget: req.token_budget,
+        defaults: SceneDefaults {
+            vault_access: req.vault_access,
+        },
+    };
+    state
+        .store
+        .save_scene(&scene)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    // Verify no inheritance cycle was introduced
+    if let Err(e) = resolve_scenes(&state.store, &[id]) {
+        return Err(api_err(StatusCode::BAD_REQUEST, e.to_string()));
+    }
+    maybe_auto_reproject(&state);
     Ok(Json(json!({ "scene": scene })))
 }
 
@@ -358,18 +668,29 @@ async fn delete_scene(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let deleted = state
-        .store
-        .delete_scene(&id)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(json!({ "deleted": deleted, "id": id })))
+    match state.store.delete_scene(&id) {
+        Ok(deleted) => {
+            maybe_auto_reproject(&state);
+            Ok(Json(json!({ "deleted": deleted, "id": id })))
+        }
+        Err(CoreError::SceneInUse { id, references }) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("scene '{id}' is still in use by: {}", references.join(", ")),
+                "references": references,
+            })),
+        )),
+        Err(e) => Err(api_err(StatusCode::BAD_REQUEST, e.to_string())),
+    }
 }
 
-// ---- Context Items (L1/L2) ----
+// ---- Context Items (L1/L2 Full CRUD + Archive) ----
 
 #[derive(Deserialize)]
 struct ItemsQuery {
     kind: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
 }
 
 async fn list_items(
@@ -387,6 +708,7 @@ async fn list_items(
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let dtos: Vec<Value> = items
         .into_iter()
+        .filter(|i| q.include_archived || i.status == ItemStatus::Active)
         .map(|i| {
             json!({
                 "id": i.id,
@@ -434,25 +756,59 @@ async fn create_item(
     if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
         let _ = idx.rebuild(&state.store);
     }
+    maybe_auto_reproject(&state);
     Ok(Json(
         json!({ "id": item.id, "title": item.title, "scenes": item.scenes }),
     ))
+}
+
+#[derive(Deserialize)]
+struct UpdateItemReq {
+    title: Option<String>,
+    body: Option<String>,
+    scenes: Option<Vec<String>>,
+    priority: Option<Priority>,
+    status: Option<ItemStatus>,
+}
+
+async fn update_item(
+    State(state): State<AppState>,
+    AxumPath((kind_raw, id)): AxumPath<(String, String)>,
+    Json(req): Json<UpdateItemReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let kind = parse_kind(&kind_raw)?;
+    let updated = state
+        .store
+        .update_context_item(
+            kind,
+            &id,
+            req.title,
+            req.body,
+            req.scenes,
+            req.priority,
+            req.status,
+        )
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
+        let _ = idx.rebuild(&state.store);
+    }
+    maybe_auto_reproject(&state);
+    Ok(Json(json!({
+        "id": updated.id,
+        "kind": updated.kind,
+        "title": updated.title,
+        "scenes": updated.scenes,
+        "priority": updated.priority,
+        "status": updated.status,
+        "body": updated.body,
+    })))
 }
 
 async fn delete_item(
     State(state): State<AppState>,
     AxumPath((kind_raw, id)): AxumPath<(String, String)>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let kind = match kind_raw.as_str() {
-        "memory" => ContextKind::Memory,
-        "methodology" => ContextKind::Methodology,
-        other => {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid kind '{other}'"),
-            ))
-        }
-    };
+    let kind = parse_kind(&kind_raw)?;
     let deleted = state
         .store
         .delete_context_item(kind, &id)
@@ -460,7 +816,19 @@ async fn delete_item(
     if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
         let _ = idx.rebuild(&state.store);
     }
+    maybe_auto_reproject(&state);
     Ok(Json(json!({ "deleted": deleted, "id": id })))
+}
+
+fn parse_kind(raw: &str) -> Result<ContextKind, (StatusCode, Json<Value>)> {
+    match raw {
+        "memory" => Ok(ContextKind::Memory),
+        "methodology" => Ok(ContextKind::Methodology),
+        other => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid kind '{other}'"),
+        )),
+    }
 }
 
 #[derive(Deserialize)]
@@ -487,7 +855,7 @@ async fn search_items(
     };
     let mut idx = SearchIndex::open_for_store(&state.store)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    idx.rebuild(&state.store)
+    idx.sync_if_stale(&state.store)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let hits = idx
         .search(&q.q, &scenes, None, 25)
@@ -495,7 +863,7 @@ async fn search_items(
     Ok(Json(json!({ "hits": hits })))
 }
 
-// ---- Skills (L3) ----
+// ---- Skills (L3 Full CRUD) ----
 
 async fn list_skills(
     State(state): State<AppState>,
@@ -515,7 +883,12 @@ async fn get_skill(
         .store
         .load_skill_body(&name)
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
-    Ok(Json(json!({ "skill": meta, "content": content })))
+    let body = pcontext_core::markdown::split_frontmatter(&content, &meta.skill_md_path)
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_else(|_| content.clone());
+    Ok(Json(
+        json!({ "skill": meta, "content": content, "body": body }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -540,9 +913,30 @@ async fn create_skill(
         .store
         .create_skill(&req.name, &req.description, &scenes, &req.body)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    maybe_auto_reproject(&state);
     Ok(Json(
         json!({ "name": req.name, "scenes": scenes, "path": path }),
     ))
+}
+
+#[derive(Deserialize)]
+struct UpdateSkillReq {
+    description: Option<String>,
+    scenes: Option<Vec<String>>,
+    body: Option<String>,
+}
+
+async fn update_skill(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<UpdateSkillReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let meta = state
+        .store
+        .update_skill(&name, req.description, req.scenes, req.body)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    maybe_auto_reproject(&state);
+    Ok(Json(json!({ "skill": meta })))
 }
 
 async fn delete_skill(
@@ -553,6 +947,7 @@ async fn delete_skill(
         .store
         .delete_skill(&name)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    maybe_auto_reproject(&state);
     Ok(Json(json!({ "deleted": deleted, "name": name })))
 }
 
@@ -575,6 +970,24 @@ async fn list_harnesses(
     Ok(Json(json!({ "harnesses": detected, "bindings": bindings })))
 }
 
+async fn reproject_all_harnesses(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let store = state.store.clone();
+    let home = state.home_dir.clone();
+    let bin = state.pcontext_bin.clone();
+    let (reprojected, errors) =
+        tokio::task::spawn_blocking(move || reproject_all_sync(&store, &home, &bin))
+            .await
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.emit(DaemonEvent::ContextChanged);
+    Ok(Json(json!({
+        "reprojected": reprojected,
+        "errors": errors,
+    })))
+}
+
 #[derive(Deserialize)]
 struct AttachReq {
     scenes: Vec<String>,
@@ -582,12 +995,43 @@ struct AttachReq {
     vault: VaultAccess,
     #[serde(default)]
     dry_run: bool,
-    #[serde(default = "default_max_tokens")]
-    max_tokens: usize,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    write_policy: Option<WritePolicy>,
+    #[serde(default)]
+    allowed_scenes: Option<Vec<String>>,
+    #[serde(default)]
+    ephemeral_ttl_seconds: Option<u64>,
 }
 
-fn default_max_tokens() -> usize {
-    2400
+fn build_merged_binding(
+    store: &pcontext_core::PContextStore,
+    id: &str,
+    req: &AttachReq,
+) -> HarnessBinding {
+    let mut binding = store
+        .get_binding(id)
+        .unwrap_or_else(|_| HarnessBinding::new(id.to_string(), req.scenes.clone(), req.vault));
+    binding.scenes = req.scenes.clone();
+    binding.vault.policy = req.vault;
+    if req.vault == VaultAccess::Deny {
+        binding.vault.allowed_scenes.clear();
+    } else if let Some(ref allowed) = req.allowed_scenes {
+        binding.vault.allowed_scenes = allowed.clone();
+    } else if binding.vault.allowed_scenes.is_empty() {
+        binding.vault.allowed_scenes = req.scenes.clone();
+    }
+    if let Some(max_tok) = req.max_tokens {
+        binding.projection.max_static_tokens = max_tok.clamp(200, 16_000);
+    }
+    if let Some(wp) = req.write_policy {
+        binding.write_policy = wp;
+    }
+    if let Some(ttl) = req.ephemeral_ttl_seconds {
+        binding.vault.ephemeral_ttl_seconds = ttl.clamp(5, 300);
+    }
+    binding
 }
 
 async fn preview_harness(
@@ -595,8 +1039,7 @@ async fn preview_harness(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<AttachReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut binding = HarnessBinding::new(id, req.scenes, req.vault);
-    binding.projection.max_static_tokens = req.max_tokens;
+    let binding = build_merged_binding(&state.store, &id, &req);
     let compiled = compile_for_binding(&state.store, &binding)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let registry = AdapterRegistry::load(
@@ -619,8 +1062,7 @@ async fn attach_harness(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<AttachReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mut binding = HarnessBinding::new(id, req.scenes, req.vault);
-    binding.projection.max_static_tokens = req.max_tokens;
+    let mut binding = build_merged_binding(&state.store, &id, &req);
     let compiled = compile_for_binding(&state.store, &binding)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let registry = AdapterRegistry::load(
@@ -635,6 +1077,8 @@ async fn attach_harness(
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
         return Ok(Json(json!({ "plan": plan, "compiled": compiled })));
     }
+    binding.last_projected_fingerprint = Some(compiled.content_fingerprint.clone());
+    binding.last_projected_at = Some(Utc::now());
     state
         .store
         .save_binding(&binding)
@@ -642,6 +1086,7 @@ async fn attach_harness(
     let report = registry
         .attach(&state.store, &binding, &compiled)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    state.emit(DaemonEvent::ContextChanged);
     Ok(Json(json!({ "report": report, "binding": binding })))
 }
 
@@ -659,6 +1104,7 @@ async fn detach_harness(
         .detach(&state.store, &id)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = state.store.delete_binding(&id);
+    state.emit(DaemonEvent::ContextChanged);
     Ok(Json(json!({ "report": report })))
 }
 
@@ -687,12 +1133,15 @@ fn default_mcp_key() -> String {
     "mcpServers.pcontext".to_string()
 }
 
-async fn create_custom_adapter(
-    State(state): State<AppState>,
-    Json(req): Json<CreateAdapterReq>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let spec = AdapterSpec {
-        id: req.id.clone(),
+fn req_to_adapter_spec(id: String, req: CreateAdapterReq) -> AdapterSpec {
+    let globs: Vec<String> = req
+        .harvest_globs
+        .into_iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty())
+        .collect();
+    AdapterSpec {
+        id,
         display_name: req.display_name,
         detect_paths: req.detect_paths,
         instructions: req
@@ -714,16 +1163,56 @@ async fn create_custom_adapter(
                 include_transport_field: req.mcp_format == ConfigFormat::Yaml,
             }
         }),
-        harvest: if req.harvest_globs.is_empty() {
+        harvest: if globs.is_empty() {
             None
         } else {
             Some(pcontext_adapters::types::HarvestSpec {
-                globs: req.harvest_globs,
+                globs,
                 compression: "none".to_string(),
                 format: "jsonl".to_string(),
             })
         },
-    };
+    }
+}
+
+async fn list_adapters(
+    State(state): State<AppState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let registry = AdapterRegistry::load(
+        &state.store,
+        state.home_dir.clone(),
+        state.pcontext_bin.clone(),
+    )
+    .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let custom: Vec<AdapterSpec> = registry
+        .list_specs()
+        .into_iter()
+        .filter(|(_, src)| *src == AdapterSource::Declarative)
+        .map(|(spec, _)| spec)
+        .collect();
+    Ok(Json(json!({
+        "custom": custom,
+        "templates": harness_templates(),
+    })))
+}
+
+async fn create_custom_adapter(
+    State(state): State<AppState>,
+    Json(req): Json<CreateAdapterReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let id = req.id.clone();
+    let spec = req_to_adapter_spec(id, req);
+    let path = AdapterRegistry::save_custom_adapter(&state.store, &spec)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "adapter": spec, "path": path })))
+}
+
+async fn update_custom_adapter(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<CreateAdapterReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let spec = req_to_adapter_spec(id, req);
     let path = AdapterRegistry::save_custom_adapter(&state.store, &spec)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "adapter": spec, "path": path })))
@@ -803,6 +1292,8 @@ struct ApproveInboxReq {
     title: Option<String>,
     body: Option<String>,
     scenes: Option<Vec<String>>,
+    kind: Option<ContextKind>,
+    priority: Option<Priority>,
     promote_as_skill: Option<String>,
 }
 
@@ -813,7 +1304,15 @@ async fn approve_inbox(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let outcome = state
         .store
-        .approve_inbox_with_edits(&id, req.title, req.body, req.scenes, req.promote_as_skill)
+        .approve_inbox_full(
+            &id,
+            req.title,
+            req.body,
+            req.scenes,
+            req.kind,
+            req.priority,
+            req.promote_as_skill,
+        )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
         let _ = idx.rebuild(&state.store);
@@ -823,6 +1322,7 @@ async fn approve_inbox(
             pending_count: pending.len(),
         });
     }
+    maybe_auto_reproject(&state);
     match outcome {
         ApprovedOutcome::Context(item) => Ok(Json(json!({
             "approved": item.id,
@@ -854,6 +1354,45 @@ async fn dismiss_inbox(
     Ok(Json(json!({ "dismissed": id })))
 }
 
+#[derive(Deserialize)]
+struct BatchInboxReq {
+    ids: Vec<String>,
+    /// "approve" | "dismiss"
+    action: String,
+}
+
+async fn batch_inbox(
+    State(state): State<AppState>,
+    Json(req): Json<BatchInboxReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut processed = 0usize;
+    let mut errors = Vec::new();
+    let approve = req.action == "approve";
+    for id in &req.ids {
+        let res = if approve {
+            state.store.approve_inbox_candidate(id, None).map(|_| ())
+        } else {
+            state.store.dismiss_inbox_candidate(id)
+        };
+        match res {
+            Ok(()) => processed += 1,
+            Err(e) => errors.push(format!("{id}: {e}")),
+        }
+    }
+    if approve && processed > 0 {
+        if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
+            let _ = idx.rebuild(&state.store);
+        }
+        maybe_auto_reproject(&state);
+    }
+    if let Ok(pending) = state.store.list_inbox(true) {
+        state.emit(DaemonEvent::InboxUpdated {
+            pending_count: pending.len(),
+        });
+    }
+    Ok(Json(json!({ "processed": processed, "errors": errors })))
+}
+
 // ---- L0 Encrypted Vault ----
 
 async fn vault_status(State(state): State<AppState>) -> Json<Value> {
@@ -861,10 +1400,16 @@ async fn vault_status(State(state): State<AppState>) -> Json<Value> {
     let unlock_mode = VaultStore::load_header(&state.store)
         .ok()
         .map(|h| h.unlock_mode);
+    let auto_lock_minutes = state
+        .store
+        .load_config()
+        .map(|c| c.vault_auto_lock_minutes)
+        .unwrap_or(15);
     Json(json!({
         "initialized": initialized,
         "unlocked": state.is_vault_unlocked(),
         "unlock_mode": unlock_mode,
+        "auto_lock_minutes": auto_lock_minutes,
     }))
 }
 
@@ -892,6 +1437,7 @@ async fn vault_init(
 
     let mode = vault.header().unlock_mode;
     *state.vault.lock().unwrap() = Some(vault);
+    state.touch_vault_activity();
     state.emit(DaemonEvent::VaultStateChanged { unlocked: true });
     Ok(Json(
         json!({ "initialized": true, "unlocked": true, "unlock_mode": mode }),
@@ -910,6 +1456,7 @@ async fn vault_unlock(
     let vault = VaultStore::unlock_auto(&state.store, req.passphrase.as_deref())
         .map_err(|e| api_err(StatusCode::UNAUTHORIZED, e.to_string()))?;
     *state.vault.lock().unwrap() = Some(vault);
+    state.touch_vault_activity();
     state.emit(DaemonEvent::VaultStateChanged { unlocked: true });
     Ok(Json(json!({ "unlocked": true })))
 }
@@ -927,6 +1474,7 @@ struct VaultListQuery {
 
 async fn vault_list_items(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<VaultListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let allowed_scenes = if let Some(ref binding_name) = q.binding {
@@ -958,6 +1506,7 @@ async fn vault_list_items(
         };
         Some(scoped)
     } else {
+        require_admin(&state, &headers)?;
         None
     };
 
@@ -985,14 +1534,29 @@ struct VaultPutRecordReq {
     notes: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct VaultUpdateRecordReq {
+    kind: Option<VaultItemKind>,
+    label: String,
+    #[serde(default)]
+    scenes: Vec<String>,
+    #[serde(default = "default_ask")]
+    policy: VaultAccess,
+    #[serde(default)]
+    fields: BTreeMap<String, String>,
+    notes: Option<String>,
+}
+
 fn default_ask() -> VaultAccess {
     VaultAccess::AskEachTime
 }
 
 async fn vault_put_record(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<VaultPutRecordReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_admin(&state, &headers)?;
     let scenes = if req.scenes.is_empty() {
         vec!["life-admin".to_string()]
     } else {
@@ -1005,6 +1569,42 @@ async fn vault_put_record(
     let meta = vault
         .put_record(
             &req.id, req.kind, &req.label, &scenes, req.policy, req.fields, req.notes,
+        )
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(json!({ "item": meta })))
+}
+
+async fn vault_update_record(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<VaultUpdateRecordReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let scenes = if req.scenes.is_empty() {
+        vec!["life-admin".to_string()]
+    } else {
+        req.scenes
+    };
+    let guard = state.vault.lock().unwrap();
+    let Some(ref vault) = *guard else {
+        return Err(api_err(StatusCode::LOCKED, "vault is locked"));
+    };
+    let existing = vault
+        .get_metadata(&id)
+        .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
+    let effective_kind = if existing.has_blob {
+        VaultItemKind::Asset
+    } else {
+        req.kind.unwrap_or(existing.kind)
+    };
+    let meta = vault
+        .put_record(
+            &id,
+            effective_kind,
+            &req.label,
+            &scenes,
+            req.policy,
+            req.fields,
+            req.notes,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "item": meta })))
@@ -1248,9 +1848,15 @@ async fn request_vault_approval(
     let (item_label, matched_scene) = {
         let guard = state.vault.lock().unwrap();
         let Some(ref vault) = *guard else {
+            // Proactively wake up Desktop App / Web UI so the user knows an agent is waiting!
+            state.emit(DaemonEvent::VaultUnlockRequired {
+                harness: req.harness.clone(),
+                item_id: req.item_id.clone(),
+                reason: req.reason.clone(),
+            });
             return Err(api_err(
                 StatusCode::LOCKED,
-                "vault is locked; unlock in PContext Desktop or Web UI first",
+                "vault is locked; notified PContext Desktop/Web UI — unlock the vault and retry",
             ));
         };
         let meta = vault
@@ -1495,7 +2101,7 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <h1>PContext Daemon Running</h1>
-  <p>The local Rust daemon API is active at <code>/api/overview</code>.</p>
+  <p>The local Rust daemon API is active at <code>/api/health</code>.</p>
   <div class="card">
     <strong>Build the full Rust Leptos WASM Web UI:</strong>
     <pre><code>cd crates/pcontext-ui && trunk build --release</code></pre>

@@ -87,6 +87,39 @@ struct LlmCandidateDto {
     skill_name: Option<String>,
 }
 
+/// Quick connectivity & credential verification for configured OpenAI-compatible distiller endpoint.
+pub fn test_llm_connection(cfg: &LlmDistillConfig) -> Result<String> {
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let mut req = client.post(&url).json(&json!({
+        "model": cfg.model,
+        "max_tokens": 12,
+        "temperature": 0.0,
+        "messages": [
+            { "role": "user", "content": "Reply with OK" }
+        ]
+    }));
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(&cfg.api_key);
+    }
+    let resp = req.send()?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body_txt = resp.text().unwrap_or_default();
+        let snippet: String = body_txt.chars().take(180).collect();
+        return Err(DistillError::Distill(format!("HTTP {status}: {snippet}")));
+    }
+    let body: serde_json::Value = resp.json()?;
+    let reply = body["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("OK")
+        .trim()
+        .to_string();
+    Ok(reply)
+}
+
 /// Extract typed InboxCandidates from a scrubbed session using an OpenAI-compatible LLM API.
 pub fn extract_via_llm(
     session: &HarvestedSession,
@@ -125,19 +158,19 @@ pub fn extract_via_llm(
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(45))
         .build()?;
-    let resp = client
-        .post(&url)
-        .bearer_auth(&cfg.api_key)
-        .json(&json!({
-            "model": cfg.model,
-            "temperature": 0.1,
-            "response_format": { "type": "json_object" },
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": transcript }
-            ]
-        }))
-        .send()?;
+    let mut req = client.post(&url).json(&json!({
+        "model": cfg.model,
+        "temperature": 0.1,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": transcript }
+        ]
+    }));
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(&cfg.api_key);
+    }
+    let resp = req.send()?;
 
     if !resp.status().is_success() {
         return Err(DistillError::Distill(format!(
@@ -193,6 +226,7 @@ pub fn extract_via_llm(
             created_at: Utc::now(),
             status: CandidateStatus::Pending,
             skill_name,
+            is_vault_hint: false,
         });
     }
 
@@ -231,6 +265,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
                     skill_name: Some(sname),
+                    is_vault_hint: false,
                 });
             } else if is_methodology_cue(line, &lower) {
                 let title = summarize_title(line, 64);
@@ -246,6 +281,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
                     skill_name: None,
+                    is_vault_hint: false,
                 });
             } else if is_memory_cue(line, &lower) {
                 let title = summarize_title(line, 64);
@@ -261,6 +297,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
                     skill_name: None,
+                    is_vault_hint: false,
                 });
             }
         }
@@ -280,7 +317,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
             kind: ContextKind::Memory,
             title,
             body: format!(
-                "Detected and scrubbed sensitive values [{kinds}] in session '{}'. Consider storing them securely in L0 Vault (`pcontext vault add`) instead of pasting into prompts.",
+                "Detected and scrubbed sensitive values [{kinds}] in session '{}'. Store them safely in L0 Vault (`pcontext vault add-record`) instead of pasting into prompts.",
                 session.session_id
             ),
             scenes: vec!["life-admin".to_string()],
@@ -289,6 +326,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
             created_at: Utc::now(),
             status: CandidateStatus::Pending,
             skill_name: None,
+            is_vault_hint: true,
         });
     }
 

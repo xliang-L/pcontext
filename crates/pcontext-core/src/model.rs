@@ -100,10 +100,20 @@ pub struct HubConfig {
     /// Workspace root directories scanned for project-level AGENTS.md / CLAUDE.md / GEMINI.md files.
     #[serde(default)]
     pub workspace_roots: Vec<String>,
+    /// Idle minutes before automatically locking an unlocked L0 Vault (0 disables auto-lock).
+    #[serde(default = "default_vault_auto_lock_minutes")]
+    pub vault_auto_lock_minutes: u64,
+    /// Automatically re-project all bound harnesses whenever canonical context/skills/scenes change.
+    #[serde(default)]
+    pub auto_reproject: bool,
 }
 
 fn default_core_scene() -> String {
     "core".to_string()
+}
+
+fn default_vault_auto_lock_minutes() -> u64 {
+    15
 }
 
 impl Default for HubConfig {
@@ -115,6 +125,8 @@ impl Default for HubConfig {
             default_scene: default_core_scene(),
             distill: DistillSettings::default(),
             workspace_roots: Vec::new(),
+            vault_auto_lock_minutes: default_vault_auto_lock_minutes(),
+            auto_reproject: false,
         }
     }
 }
@@ -335,6 +347,12 @@ pub struct HarnessBinding {
     pub vault: VaultBindingPolicy,
     #[serde(default)]
     pub harvest: HarvestConfig,
+    /// Content fingerprint of the last compiled projection written to this harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_projected_fingerprint: Option<String>,
+    /// UTC timestamp when this harness was last projected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_projected_at: Option<DateTime<Utc>>,
 }
 
 fn default_profile() -> String {
@@ -360,6 +378,8 @@ impl HarnessBinding {
                 ephemeral_ttl_seconds: default_ephemeral_ttl(),
             },
             harvest: HarvestConfig::default(),
+            last_projected_fingerprint: None,
+            last_projected_at: None,
         }
     }
 }
@@ -390,4 +410,7 @@ pub struct InboxCandidate {
     /// Optional suggested L3 skill slug when this candidate represents a reusable Skill workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_name: Option<String>,
+    /// True when emitted by secret scrubber as a prompt to store credentials safely in L0 Vault.
+    #[serde(default)]
+    pub is_vault_hint: bool,
 }

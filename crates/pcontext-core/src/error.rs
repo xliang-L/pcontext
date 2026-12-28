@@ -26,6 +26,12 @@ pub enum CoreError {
     #[error("scene not found: '{0}'")]
     SceneNotFound(String),
 
+    #[error("scene '{id}' is still referenced by: {}", references.join(", "))]
+    SceneInUse { id: String, references: Vec<String> },
+
+    #[error("context item not found: '{kind}/{id}'")]
+    ItemNotFound { kind: String, id: String },
+
     #[error("scene inheritance cycle detected involving '{0}'")]
     CycleDetected(String),
 

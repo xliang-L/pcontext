@@ -5,7 +5,7 @@ pub mod markdown;
 pub mod model;
 pub mod store;
 
-pub use compiler::{compile_for_binding, resolve_scenes, CompiledContext};
+pub use compiler::{compile_for_binding, estimate_tokens, resolve_scenes, CompiledContext};
 pub use error::{CoreError, Result};
 pub use index::{SearchHit, SearchIndex};
 pub use model::{
@@ -148,6 +148,7 @@ mod tests {
                 created_at: Utc::now(),
                 status: CandidateStatus::Pending,
                 skill_name: None,
+                is_vault_hint: false,
             })
             .unwrap();
 
@@ -164,5 +165,55 @@ mod tests {
         assert!(compiled.static_markdown.contains("Keep diffs surgical"));
         assert!(compiled.static_markdown.contains("rust-release"));
         assert_eq!(compiled.skills.len(), 1);
+        assert!(!compiled.content_fingerprint.is_empty());
+    }
+
+    #[test]
+    fn cjk_token_estimation_and_scene_reference_guard_and_item_edit() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().to_path_buf());
+        store.init().unwrap();
+
+        // CJK tokens should be significantly higher than chars / 4
+        let zh = "以后永远不要在库代码里使用无类型错误，统一使用中文注释说明架构意图";
+        let est = estimate_tokens(zh);
+        assert!(est >= zh.chars().count());
+
+        // Edit & archive context item
+        store
+            .save_context_item(&new_context_item(
+                "edit-me".into(),
+                ContextKind::Methodology,
+                "Old title".into(),
+                vec!["coding".into()],
+                Priority::Normal,
+                "Old body".into(),
+            ))
+            .unwrap();
+        let updated = store
+            .update_context_item(
+                ContextKind::Methodology,
+                "edit-me",
+                Some("New title".into()),
+                Some("New body".into()),
+                Some(vec!["coding".into()]),
+                Some(Priority::Critical),
+                Some(ItemStatus::Archived),
+            )
+            .unwrap();
+        assert_eq!(updated.title, "New title");
+        assert_eq!(updated.priority, Priority::Critical);
+        assert_eq!(updated.status, ItemStatus::Archived);
+
+        // Scene delete guard blocks deleting scene referenced by binding
+        let binding = HarnessBinding::new("codex", vec!["coding".into()], VaultAccess::Deny);
+        store.save_binding(&binding).unwrap();
+        let err = store.delete_scene("coding").unwrap_err();
+        assert!(matches!(err, CoreError::SceneInUse { .. }));
+
+        // Dirty-aware index sync skips redundant rebuild
+        let mut idx = SearchIndex::open_for_store(&store).unwrap();
+        assert!(idx.sync_if_stale(&store).unwrap());
+        assert!(!idx.sync_if_stale(&store).unwrap());
     }
 }

@@ -75,7 +75,15 @@ pub fn AgentFilesView(
     view! {
         <div>
             <div class="section-header">
-                <h2>{move || t("Agent 指令文件中心（自动识别与可视化编辑）", "Agent Files Radar & Visual Auto-Editor")}</h2>
+                <div>
+                    <h2>{move || t("指令文件工作台（Agent Files）", "Agent Files Workbench")}</h2>
+                    <div class="muted" style="margin-top:3px;">
+                        {move || t(
+                            "直接扫描并安全编辑各工具与项目里的 CLAUDE.md / AGENTS.md / GEMINI.md；手写区与下方 PContext 场景托管块互不覆盖。",
+                            "Discover and safely edit global & project CLAUDE.md / AGENTS.md / GEMINI.md files; hand-written rules stay cleanly separated from PContext's managed scene block."
+                        )}
+                    </div>
+                </div>
                 <button class="btn secondary" on:click=move |_| load_files()>
                     {move || t("重新扫描", "Rescan")}
                 </button>
@@ -107,7 +115,10 @@ pub fn AgentFilesView(
                     <input
                         type="text"
                         style="flex:1; min-width:260px;"
-                        placeholder="添加项目工作区根目录（如 ~/Desktop/workspace_t3）自动发现 AGENTS.md / CLAUDE.md..."
+                        placeholder=move || t(
+                            "添加项目工作区根目录（如 ~/Desktop/workspace）自动发现 AGENTS.md / CLAUDE.md...",
+                            "Add a workspace folder (e.g. ~/Projects) to discover AGENTS.md / CLAUDE.md..."
+                        )
                         prop:value=move || new_root.get()
                         on:input=move |ev| set_new_root.set(event_target_value(&ev))
                     />
@@ -118,6 +129,7 @@ pub fn AgentFilesView(
                         if !next.contains(&r) {
                             next.push(r);
                         }
+                        let msg = t("工作区目录已保存并重新扫描", "Workspace root saved & rescanned").to_string();
                         spawn_local(async move {
                             let _ = Request::post("/api/settings")
                                 .json(&json!({ "workspace_roots": next }))
@@ -125,7 +137,7 @@ pub fn AgentFilesView(
                                 .send()
                                 .await;
                             set_new_root.set(String::new());
-                            set_toast.set(Some("工作区目录已保存并重新扫描".into()));
+                            set_toast.set(Some(msg));
                             load_files();
                         });
                     }>{move || t("+ 添加并扫描", "+ Add Workspace")}</button>
@@ -180,18 +192,9 @@ pub fn AgentFilesView(
                         children=move |f| {
                             let f_click = f.clone();
                             let p_check = f.path.clone();
-                            let scope_badge = if f.scope == "global" {
-                                t("全局", "Global")
-                            } else {
-                                t("项目", "Project")
-                            };
-                            let status_pill = if !f.exists {
-                                ("pill", t("未创建", "Missing"))
-                            } else if f.has_managed_block {
-                                ("pill ok", t("PContext托管", "Managed"))
-                            } else {
-                                ("pill accent", t("手写文件", "User File"))
-                            };
+                            let is_global = f.scope == "global";
+                            let exists = f.exists;
+                            let has_managed = f.has_managed_block;
                             view! {
                                 <button
                                     class=move || {
@@ -205,16 +208,24 @@ pub fn AgentFilesView(
                                 >
                                     <div class="row" style="margin-bottom:3px;">
                                         <strong>{f.kind.clone()}</strong>
-                                        <span class=status_pill.0>{status_pill.1}</span>
+                                        <span class=if !exists { "pill" } else if has_managed { "pill ok" } else { "pill accent" }>
+                                            {move || if !exists {
+                                                t("未创建", "Missing")
+                                            } else if has_managed {
+                                                t("PContext托管", "Managed")
+                                            } else {
+                                                t("手写文件", "User File")
+                                            }}
+                                        </span>
                                     </div>
                                     <div class="row-start" style="margin-bottom:3px;">
-                                        <span class="pill">{scope_badge}</span>
+                                        <span class="pill">{move || if is_global { t("全局", "Global") } else { t("项目", "Project") }}</span>
                                         <span class="pill">{f.harness.clone()}</span>
                                         {f.project_name.clone().map(|p| view! { <span class="pill warn">{p}</span> })}
                                     </div>
                                     <div class="muted mono" style="font-size:11px; word-break:break-all;">
                                         {f.display_path.clone()}
-                                        {if f.exists { format!(" · {} lines · ~{} tok", f.line_count, f.estimated_tokens) } else { String::new() }}
+                                        {if exists { format!(" · {} lines · ~{} tok", f.line_count, f.estimated_tokens) } else { String::new() }}
                                     </div>
                                 </button>
                             }
@@ -261,7 +272,15 @@ pub fn AgentFilesView(
                                             " "
                                             <span class="pill">{format!("~{} tok", file.estimated_tokens)}</span>
                                             {if dup_count > 0 {
-                                                Some(view! { <span class="pill warn">{format!("发现 {dup_count} 条与托管块重复规则")}</span> })
+                                                Some(view! {
+                                                    <span class="pill warn">
+                                                        {move || if lang.get() == Lang::Zh {
+                                                            format!("发现 {dup_count} 条与托管块重复规则")
+                                                        } else {
+                                                            format!("{dup_count} duplicate line(s) vs managed block")
+                                                        }}
+                                                    </span>
+                                                })
                                             } else {
                                                 None
                                             }}
@@ -322,6 +341,7 @@ pub fn AgentFilesView(
                                                     <button class="btn secondary sm" on:click=move |_| {
                                                         let path = p.clone();
                                                         let txt = editor_text.get();
+                                                        let msg = t("已自动清理重复规则，请确认 Diff 后保存", "Duplicates cleaned; review Diff below and save").to_string();
                                                         spawn_local(async move {
                                                             if let Ok(r) = Request::post("/api/agent-files/diff")
                                                                 .json(&json!({"path": path, "user_content": txt, "action": "deduplicate", "preserve_managed": true}))
@@ -336,7 +356,7 @@ pub fn AgentFilesView(
                                                                     if let Ok(d) = serde_json::from_value::<DiffPreviewDto>(v["diff"].clone()) {
                                                                         set_diff_preview.set(Some(d));
                                                                     }
-                                                                    set_toast.set(Some("已自动清理重复规则，请在下方确认 Diff 后保存".into()));
+                                                                    set_toast.set(Some(msg));
                                                                 }
                                                             }
                                                         });
@@ -347,14 +367,16 @@ pub fn AgentFilesView(
                                             <button class="btn sm" on:click=move |_| {
                                                 let p = fpath_save.clone();
                                                 let txt = editor_text.get();
+                                                let ok_msg = t("已安全保存并自动创建历史备份（托管块已无损保留）", "Saved safely with automatic backup (managed block preserved)").to_string();
+                                                let err_msg = t("保存失败，请检查文件权限", "Save failed; check file permissions").to_string();
                                                 spawn_local(async move {
                                                     let resp = Request::post("/api/agent-files/save")
                                                         .json(&json!({"path": p, "user_content": txt, "preserve_managed": true}))
                                                         .unwrap()
                                                         .send()
                                                         .await;
-                                                    if let Ok(r) = resp {
-                                                        if r.ok() {
+                                                    match resp {
+                                                        Ok(r) if r.ok() => {
                                                             if let Ok(v) = r.json::<Value>().await {
                                                                 if let Ok(nf) = serde_json::from_value::<InspectedAgentFileDto>(v["file"].clone()) {
                                                                     set_editor_text.set(nf.user_content.clone());
@@ -362,9 +384,10 @@ pub fn AgentFilesView(
                                                                 }
                                                             }
                                                             set_diff_preview.set(None);
-                                                            set_toast.set(Some("已安全保存并自动创建历史备份（托管块已无损保留）".into()));
+                                                            set_toast.set(Some(ok_msg));
                                                             load_files();
                                                         }
+                                                        _ => set_toast.set(Some(err_msg)),
                                                     }
                                                 });
                                             }>{move || t("安全保存（自动备份）", "Safe Save + Backup")}</button>
@@ -402,6 +425,7 @@ pub fn AgentFilesView(
                                         <button class="btn ok sm" on:click=move |_| {
                                             let p = fpath_abs.clone();
                                             let sc = absorb_scene.get();
+                                            let is_zh = lang.get() == Lang::Zh;
                                             spawn_local(async move {
                                                 let resp = Request::post("/api/agent-files/absorb")
                                                     .json(&json!({"path": p, "scenes": [sc], "auto_approve": false}))
@@ -412,7 +436,12 @@ pub fn AgentFilesView(
                                                     if let Ok(v) = r.json::<Value>().await {
                                                         let n = v["report"]["candidates_created"].as_u64().unwrap_or(0);
                                                         let scrub = v["report"]["secrets_scrubbed"].as_u64().unwrap_or(0);
-                                                        set_toast.set(Some(format!("已从该文件反向吸收 {n} 条规则进收件箱（自动脱敏 {scrub} 处敏感信息）")));
+                                                        let msg = if is_zh {
+                                                            format!("已从该文件反向吸收 {n} 条规则进收件箱（自动脱敏 {scrub} 处敏感信息）")
+                                                        } else {
+                                                            format!("Absorbed {n} candidate(s) into Inbox ({scrub} secret(s) scrubbed)")
+                                                        };
+                                                        set_toast.set(Some(msg));
                                                         on_hub_changed.run(());
                                                     }
                                                 }
@@ -481,6 +510,7 @@ pub fn AgentFilesView(
                                                             <button class="btn secondary sm" on:click=move |_| {
                                                                 let path = p.clone();
                                                                 let bn = bname.clone();
+                                                                let ok_msg = t("已恢复到所选历史快照", "Restored selected backup snapshot").to_string();
                                                                 spawn_local(async move {
                                                                     if let Ok(r) = Request::post("/api/agent-files/restore")
                                                                         .json(&json!({"path": path, "backup_filename": bn}))
@@ -492,7 +522,7 @@ pub fn AgentFilesView(
                                                                             if let Ok(nf) = serde_json::from_value::<InspectedAgentFileDto>(v["file"].clone()) {
                                                                                 set_editor_text.set(nf.user_content.clone());
                                                                                 set_inspected.set(Some(nf));
-                                                                                set_toast.set(Some("已恢复到所选历史快照".into()));
+                                                                                set_toast.set(Some(ok_msg));
                                                                                 load_files();
                                                                             }
                                                                         }

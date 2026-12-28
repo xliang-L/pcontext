@@ -6,14 +6,16 @@ use axum::http::StatusCode;
 use axum::Json;
 use pcontext_adapters::surgical::stitch_user_and_managed;
 use pcontext_adapters::{
-    absorb_agent_file, adopt_external_skills, compute_unified_diff, deduplicate_user_vs_managed,
-    inspect_agent_file, restore_file_backup, save_agent_file_safely, scan_agent_files,
-    scan_external_skills, starter_agent_template, validate_agent_file_path, AdapterRegistry,
+    absorb_agent_file, adopt_external_skills_with_options, compute_unified_diff,
+    deduplicate_user_vs_managed, inspect_agent_file, restore_file_backup, save_agent_file_safely,
+    scan_agent_files, scan_external_skills, starter_agent_template, validate_agent_file_path,
+    AdapterRegistry,
 };
 use pcontext_core::{compile_for_binding, resolve_scenes, SearchIndex};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::routes::maybe_auto_reproject;
 use crate::state::{AppState, DaemonEvent};
 
 fn err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
@@ -233,6 +235,7 @@ pub async fn absorb_file(
         if let Ok(mut idx) = SearchIndex::open_for_store(&state.store) {
             let _ = idx.rebuild(&state.store);
         }
+        maybe_auto_reproject(&state);
     }
     if let Ok(pending) = state.store.list_inbox(true) {
         state.emit(DaemonEvent::InboxUpdated {
@@ -263,6 +266,8 @@ pub struct AdoptSelection {
 #[derive(Deserialize)]
 pub struct AdoptReq {
     pub selections: Vec<AdoptSelection>,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 pub async fn adopt_skills(
@@ -275,8 +280,17 @@ pub async fn adopt_skills(
         .into_iter()
         .map(|s| (PathBuf::from(s.source_dir), s.scenes))
         .collect();
-    let report = adopt_external_skills(&state.store, &registry, &state.home_dir, &pairs)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let report = adopt_external_skills_with_options(
+        &state.store,
+        &registry,
+        &state.home_dir,
+        &pairs,
+        req.overwrite,
+    )
+    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if !report.adopted.is_empty() {
+        maybe_auto_reproject(&state);
+    }
     Ok(Json(json!({ "report": report })))
 }
 
@@ -303,7 +317,7 @@ pub async fn route_check(
 
     let mut idx = SearchIndex::open_for_store(&state.store)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    idx.rebuild(&state.store)
+    idx.sync_if_stale(&state.store)
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let hits = idx
         .search(&req.query, &resolved_scenes, None, 8)

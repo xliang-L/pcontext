@@ -45,6 +45,10 @@ pub struct SyncReport {
     pub candidates_queued: usize,
     pub duplicates_skipped: usize,
     pub used_llm: bool,
+    pub llm_configured: bool,
+    pub llm_succeeded_sessions: usize,
+    pub llm_failed_sessions: usize,
+    pub warnings: Vec<String>,
     pub candidates: Vec<InboxCandidate>,
 }
 
@@ -88,6 +92,14 @@ pub fn run_sync(
         opts.harnesses.clone()
     };
 
+    let mut warnings = Vec::new();
+    if !opts.offline_only && llm_cfg.is_none() {
+        warnings.push(
+            "LLM distiller is disabled or API key env var is missing; using offline heuristic extractor."
+                .to_string(),
+        );
+    }
+
     let mut report = SyncReport {
         harnesses_scanned: target_harnesses.clone(),
         sessions_scanned: 0,
@@ -95,7 +107,11 @@ pub fn run_sync(
         secrets_scrubbed: 0,
         candidates_queued: 0,
         duplicates_skipped: 0,
-        used_llm: llm_cfg.is_some(),
+        used_llm: false,
+        llm_configured: llm_cfg.is_some(),
+        llm_succeeded_sessions: 0,
+        llm_failed_sessions: 0,
+        warnings,
         candidates: Vec::new(),
     };
 
@@ -111,8 +127,21 @@ pub fn run_sync(
 
             let extracted = if let Some(ref cfg) = llm_cfg {
                 match extract_via_llm(&session, &scenes, cfg) {
-                    Ok(cands) => cands,
-                    Err(_) => extract_heuristic(&session, &scenes),
+                    Ok(cands) => {
+                        report.llm_succeeded_sessions += 1;
+                        report.used_llm = true;
+                        cands
+                    }
+                    Err(err) => {
+                        report.llm_failed_sessions += 1;
+                        if report.warnings.len() < 5 {
+                            report.warnings.push(format!(
+                                "LLM failed on {} ({}): {err}; fell back to offline heuristic.",
+                                session.harness, session.session_id
+                            ));
+                        }
+                        extract_heuristic(&session, &scenes)
+                    }
                 }
             } else {
                 extract_heuristic(&session, &scenes)

@@ -213,6 +213,33 @@ impl PContextStore {
         Ok(path)
     }
 
+    pub fn find_scene_references(&self, id: &str) -> Result<Vec<String>> {
+        let mut refs = Vec::new();
+        for s in self.list_scenes()? {
+            if s.id != id && s.inherits.iter().any(|p| p == id) {
+                refs.push(format!("scene:{}", s.id));
+            }
+        }
+        for b in self.list_bindings()? {
+            if b.scenes.iter().any(|sc| sc == id)
+                || b.vault.allowed_scenes.iter().any(|sc| sc == id)
+            {
+                refs.push(format!("binding:{}", b.harness));
+            }
+        }
+        for item in self.list_context_items(None)? {
+            if item.status == ItemStatus::Active && item.scenes.iter().any(|sc| sc == id) {
+                refs.push(format!("{}:{}", item.kind, item.id));
+            }
+        }
+        for sk in self.list_skills()? {
+            if sk.scenes.iter().any(|sc| sc == id) {
+                refs.push(format!("skill:{}", sk.name));
+            }
+        }
+        Ok(refs)
+    }
+
     pub fn delete_scene(&self, id: &str) -> Result<bool> {
         self.ensure_initialized()?;
         validate_id(id)?;
@@ -220,6 +247,13 @@ impl PContextStore {
             return Err(CoreError::InvalidId(
                 "cannot delete built-in 'core' scene".into(),
             ));
+        }
+        let refs = self.find_scene_references(id)?;
+        if !refs.is_empty() {
+            return Err(CoreError::SceneInUse {
+                id: id.to_string(),
+                references: refs,
+            });
         }
         let path = self.scenes_dir().join(format!("{id}.toml"));
         if path.is_file() {
@@ -251,6 +285,55 @@ impl PContextStore {
         let rendered = render_context_item(item)?;
         fs::write(&path, rendered)?;
         Ok(path)
+    }
+
+    pub fn get_context_item(&self, kind: ContextKind, id: &str) -> Result<ContextItem> {
+        self.ensure_initialized()?;
+        validate_id(id)?;
+        let path = self.item_dir(kind).join(format!("{id}.md"));
+        if !path.is_file() {
+            return Err(CoreError::ItemNotFound {
+                kind: kind.to_string(),
+                id: id.to_string(),
+            });
+        }
+        let raw = fs::read_to_string(&path)?;
+        parse_context_item(&raw, &path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_context_item(
+        &self,
+        kind: ContextKind,
+        id: &str,
+        title: Option<String>,
+        body: Option<String>,
+        scenes: Option<Vec<String>>,
+        priority: Option<Priority>,
+        status: Option<ItemStatus>,
+    ) -> Result<ContextItem> {
+        let mut item = self.get_context_item(kind, id)?;
+        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+            item.title = t;
+        }
+        if let Some(b) = body {
+            item.body = b;
+        }
+        if let Some(scs) = scenes.filter(|v| !v.is_empty()) {
+            for sc in &scs {
+                validate_id(sc)?;
+            }
+            item.scenes = scs;
+        }
+        if let Some(p) = priority {
+            item.priority = p;
+        }
+        if let Some(st) = status {
+            item.status = st;
+        }
+        item.updated_at = Utc::now();
+        self.save_context_item(&item)?;
+        Ok(item)
     }
 
     pub fn delete_context_item(&self, kind: ContextKind, id: &str) -> Result<bool> {
@@ -359,6 +442,30 @@ impl PContextStore {
         );
         fs::write(&skill_md, content)?;
         Ok(skill_md)
+    }
+
+    pub fn update_skill(
+        &self,
+        name: &str,
+        description: Option<String>,
+        scenes: Option<Vec<String>>,
+        body: Option<String>,
+    ) -> Result<SkillMeta> {
+        self.ensure_initialized()?;
+        validate_id(name)?;
+        let (meta, raw) = self.load_skill_body(name)?;
+        let existing_body = crate::markdown::split_frontmatter(&raw, &meta.skill_md_path)
+            .map(|(_, b)| b.to_string())
+            .unwrap_or(raw);
+        let new_desc = description.unwrap_or(meta.description);
+        let new_scenes = scenes.filter(|v| !v.is_empty()).unwrap_or(meta.scenes);
+        for sc in &new_scenes {
+            validate_id(sc)?;
+        }
+        let new_body = body.unwrap_or(existing_body);
+        self.create_skill(name, &new_desc, &new_scenes, &new_body)?;
+        let (updated_meta, _) = self.load_skill_body(name)?;
+        Ok(updated_meta)
     }
 
     pub fn delete_skill(&self, name: &str) -> Result<bool> {
@@ -475,12 +582,36 @@ impl PContextStore {
     }
 
     /// Approve a Review Inbox candidate with optional inline edits or promotion into an L3 Skill bundle.
+    #[allow(clippy::too_many_arguments)]
     pub fn approve_inbox_with_edits(
         &self,
         candidate_id: &str,
         override_title: Option<String>,
         override_body: Option<String>,
         override_scenes: Option<Vec<String>>,
+        promote_as_skill: Option<String>,
+    ) -> Result<ApprovedOutcome> {
+        self.approve_inbox_full(
+            candidate_id,
+            override_title,
+            override_body,
+            override_scenes,
+            None,
+            None,
+            promote_as_skill,
+        )
+    }
+
+    /// Approve a Review Inbox candidate with full inline edits (kind, priority, title, body, scenes, or skill promotion).
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_inbox_full(
+        &self,
+        candidate_id: &str,
+        override_title: Option<String>,
+        override_body: Option<String>,
+        override_scenes: Option<Vec<String>>,
+        override_kind: Option<ContextKind>,
+        override_priority: Option<Priority>,
         promote_as_skill: Option<String>,
     ) -> Result<ApprovedOutcome> {
         self.ensure_initialized()?;
@@ -501,6 +632,8 @@ impl PContextStore {
         let scenes = override_scenes
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cand.scenes.clone());
+        let kind = override_kind.unwrap_or(cand.kind);
+        let priority = override_priority.unwrap_or(cand.priority);
 
         let target_skill = promote_as_skill
             .filter(|s| !s.trim().is_empty())
@@ -523,10 +656,10 @@ impl PContextStore {
         } else {
             let item = ContextItem {
                 id: cand.id.clone(),
-                kind: cand.kind,
+                kind,
                 title,
                 scenes,
-                priority: cand.priority,
+                priority,
                 confidence: 1.0,
                 status: ItemStatus::Active,
                 source: Some(ItemSource {

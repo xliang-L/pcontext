@@ -6,6 +6,7 @@ pub mod skills_radar;
 pub mod surgical;
 pub mod types;
 
+pub use builtins::harness_templates;
 pub use discovery::{
     absorb_agent_file, compute_unified_diff, deduplicate_user_vs_managed, inspect_agent_file,
     list_file_backups, restore_file_backup, save_agent_file_safely, scan_agent_files,
@@ -15,7 +16,8 @@ pub use discovery::{
 pub use error::{AdapterError, Result};
 pub use registry::AdapterRegistry;
 pub use skills_radar::{
-    adopt_external_skills, scan_external_skills, AdoptSkillsReport, DiscoveredExternalSkill,
+    adopt_external_skills, adopt_external_skills_with_options, scan_external_skills,
+    AdoptSkillsReport, DiscoveredExternalSkill,
 };
 pub use types::{
     AdapterSource, AdapterSpec, AttachPlan, AttachReport, ConfigFormat, DetachReport,

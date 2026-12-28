@@ -6,14 +6,17 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use chrono::Utc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pcontext_adapters::{
-    absorb_agent_file, scan_agent_files, scan_external_skills, AdapterRegistry, PlannedAction,
+    absorb_agent_file, adopt_external_skills_with_options, scan_agent_files, scan_external_skills,
+    AdapterRegistry, PlannedAction,
 };
 use pcontext_core::{
-    compile_for_binding, new_context_item, slugify, ContextKind, HarnessBinding, PContextStore,
-    Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
+    compile_for_binding, new_context_item, slugify, ContextKind, HarnessBinding, ItemStatus,
+    PContextStore, Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
 };
+use pcontext_daemon::{serve_with_state, AppState};
 use pcontext_distill::{run_sync, SyncOptions};
 use pcontext_mcp::McpServer;
 use pcontext_vault::{AuditLog, VaultItemKind, VaultStore};
@@ -96,6 +99,9 @@ enum Commands {
         harness: String,
     },
 
+    /// Re-compile and re-project all currently bound harnesses so they match latest context & skills
+    Reapply,
+
     /// Run scoped stdio MCP server for a specific harness binding
     Mcp {
         /// Harness binding id
@@ -161,11 +167,17 @@ enum SceneAction {
         #[arg(long, value_enum, default_value_t = VaultArg::Deny)]
         vault: VaultArg,
     },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum MemoryAction {
-    List,
+    List {
+        #[arg(long)]
+        include_archived: bool,
+    },
     Add {
         #[arg(long)]
         title: String,
@@ -178,6 +190,26 @@ enum MemoryAction {
         #[arg(long)]
         id: Option<String>,
     },
+    Edit {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scenes: Option<Vec<String>>,
+        #[arg(long, value_enum)]
+        priority: Option<PriorityArg>,
+    },
+    Archive {
+        id: String,
+        /// Restore an archived memory back to active status
+        #[arg(long)]
+        unarchive: bool,
+    },
+    Delete {
+        id: String,
+    },
     Search {
         query: String,
         #[arg(long, value_delimiter = ',')]
@@ -189,7 +221,10 @@ enum MemoryAction {
 
 #[derive(Debug, Subcommand)]
 enum MethodologyAction {
-    List,
+    List {
+        #[arg(long)]
+        include_archived: bool,
+    },
     Add {
         #[arg(long)]
         title: String,
@@ -202,11 +237,33 @@ enum MethodologyAction {
         #[arg(long)]
         id: Option<String>,
     },
+    Edit {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        body: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        scenes: Option<Vec<String>>,
+        #[arg(long, value_enum)]
+        priority: Option<PriorityArg>,
+    },
+    Archive {
+        id: String,
+        #[arg(long)]
+        unarchive: bool,
+    },
+    Delete {
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum SkillAction {
     List,
+    Show {
+        name: String,
+    },
     Add {
         name: String,
         #[arg(long)]
@@ -215,6 +272,20 @@ enum SkillAction {
         scenes: Vec<String>,
         #[arg(long)]
         body: String,
+    },
+    Delete {
+        name: String,
+    },
+    /// Adopt one or all discovered external skills from local harnesses into PContext
+    Adopt {
+        /// Skill name to adopt (omit with --all to adopt every un-adopted external skill)
+        name: Option<String>,
+        #[arg(long, value_delimiter = ',', default_value = "coding")]
+        scenes: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        overwrite: bool,
     },
 }
 
@@ -318,9 +389,9 @@ struct AttachArgs {
     /// Vault access policy for this binding
     #[arg(long, value_enum, default_value_t = VaultArg::Deny)]
     vault: VaultArg,
-    /// Max static prompt tokens compiled into instructions
-    #[arg(long, default_value_t = 2400)]
-    max_tokens: usize,
+    /// Max static prompt tokens compiled into instructions (preserves existing binding setting if omitted)
+    #[arg(long)]
+    max_tokens: Option<usize>,
     /// Show exact planned mutations without modifying any files
     #[arg(long)]
     dry_run: bool,
@@ -489,11 +560,23 @@ fn main() -> Result<()> {
                     println!("  (none — run `pcontext attach <harness> --scenes core,coding`)");
                 } else {
                     for b in &bindings {
+                        let sync_tag = compile_for_binding(&store, b)
+                            .map(|c| {
+                                if b.last_projected_fingerprint.as_deref()
+                                    == Some(c.content_fingerprint.as_str())
+                                {
+                                    "synced"
+                                } else {
+                                    "out-of-sync (run `pcontext reapply`)"
+                                }
+                            })
+                            .unwrap_or("unknown");
                         println!(
-                            "  - {:<14} scenes=[{}]  vault={}",
+                            "  - {:<14} scenes=[{}]  vault={}  [{}]",
                             b.harness,
                             b.scenes.join(", "),
-                            b.vault.policy
+                            b.vault.policy,
+                            sync_tag
                         );
                     }
                 }
@@ -597,22 +680,48 @@ fn main() -> Result<()> {
                     println!("Saved scene '{id}' at {}", path.display());
                 }
             }
+            SceneAction::Delete { id } => {
+                let deleted = store.delete_scene(&id)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "id": id,
+                            "deleted": deleted,
+                        }))?
+                    );
+                } else if deleted {
+                    println!("Deleted scene '{id}'.");
+                } else {
+                    println!("Scene '{id}' not found.");
+                }
+            }
         },
 
         Commands::Memory { action } => match action {
-            MemoryAction::List => {
-                let items = store.list_context_items(Some(ContextKind::Memory))?;
+            MemoryAction::List { include_archived } => {
+                let items: Vec<_> = store
+                    .list_context_items(Some(ContextKind::Memory))?
+                    .into_iter()
+                    .filter(|i| include_archived || i.status == ItemStatus::Active)
+                    .collect();
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else if items.is_empty() {
                     println!("(no memories yet)");
                 } else {
                     for i in items {
+                        let arch = if i.status == ItemStatus::Archived {
+                            " [archived]"
+                        } else {
+                            ""
+                        };
                         println!(
-                            "- {:<24} [{}] ({:?}) {}",
+                            "- {:<24} [{}] ({:?}){} {}",
                             i.id,
                             i.scenes.join(","),
                             i.priority,
+                            arch,
                             i.title
                         );
                     }
@@ -643,6 +752,75 @@ fn main() -> Result<()> {
                     println!("Saved memory '{item_id}' at {}", path.display());
                 }
             }
+            MemoryAction::Edit {
+                id,
+                title,
+                body,
+                scenes,
+                priority,
+            } => {
+                let item = store.update_context_item(
+                    ContextKind::Memory,
+                    &id,
+                    title,
+                    body,
+                    scenes,
+                    priority.map(Into::into),
+                    None,
+                )?;
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                } else {
+                    println!("Updated memory '{}': {}", item.id, item.title);
+                }
+            }
+            MemoryAction::Archive { id, unarchive } => {
+                let st = if unarchive {
+                    ItemStatus::Active
+                } else {
+                    ItemStatus::Archived
+                };
+                let item = store.update_context_item(
+                    ContextKind::Memory,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(st),
+                )?;
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                } else {
+                    println!(
+                        "{} memory '{}'.",
+                        if unarchive { "Restored" } else { "Archived" },
+                        item.id
+                    );
+                }
+            }
+            MemoryAction::Delete { id } => {
+                let deleted = store.delete_context_item(ContextKind::Memory, &id)?;
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "id": id,
+                            "deleted": deleted,
+                        }))?
+                    );
+                } else if deleted {
+                    println!("Deleted memory '{id}'.");
+                } else {
+                    println!("Memory '{id}' not found.");
+                }
+            }
             MemoryAction::Search {
                 query,
                 scenes,
@@ -658,7 +836,7 @@ fn main() -> Result<()> {
                     scenes
                 };
                 let mut idx = SearchIndex::open_for_store(&store)?;
-                idx.rebuild(&store)?;
+                idx.sync_if_stale(&store)?;
                 let hits = idx.search(&query, &target_scenes, None, limit)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&hits)?);
@@ -680,19 +858,29 @@ fn main() -> Result<()> {
         },
 
         Commands::Methodology { action } => match action {
-            MethodologyAction::List => {
-                let items = store.list_context_items(Some(ContextKind::Methodology))?;
+            MethodologyAction::List { include_archived } => {
+                let items: Vec<_> = store
+                    .list_context_items(Some(ContextKind::Methodology))?
+                    .into_iter()
+                    .filter(|i| include_archived || i.status == ItemStatus::Active)
+                    .collect();
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else if items.is_empty() {
                     println!("(no methodologies yet)");
                 } else {
                     for i in items {
+                        let arch = if i.status == ItemStatus::Archived {
+                            " [archived]"
+                        } else {
+                            ""
+                        };
                         println!(
-                            "- {:<24} [{}] ({:?}) {}",
+                            "- {:<24} [{}] ({:?}){} {}",
                             i.id,
                             i.scenes.join(","),
                             i.priority,
+                            arch,
                             i.title
                         );
                     }
@@ -723,6 +911,75 @@ fn main() -> Result<()> {
                     println!("Saved methodology '{item_id}' at {}", path.display());
                 }
             }
+            MethodologyAction::Edit {
+                id,
+                title,
+                body,
+                scenes,
+                priority,
+            } => {
+                let item = store.update_context_item(
+                    ContextKind::Methodology,
+                    &id,
+                    title,
+                    body,
+                    scenes,
+                    priority.map(Into::into),
+                    None,
+                )?;
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                } else {
+                    println!("Updated methodology '{}': {}", item.id, item.title);
+                }
+            }
+            MethodologyAction::Archive { id, unarchive } => {
+                let st = if unarchive {
+                    ItemStatus::Active
+                } else {
+                    ItemStatus::Archived
+                };
+                let item = store.update_context_item(
+                    ContextKind::Methodology,
+                    &id,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(st),
+                )?;
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&item)?);
+                } else {
+                    println!(
+                        "{} methodology '{}'.",
+                        if unarchive { "Restored" } else { "Archived" },
+                        item.id
+                    );
+                }
+            }
+            MethodologyAction::Delete { id } => {
+                let deleted = store.delete_context_item(ContextKind::Methodology, &id)?;
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "id": id,
+                            "deleted": deleted,
+                        }))?
+                    );
+                } else if deleted {
+                    println!("Deleted methodology '{id}'.");
+                } else {
+                    println!("Methodology '{id}' not found.");
+                }
+            }
         },
 
         Commands::Skill { action } => match action {
@@ -743,6 +1000,20 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            SkillAction::Show { name } => {
+                let (meta, content) = store.load_skill_body(&name)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "skill": meta,
+                            "content": content,
+                        }))?
+                    );
+                } else {
+                    println!("{content}");
+                }
+            }
             SkillAction::Add {
                 name,
                 description,
@@ -761,6 +1032,65 @@ fn main() -> Result<()> {
                     );
                 } else {
                     println!("Created skill '{name}' at {}", path.display());
+                }
+            }
+            SkillAction::Delete { name } => {
+                let deleted = store.delete_skill(&name)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "name": name,
+                            "deleted": deleted,
+                        }))?
+                    );
+                } else if deleted {
+                    println!("Deleted skill '{name}'.");
+                } else {
+                    println!("Skill '{name}' not found.");
+                }
+            }
+            SkillAction::Adopt {
+                name,
+                scenes,
+                all,
+                overwrite,
+            } => {
+                store.ensure_initialized()?;
+                let home_dir = resolve_home_dir()?;
+                let registry = AdapterRegistry::load(&store, home_dir.clone(), current_bin_str())?;
+                let discovered = scan_external_skills(&store, &registry, &home_dir);
+                let selections: Vec<(PathBuf, Vec<String>)> = if all {
+                    discovered
+                        .into_iter()
+                        .filter(|s| overwrite || !s.already_in_pcontext)
+                        .map(|s| (s.source_dir, scenes.clone()))
+                        .collect()
+                } else if let Some(target_name) = name {
+                    let found = discovered
+                        .into_iter()
+                        .find(|s| s.name == target_name)
+                        .with_context(|| format!("external skill '{target_name}' not found"))?;
+                    vec![(found.source_dir, scenes)]
+                } else {
+                    bail!("specify a skill name or pass --all");
+                };
+                let report = adopt_external_skills_with_options(
+                    &store,
+                    &registry,
+                    &home_dir,
+                    &selections,
+                    overwrite,
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Adopted {} skill(s): [{}] (skipped: {})",
+                        report.adopted.len(),
+                        report.adopted.join(", "),
+                        report.skipped.len()
+                    );
                 }
             }
         },
@@ -926,6 +1256,9 @@ fn main() -> Result<()> {
                 println!("  Secrets scrubbed:   {}", report.secrets_scrubbed);
                 println!("  Candidates queued:  {}", report.candidates_queued);
                 println!("  Duplicates skipped: {}", report.duplicates_skipped);
+                for w in &report.warnings {
+                    println!("  [WARN] {w}");
+                }
                 if !report.candidates.is_empty() {
                     println!("\nReview Inbox additions:");
                     for c in &report.candidates {
@@ -988,9 +1321,19 @@ fn main() -> Result<()> {
 
         Commands::Attach(args) => {
             store.ensure_initialized()?;
-            let mut binding =
-                HarnessBinding::new(args.harness.clone(), args.scenes, args.vault.into());
-            binding.projection.max_static_tokens = args.max_tokens;
+            let mut binding = store.get_binding(&args.harness).unwrap_or_else(|_| {
+                HarnessBinding::new(args.harness.clone(), args.scenes.clone(), args.vault.into())
+            });
+            binding.scenes = args.scenes;
+            binding.vault.policy = args.vault.into();
+            if binding.vault.policy == VaultAccess::Deny {
+                binding.vault.allowed_scenes.clear();
+            } else if binding.vault.allowed_scenes.is_empty() {
+                binding.vault.allowed_scenes = binding.scenes.clone();
+            }
+            if let Some(max_tok) = args.max_tokens {
+                binding.projection.max_static_tokens = max_tok;
+            }
 
             let compiled = compile_for_binding(&store, &binding)?;
             let registry = AdapterRegistry::load_default(&store)?;
@@ -1041,6 +1384,8 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
+            binding.last_projected_fingerprint = Some(compiled.content_fingerprint.clone());
+            binding.last_projected_at = Some(Utc::now());
             store.save_binding(&binding)?;
             let report = registry.attach(&store, &binding, &compiled)?;
             if cli.json {
@@ -1091,6 +1436,37 @@ fn main() -> Result<()> {
             }
         }
 
+        Commands::Reapply => {
+            store.ensure_initialized()?;
+            let registry = AdapterRegistry::load_default(&store)?;
+            let bindings = store.list_bindings()?;
+            let mut reprojected = Vec::new();
+            for mut b in bindings {
+                let compiled = compile_for_binding(&store, &b)?;
+                registry.attach(&store, &b, &compiled)?;
+                b.last_projected_fingerprint = Some(compiled.content_fingerprint);
+                b.last_projected_at = Some(Utc::now());
+                store.save_binding(&b)?;
+                reprojected.push(b.harness);
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "reprojected": reprojected,
+                    }))?
+                );
+            } else if reprojected.is_empty() {
+                println!("(no harnesses bound yet — run `pcontext attach <harness>`)");
+            } else {
+                println!(
+                    "Re-projected {} harness(es): {}",
+                    reprojected.len(),
+                    reprojected.join(", ")
+                );
+            }
+        }
+
         Commands::Mcp { binding } => {
             let mut server = McpServer::new(store, &binding)
                 .with_context(|| format!("failed to start scoped MCP server for '{binding}'"))?;
@@ -1106,14 +1482,13 @@ fn main() -> Result<()> {
             let port = port.unwrap_or(cfg.daemon_port);
             let addr: SocketAddr = format!("{host}:{port}").parse()?;
             let home_dir = resolve_home_dir()?;
+            let state = AppState::new(store, home_dir, current_bin_str());
+            let auth_url = format!("http://{addr}/auth?token={}", state.admin_token());
             println!("PContext daemon listening on http://{addr}");
+            println!("Authenticated Web UI URL (one-click login):\n  {auth_url}");
+            println!("Session token (keep private): {}", state.admin_token());
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(pcontext_daemon::serve(
-                store,
-                home_dir,
-                current_bin_str(),
-                addr,
-            ))?;
+            rt.block_on(serve_with_state(state, addr))?;
         }
 
         Commands::Web { port, no_open } => {
@@ -1126,28 +1501,27 @@ fn main() -> Result<()> {
 
             if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
                 println!("PContext daemon already running at {url}");
+                println!("Tip: if prompted for a session token, open via PContext Menu Bar → 'Open Web UI in Browser', or paste the token from your running `pcontext daemon` terminal.");
                 if !no_open {
                     open_in_browser(&url);
                 }
                 return Ok(());
             }
 
+            let home_dir = resolve_home_dir()?;
+            let state = AppState::new(store, home_dir, current_bin_str());
+            let auth_url = format!("{url}/auth?token={}", state.admin_token());
             println!("Starting PContext Web UI at {url}");
+            println!("Authenticated URL: {auth_url}");
             if !no_open {
-                let open_url = url.clone();
+                let open_url = auth_url.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(400));
                     open_in_browser(&open_url);
                 });
             }
-            let home_dir = resolve_home_dir()?;
             let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(pcontext_daemon::serve(
-                store,
-                home_dir,
-                current_bin_str(),
-                addr,
-            ))?;
+            rt.block_on(serve_with_state(state, addr))?;
         }
 
         Commands::Audit { limit } => {

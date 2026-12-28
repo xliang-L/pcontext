@@ -91,6 +91,13 @@ impl AdapterRegistry {
             .ok_or_else(|| AdapterError::UnknownAdapter(id.to_string()))
     }
 
+    pub fn list_specs(&self) -> Vec<(AdapterSpec, AdapterSource)> {
+        self.adapters
+            .values()
+            .map(|r| (r.spec.clone(), r.source))
+            .collect()
+    }
+
     /// Persist a declarative `~/.pcontext/adapters/<id>.toml` spec for onboarding any brand-new harness.
     pub fn save_custom_adapter(store: &PContextStore, spec: &AdapterSpec) -> Result<PathBuf> {
         pcontext_core::validate_id(&spec.id)?;

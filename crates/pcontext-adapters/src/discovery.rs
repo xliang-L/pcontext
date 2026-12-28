@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use pcontext_core::{
-    slugify, CandidateStatus, ContextKind, InboxCandidate, PContextStore, Priority,
+    estimate_tokens, slugify, CandidateStatus, ContextKind, InboxCandidate, PContextStore, Priority,
 };
 use pcontext_vault::scrub_secrets;
 use serde::{Deserialize, Serialize};
@@ -278,7 +278,7 @@ pub fn inspect_agent_file(
         Some(block) => find_duplicate_lines(&user_content, block),
         None => Vec::new(),
     };
-    let estimated_tokens = raw_content.chars().count().div_ceil(4);
+    let estimated_tokens = estimate_tokens(&raw_content);
     let backups = list_file_backups(path, backups_root);
 
     Ok(InspectedAgentFile {
@@ -579,6 +579,7 @@ pub fn absorb_agent_file(
             created_at: Utc::now(),
             status: CandidateStatus::Pending,
             skill_name: None,
+            is_vault_hint: false,
         };
         store.add_inbox_candidate(&cand)?;
         if auto_approve {
@@ -736,7 +737,7 @@ fn build_discovered_entry(
             (
                 raw.lines().count(),
                 byte_size,
-                raw.chars().count().div_ceil(4),
+                estimate_tokens(&raw),
                 managed.is_some(),
                 scenes,
                 modified_at,

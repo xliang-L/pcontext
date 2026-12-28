@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use pcontext_core::PContextStore;
 use pcontext_vault::VaultStore;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
 
@@ -41,10 +44,25 @@ pub struct PendingApprovalEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum DaemonEvent {
-    ApprovalRequested { approval: PendingApprovalView },
-    ApprovalResolved { request_id: String, outcome: String },
-    InboxUpdated { pending_count: usize },
-    VaultStateChanged { unlocked: bool },
+    ApprovalRequested {
+        approval: PendingApprovalView,
+    },
+    ApprovalResolved {
+        request_id: String,
+        outcome: String,
+    },
+    VaultUnlockRequired {
+        harness: String,
+        item_id: String,
+        reason: String,
+    },
+    InboxUpdated {
+        pending_count: usize,
+    },
+    VaultStateChanged {
+        unlocked: bool,
+    },
+    ContextChanged,
 }
 
 #[derive(Clone)]
@@ -53,8 +71,11 @@ pub struct AppState {
     pub home_dir: PathBuf,
     pub pcontext_bin: String,
     pub vault: Arc<Mutex<Option<VaultStore>>>,
+    pub last_vault_activity: Arc<Mutex<Instant>>,
     pub pending_approvals: Arc<AsyncMutex<HashMap<String, PendingApprovalEntry>>>,
     pub events_tx: broadcast::Sender<DaemonEvent>,
+    admin_token: Arc<String>,
+    listen_port: Arc<AtomicU16>,
 }
 
 impl AppState {
@@ -62,13 +83,50 @@ impl AppState {
         let (events_tx, _) = broadcast::channel(128);
         // Attempt auto-unlock (keychain or $PCONTEXT_VAULT_PASSPHRASE) without failing startup if locked.
         let initial_vault = VaultStore::unlock_auto(&store, None).ok();
+        let default_port = store.load_config().map(|c| c.daemon_port).unwrap_or(4720);
+
         Self {
             store,
             home_dir,
             pcontext_bin,
             vault: Arc::new(Mutex::new(initial_vault)),
+            last_vault_activity: Arc::new(Mutex::new(Instant::now())),
             pending_approvals: Arc::new(AsyncMutex::new(HashMap::new())),
             events_tx,
+            admin_token: Arc::new(generate_session_token()),
+            listen_port: Arc::new(AtomicU16::new(default_port)),
+        }
+    }
+
+    pub fn set_listen_port(&self, port: u16) {
+        self.listen_port.store(port, Ordering::Relaxed);
+    }
+
+    pub fn listen_port(&self) -> u16 {
+        self.listen_port.load(Ordering::Relaxed)
+    }
+
+    pub fn admin_token(&self) -> &str {
+        self.admin_token.as_str()
+    }
+
+    /// Constant-time comparison against the per-boot cryptographic admin session token.
+    pub fn verify_admin_token(&self, candidate: &str) -> bool {
+        let a = self.admin_token.as_bytes();
+        let b = candidate.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
+    pub fn touch_vault_activity(&self) {
+        if let Ok(mut guard) = self.last_vault_activity.lock() {
+            *guard = Instant::now();
         }
     }
 
@@ -79,4 +137,15 @@ impl AppState {
     pub fn emit(&self, ev: DaemonEvent) {
         let _ = self.events_tx.send(ev);
     }
+}
+
+fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }

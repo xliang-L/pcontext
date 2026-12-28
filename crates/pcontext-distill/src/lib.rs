@@ -5,7 +5,7 @@ pub mod harvest;
 pub mod pipeline;
 
 pub use error::{DistillError, Result};
-pub use extractor::{classify_scenes, extract_heuristic, LlmDistillConfig};
+pub use extractor::{classify_scenes, extract_heuristic, test_llm_connection, LlmDistillConfig};
 pub use harvest::{harvest_adapter_sessions, HarvestedSession, SessionTurn};
 pub use pipeline::{run_sync, SyncOptions, SyncReport};
 

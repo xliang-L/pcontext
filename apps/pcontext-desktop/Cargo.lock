@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-adapters"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "dirs 5.0.1",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2547,6 +2547,7 @@ dependencies = [
  "pcontext-core",
  "pcontext-distill",
  "pcontext-vault",
+ "rand 0.8.8",
  "rust-embed",
  "serde",
  "serde_json",
@@ -2558,7 +2559,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "dirs 5.0.1",
@@ -2573,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-distill"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "glob",
@@ -2590,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-vault"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",

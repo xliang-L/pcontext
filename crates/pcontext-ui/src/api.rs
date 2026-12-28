@@ -11,6 +11,8 @@ pub struct OverviewCounts {
     pub pending_inbox: usize,
     pub bindings: usize,
     pub vault_items: usize,
+    #[serde(default)]
+    pub out_of_sync: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -22,16 +24,85 @@ pub struct HarnessDto {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectionConfigDto {
+    #[serde(default = "default_max_tokens")]
+    pub max_static_tokens: usize,
+}
+
+fn default_max_tokens() -> usize {
+    2400
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VaultPolicyDto {
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub allowed_scenes: Vec<String>,
+    #[serde(default = "default_ttl")]
+    pub ephemeral_ttl_seconds: u64,
+}
+
+fn default_ttl() -> u64 {
+    60
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BindingDto {
     pub harness: String,
     pub scenes: Vec<String>,
+    #[serde(default = "default_write_policy")]
+    pub write_policy: String,
+    #[serde(default)]
+    pub projection: ProjectionConfigDto,
+    #[serde(default)]
     pub vault: VaultPolicyDto,
 }
 
+fn default_write_policy() -> String {
+    "propose".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
-pub struct VaultPolicyDto {
-    pub policy: String,
+pub struct AdapterInstructionsDto {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdapterSkillsDto {
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdapterMcpDto {
+    pub path: String,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub key_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdapterHarvestDto {
+    #[serde(default)]
+    pub globs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AdapterSpecDto {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub detect_paths: Vec<String>,
+    #[serde(default)]
+    pub instructions: Option<AdapterInstructionsDto>,
+    #[serde(default)]
+    pub skills: Option<AdapterSkillsDto>,
+    #[serde(default)]
+    pub mcp: Option<AdapterMcpDto>,
+    #[serde(default)]
+    pub harvest: Option<AdapterHarvestDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,8 +126,26 @@ pub struct InboxCandidateDto {
     pub scenes: Vec<String>,
     pub priority: String,
     pub proposed_by: String,
+    #[serde(default = "default_pending")]
+    pub status: String,
     #[serde(default)]
     pub skill_name: Option<String>,
+    #[serde(default)]
+    pub is_vault_hint: bool,
+}
+
+fn default_pending() -> String {
+    "pending".to_string()
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SceneDefaultsDto {
+    #[serde(default = "default_deny")]
+    pub vault_access: String,
+}
+
+fn default_deny() -> String {
+    "deny".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +155,8 @@ pub struct SceneDto {
     pub description: String,
     pub inherits: Vec<String>,
     pub token_budget: usize,
+    #[serde(default)]
+    pub defaults: SceneDefaultsDto,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -75,7 +166,13 @@ pub struct ContextItemDto {
     pub title: String,
     pub scenes: Vec<String>,
     pub priority: String,
+    #[serde(default = "default_active")]
+    pub status: String,
     pub body: String,
+}
+
+fn default_active() -> String {
+    "active".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -158,6 +255,8 @@ pub struct TokenBudgetDto {
     pub max: usize,
     pub included_items: usize,
     pub omitted_items: usize,
+    #[serde(default)]
+    pub out_of_sync: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -230,6 +329,22 @@ pub struct RouteCheckResultDto {
     pub token_budget: TokenBudgetDto,
     pub matched_items: Vec<SearchHitDto>,
     pub mounted_skills: Vec<RouteSkillDto>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SyncReportDto {
+    #[serde(default)]
+    pub sessions_scanned: usize,
+    #[serde(default)]
+    pub secrets_scrubbed: usize,
+    #[serde(default)]
+    pub candidates_queued: usize,
+    #[serde(default)]
+    pub used_llm: bool,
+    #[serde(default)]
+    pub llm_configured: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

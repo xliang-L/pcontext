@@ -128,3 +128,104 @@ pub fn dsh_spec() -> AdapterSpec {
         }),
     }
 }
+
+/// One-click declarative adapter presets for popular AI coding harnesses beyond Tier-1 built-ins.
+pub fn harness_templates() -> Vec<AdapterSpec> {
+    vec![
+        AdapterSpec {
+            id: "cursor".to_string(),
+            display_name: "Cursor".to_string(),
+            detect_paths: vec!["~/.cursor".to_string()],
+            instructions: Some(InstructionsSpec {
+                path: "~/.cursor/AGENTS.md".to_string(),
+                mode: InstructionMode::ManagedFence,
+            }),
+            skills: Some(SkillsSpec {
+                dir: "~/.cursor/skills".to_string(),
+            }),
+            mcp: Some(McpConfigSpec {
+                path: "~/.cursor/mcp.json".to_string(),
+                format: ConfigFormat::Json,
+                key_path: "mcpServers.pcontext".to_string(),
+                include_transport_field: false,
+            }),
+            harvest: None,
+        },
+        AdapterSpec {
+            id: "windsurf".to_string(),
+            display_name: "Windsurf".to_string(),
+            detect_paths: vec!["~/.codeium/windsurf".to_string()],
+            instructions: Some(InstructionsSpec {
+                path: "~/.codeium/windsurf/memories/global_rules.md".to_string(),
+                mode: InstructionMode::ManagedFence,
+            }),
+            skills: Some(SkillsSpec {
+                dir: "~/.codeium/windsurf/skills".to_string(),
+            }),
+            mcp: Some(McpConfigSpec {
+                path: "~/.codeium/windsurf/mcp_config.json".to_string(),
+                format: ConfigFormat::Json,
+                key_path: "mcpServers.pcontext".to_string(),
+                include_transport_field: false,
+            }),
+            harvest: None,
+        },
+        AdapterSpec {
+            id: "opencode".to_string(),
+            display_name: "OpenCode".to_string(),
+            detect_paths: vec!["~/.config/opencode".to_string()],
+            instructions: Some(InstructionsSpec {
+                path: "~/.config/opencode/AGENTS.md".to_string(),
+                mode: InstructionMode::ManagedFence,
+            }),
+            skills: Some(SkillsSpec {
+                dir: "~/.config/opencode/skills".to_string(),
+            }),
+            mcp: Some(McpConfigSpec {
+                path: "~/.config/opencode/opencode.json".to_string(),
+                format: ConfigFormat::Json,
+                key_path: "mcp.pcontext".to_string(),
+                include_transport_field: false,
+            }),
+            harvest: None,
+        },
+        AdapterSpec {
+            id: "cline".to_string(),
+            display_name: "Cline".to_string(),
+            detect_paths: vec!["~/.cline".to_string()],
+            instructions: Some(InstructionsSpec {
+                path: "~/.cline/AGENTS.md".to_string(),
+                mode: InstructionMode::ManagedFence,
+            }),
+            skills: Some(SkillsSpec {
+                dir: "~/.cline/skills".to_string(),
+            }),
+            mcp: Some(McpConfigSpec {
+                path: "~/.cline/mcp_settings.json".to_string(),
+                format: ConfigFormat::Json,
+                key_path: "mcpServers.pcontext".to_string(),
+                include_transport_field: false,
+            }),
+            harvest: None,
+        },
+        AdapterSpec {
+            id: "copilot".to_string(),
+            display_name: "GitHub Copilot".to_string(),
+            detect_paths: vec!["~/.copilot".to_string()],
+            instructions: Some(InstructionsSpec {
+                path: "~/.copilot/copilot-instructions.md".to_string(),
+                mode: InstructionMode::ManagedFence,
+            }),
+            skills: Some(SkillsSpec {
+                dir: "~/.copilot/skills".to_string(),
+            }),
+            mcp: Some(McpConfigSpec {
+                path: "~/.copilot/mcp-config.json".to_string(),
+                format: ConfigFormat::Json,
+                key_path: "mcpServers.pcontext".to_string(),
+                include_transport_field: false,
+            }),
+            harvest: None,
+        },
+    ]
+}

@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use walkdir::WalkDir;
 
 use crate::error::Result;
 use crate::model::{ContextKind, ItemStatus};
@@ -40,6 +42,10 @@ impl SearchIndex {
                 title,
                 body,
                 tokenize = 'unicode61'
+            );
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                val TEXT NOT NULL
             );
             ",
         )?;
@@ -79,8 +85,31 @@ impl SearchIndex {
                 count += 1;
             }
         }
+        tx.execute(
+            "INSERT INTO index_meta (key, val) VALUES ('fingerprint', ?1)
+             ON CONFLICT(key) DO UPDATE SET val = excluded.val",
+            params![compute_items_dir_fingerprint(store)],
+        )?;
         tx.commit()?;
         Ok(count)
+    }
+
+    /// Rebuild FTS5 index only when on-disk L1/L2 markdown files changed (cheap stat fingerprint).
+    pub fn sync_if_stale(&mut self, store: &PContextStore) -> Result<bool> {
+        let current = compute_items_dir_fingerprint(store);
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT val FROM index_meta WHERE key = 'fingerprint'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if stored.as_deref() == Some(current.as_str()) {
+            return Ok(false);
+        }
+        self.rebuild(store)?;
+        Ok(true)
     }
 
     /// Search active items strictly scoped to `allowed_scenes`.
@@ -216,4 +245,42 @@ fn build_fts_query(raw: &str) -> String {
         .map(|t| format!("\"{}\"*", t.replace('"', "")))
         .collect();
     tokens.join(" OR ")
+}
+
+fn compute_items_dir_fingerprint(store: &PContextStore) -> String {
+    let mut entries = Vec::new();
+    for dir in [store.memories_dir(), store.methodologies_dir()] {
+        if !dir.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(dir)
+            .min_depth(1)
+            .max_depth(2)
+            .into_iter()
+            .flatten()
+        {
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
+                let meta = std::fs::metadata(path).ok();
+                let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                let mtime_nanos = meta
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                entries.push(format!("{}|{}|{}", path.display(), len, mtime_nanos));
+            }
+        }
+    }
+    entries.sort();
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for e in entries {
+        for b in e.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
 }
