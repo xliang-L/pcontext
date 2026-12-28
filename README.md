@@ -8,6 +8,7 @@
     <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
     <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
     <a href="docs/media/connected-tools-zh.mp4">39s tool demo</a> &nbsp;·&nbsp;
+    <a href="#personal-memories">Personal memories</a> &nbsp;·&nbsp;
     <a href="#tools-and-permissions">53 profiles</a> &nbsp;·&nbsp;
     <a href="docs/GUIDE.md">User guide</a>
   </p>
@@ -61,6 +62,23 @@ Here is what a local Qwen3 4B model returned. [Watch the local model walkthrough
 [Try a connected tool](docs/GUIDE.md#use-an-installed-cli) · [Choose a local model or compatible API](docs/GUIDE.md#distill-with-a-model)
 
 Your tool’s model service receives the selected material and may count it against your quota. Scheduled scans start disabled.
+
+## Personal memories
+
+> In April 2025, Lin and I watched the sunrise in Dali. I hope to visit Switzerland next year. Start future reports with the conclusion.
+
+Keep **the sunrise in Dali** on your timeline. Switzerland is a plan and the report format is a work preference. A model proposes past experiences and checks them against your words. Review each quote, add photos and save what matters. Browse by place or year and turn selected memories into a recap with links to the originals.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/memories-en-dark.png">
+  <img src="docs/media/memories-en.png" width="100%" alt="A personal timeline with dated experiences, places, companions, photos and access settings.">
+</picture>
+
+Run `./target/release/pcontext demo --memories` or open **PContext 个人记忆体验.command** on macOS. Browsing the examples is offline. Only a confirmed send uses your selected model client.
+
+Open **Personal vault** and switch tools to preview the instructions each receives. The directory includes permitted categories, counts and usage directions. You choose the text to release for each Agent request. Photos and original quotes stay private.
+
+[Watch the local model demo in Chinese](docs/media/personal-memories-zh.mp4) · [Record and extract](docs/GUIDE.md#personal-memories) · [Approve each request](docs/GUIDE.md#what-a-tool-can-see)
 
 ## When a similar task comes up
 

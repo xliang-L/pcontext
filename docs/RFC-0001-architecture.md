@@ -1,6 +1,8 @@
 # RFC-0001: PContext System Architecture
 
 > Historical design proposal. Some feature descriptions and security assumptions are aspirational. See the [current guide](GUIDE.md), [adapter contracts](HARNESS-ADAPTERS.md) and [verification guide](TESTING.md) for the release candidate.
+>
+> **Current behavior differs from the original vault proposal below.** [Personal memories](GUIDE.md#personal-memories) are encrypted separately from working preferences. [Managed instructions and MCP initialization](GUIDE.md#what-a-tool-can-see) contain an authorized category summary, counts and usage directions. Item IDs, names, values, photos, quotes and personal stories stay out of that directory. Requesting a memory requires a live owner decision.
 
 - **Status**: Draft / Accepted for V0.1 Implementation
 - **Author**: xliang-L

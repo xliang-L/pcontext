@@ -27,17 +27,19 @@ python3 tests/cli/smoke.py target/release/pcontext
 python3 tests/cli/harnesses.py target/release/pcontext
 python3 tests/cli/learning.py target/release/pcontext
 python3 tests/cli/connected.py target/release/pcontext
+python3 tests/cli/moments.py target/release/pcontext
 npm ci --prefix tests/ui --ignore-scripts --no-audit --no-fund
 PCONTEXT_TEST_BIN="$PWD/target/release/pcontext" node tests/ui/smoke.mjs
 ```
 
-The default Chrome path is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. On Linux set `CHROME_BIN` to your browser’s absolute path. Use `PCONTEXT_TEST_OUTPUT` to redirect the screenshots and JSON log from `tests/ui/artifacts/`. Use `PCONTEXT_TEST_CASE=empty`, `experienced`, `model`, `demo`, `transfer`, `catalog`, `learning`, `connected` or `toolDemo` to run one profile. When testing the ZIP, point `PCONTEXT_DEMO_LAUNCHER` at the extracted `PContext 体验.command`, `PCONTEXT_TOOLS_LAUNCHER` at `PContext 工具提炼体验.command` and `PCONTEXT_TEST_BIN` at their sibling CLI.
+The default Chrome path is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. On Linux set `CHROME_BIN` to your browser’s absolute path. Use `PCONTEXT_TEST_OUTPUT` to redirect the screenshots and JSON log from `tests/ui/artifacts/`. Use `PCONTEXT_TEST_CASE=empty`, `experienced`, `model`, `demo`, `transfer`, `catalog`, `learning`, `connected`, `toolDemo`, `memories` or `memoryDemo` to run one profile. When testing the ZIP, point `PCONTEXT_DEMO_LAUNCHER` at the extracted `PContext 体验.command`, `PCONTEXT_TOOLS_LAUNCHER` at `PContext 工具提炼体验.command`, `PCONTEXT_MEMORIES_LAUNCHER` at `PContext 个人记忆体验.command` and `PCONTEXT_TEST_BIN` at their sibling CLI.
 
 - The catalog suite mounts every adapter in one disposable home, checks the 20 CC Switch application IDs, tests every configured stdio binding and detaches all clients. It seeds both TRAE editor files. This tests PContext and its output, independently of the host applications.
 - The CLI suite creates a temporary home, runs real child processes and drives a pseudoterminal to check hidden input. It verifies the original instruction bytes after detach, scene scope, project isolation, skill recovery, review decisions, encrypted export and restore.
 - Chrome tests the embedded release assets, sign-in, setup, file history, error recovery, keyboard controls, responsive layouts, skills, vault reminders and backup. Intentional invalid sign-ins and stale writes return 401 and 409. The model fixture runs a one-use HTTP service on loopback. It checks consent, source selection, exact quotes, per-suggestion selection, private saves, 503 failure and retry without using the OS keychain. The transfer fixture exercises a second temporary home, wrong passphrase, non-overwrite restore, activation and post-import search and vault unlock.
 - The connected suite uses local executable fixtures to test all three CLI protocols, scene restrictions, stop during verification, reload during extraction or review, stale connections, cross-tool consent, project assignment and safe retries. It never calls a paid service. To test the real client separately, create a disposable connection and use the [single-passage guide](GUIDE.md#use-an-installed-cli) with synthetic data. A passing fixture does not confirm a live account.
 - `toolDemo` runs `demo --with-tools` with local client fixtures, checks that the inbox is initially empty, approves a rule, verifies all three disposable instruction files and ends a trial during extraction to verify child cleanup.
+- `memories` starts with an empty vault. It exercises a two-photo edit, an explicit message selection, a native protocol fixture, evidence, a recap, actual instruction files, a live stdio MCP approval and lock/unlock. `memoryDemo` visits a disposable timeline, place and year filters, keyboard album navigation, pending examples and per-tool directory preview. The CLI suite checks private defaults, scope, revocation, stale records, locks during native and API calls, independent image copies and an encrypted backup round trip.
 - The demo suite checks that sample changes reach both synthetic tools while the regular profile stays untouched. Credentials, external model settings and backup requests are rejected in demo mode. Confirming exit removes only the temporary sample tree.
 
 To test the install path without replacing a normal CLI, run `PCONTEXT_INSTALL_ROOT="$(mktemp -d)" ./scripts/build.sh --install`. This affects only the destination of the PContext binary. Trunk and the WASM Rust target are installed in the usual toolchain if absent.
@@ -69,6 +71,16 @@ python3 tests/cli/learning_quality.py target/release/pcontext \
 ```
 
 This probe separates thirteen extraction cases from four related and five unrelated retrieval queries, an identically named second repository and three command sequences. The test for a replacement command is intentionally strict. It flags even a deprecated command in the resulting body. Inspect the returned text and source quotes. These examples were used during development.
+
+### Personal memory model checks
+
+```bash
+python3 tests/cli/moments_quality.py target/release/pcontext \
+  --endpoint http://127.0.0.1:8080/v1 --model default_model \
+  --output /tmp/pcontext-memory-results.json
+```
+
+The sixteen fictional cases check location, number of events, source quotes and selected details such as a first milestone. Three additional work-inbox previews replay the same inputs to check whether working instructions retain unrelated private details. The recap check follows the references back to the saved entries. The probe sends no photos and does not use existing conversations or API credentials. Inspect disagreements, themes and prose yourself. A second pass by the same model can still miss or misread an event.
 
 ### Optional larger-library check
 

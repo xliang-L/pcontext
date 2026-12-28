@@ -8,6 +8,7 @@
     <a href="README.md">English</a> &nbsp;·&nbsp;
     <a href="#快速试用">快速试用</a> &nbsp;·&nbsp;
     <a href="docs/media/connected-tools-zh.mp4">39 秒工具实录</a> &nbsp;·&nbsp;
+    <a href="#个人记忆">个人记忆</a> &nbsp;·&nbsp;
     <a href="#工具与权限">工具目录</a> &nbsp;·&nbsp;
     <a href="docs/GUIDE.zh-CN.md">使用指南</a>
   </p>
@@ -19,7 +20,7 @@
 
 你在 Claude Code 里纠正过一次发版流程。下周换到 Codex，怎样让它也记得 **先验证备份，再请同事复核**？
 
-PContext 把你确认过的偏好、规则和技能存进本地资料库。给两个工具挂载同一个研发场景，发版要求就能一起更新。每次修正都能留下来，逐渐形成你自己的 **Context 壁垒**。
+PContext 把你确认的偏好、规则和技能保存在本地。给两个工具挂载同一个研发场景，发版要求就能一起更新。去过的地方、拍过的照片和人生节点则留在加密的个人记忆里。你决定什么可以共享，逐渐积累自己的 **Context 壁垒**。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/console-zh-dark.png">
@@ -61,6 +62,23 @@ PContext 把你确认过的偏好、规则和技能存进本地资料库。给�
 [用已挂载的工具试一段话](docs/GUIDE.zh-CN.md#用已有的命令行工具提炼) · [改用本地模型或兼容 API](docs/GUIDE.zh-CN.md#用大模型提炼)
 
 工具的模型服务会收到所选材料，可能消耗额度。定时提炼默认关闭。
+
+## 个人记忆
+
+> 2025 年 4 月，我和小林在大理看了日出。明年我想去瑞士。以后汇报先写结论。
+
+个人记忆要留下的是**那次大理日出**。瑞士是计划，汇报格式属于工作偏好。模型提炼经历、核对原话，你再决定是否配图和保存。按地点或年份找回往事，勾选几条就能生成带出处的回顾。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/memories-zh-dark.png">
+  <img src="docs/media/memories-zh-light.png" width="100%" alt="个人记忆时间线，按年排列的经历、地点、同行人和照片，右侧可查看授权状态。">
+</picture>
+
+**直接试用** `./target/release/pcontext demo --memories`，或双击 **PContext 个人记忆体验.command**。浏览示例不调用模型，确认发送后才使用所选客户端。
+
+打开「个人保险库」，切换工具预览它收到的指令。常驻目录只列授权类别、数量和用法。即使 Agent 可以申请个人记忆，仍须由你勾选本次可发的文字。照片和原话不会随记忆申请交付。
+
+[看本机模型实录](docs/media/personal-memories-zh.mp4) · [记录与提炼](docs/GUIDE.zh-CN.md#个人记忆) · [逐次授权](docs/GUIDE.zh-CN.md#工具能看到什么)
 
 ## 下次做同类任务时
 

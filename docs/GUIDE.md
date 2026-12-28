@@ -194,9 +194,48 @@ pcontext attach claude-code --scenes coding --recall false
 
 The last command removes the managed handlers while keeping the tool attached. Run `pcontext detach claude-code` to disconnect it. Other handlers are preserved.
 
+## Personal memories
+
+“I learned to make dumplings with my grandmother in Yangzhou” belongs in a private timeline. “Give ingredient quantities in grams” can become a reusable instruction in the review inbox. The two have separate search, review and save flows.
+
+**Take a tour.** Open **PContext 个人记忆体验.command** in the extracted macOS folder or run `pcontext demo --memories`. The disposable profile has five fictional experiences, four places, three AI-generated photos and one pending example. Open **Places → 上海**, select a year, browse the album with the arrow keys and open the related memory. Inspect a suggestion under **Review**. Switch tools in **Personal vault** to see how each permission level changes the directory.
+
+The trial uses temporary scenes and instruction files. It does not import your profile or sessions. Confirming a send uses the selected client's real account and may consume quota. Use only fictional material in the trial. Choose **End demo** and confirm to remove the temporary profile.
+
+For a running local model, choose a keyless loopback endpoint for this trial. Use the server’s actual model name and address. This mode does not load API keys or invoke other model clients.
+
+```bash
+pcontext demo --memories --local-model default_model --local-endpoint http://127.0.0.1:8080/v1
+```
+
+### Record, extract and revisit
+
+1. **Record an experience.** In your regular profile, open **Personal memories** and create or unlock the vault. Choose **New memory**. Add a place, companions, a story and tags. A year or month is enough if the day is unknown. You can leave the date blank. The default is **Only me**.
+2. **Add photos.** Attach up to eight JPEG, PNG or WebP photos per memory, 12 MiB per photo and 24 MiB of new photos per save. A copy from the vault is independent of the source. A valid original EXIF capture date is an optional suggestion. PContext does not scan photo libraries, infer locations or send pictures to a model. Originals can contain camera metadata including location. Thumbnails omit it.
+3. **Extract experiences.** Paste a passage or open **Choose messages from a connected tool**. Read a supported, enabled source locally, up to eight recent sessions and up to 24 eligible user messages per session. This leaves the ordinary sync cursor unchanged. Select messages, replace the input and edit before sending. Keep credentials out.
+4. **Review the recipient and text.** Choose a connected Codex, Claude Code or Antigravity client, or configure a compatible model API. A passage is limited to 24,000 bytes. A model proposes up to six events and a second call checks them. Plans, secondhand stories, retractions and work instructions should be excluded. Models can miss or misinterpret facts. Compare the original quote, edit or add photos and save each suggestion individually. Manual entry works without a model. There is no keyword extraction fallback.
+5. **Create a recap.** Optionally filter by place or year. Select 1–20 saved experiences and check exactly which titles, dates, places, companions and stories will be sent. Split large sets to stay within the 24,000-byte structured input limit. The model names themes and picks source sentences. The app quotes one sentence per selected memory and links each numbered reference. Missing, duplicated, invalid or rejected references stop generation. Saved recaps are independent snapshots. Later edits and deletions of their sources leave their text unchanged.
+
+A recap requires a one-time confirmation even when the owner selects private entries. This leaves future Agent permissions unchanged. A client handling saved text must have a direct connection and requests enabled for every selected scene. Photos, tags, evidence quotes and record IDs stay out of the recap payload. The receiving client or provider may retain the submitted text.
+
+Personal extraction runs only on request. Unsaved previews expire after ten minutes, on a new successful generation or on lock. Locking closes the private views, stops a native extraction and prevents further verification. Use **Stop** to discard the current operation. Previously sent text cannot be recalled. **Ordinary session collection has a separate switch.** If enabled on the same source, it can still transmit filtered user messages from that session to its configured model. Disable ordinary collection for sensitive sources.
+
+### What a tool can see
+
+Open **Personal vault → What a tool can see**, select a tool and expand **Preview tool instructions**. PContext puts the permitted categories, counts, requestable counts and usage directions in managed instructions and MCP initialization. The directory omits labels, field values, locations, dates, stories, quotes and photographs. Each host controls how it loads instructions. Sync in **Workspace** after changes and restart the client if needed. Static instructions reflect the last sync and may be shortened for a small token budget. MCP checks current grants.
+
+| Agent task | Operation and boundary |
+| --- | --- |
+| Discover capabilities | `pcontext_scenes` returns current grants and category totals. Private, pending and out-of-scope records do not count. |
+| Use a general vault item | `pcontext_vault_list` returns permitted metadata only. `pcontext_vault_request` needs an item ID, reason and requested fields or attachment flag. Each release requires owner approval. |
+| Recall a life event | `pcontext_moments_request` supplies a directly connected scene, literal query such as “Dali” and reason. The owner can select up to three results for that request. It expires in 90 seconds. Only the selected titles, dates, places, companions and stories are returned. |
+| Propose an experience | `pcontext_moments_propose` supplies a scene, title and story. It requires proposal rights and permission to ask. The encrypted suggestion is private by default and awaits review before appearing on the timeline. |
+
+A personal memory can be private, counted only or available by request. To request text, the tool, the directly connected scene and the entry must all permit requests. Keep the regular console open and the vault unlocked. Denial, timeout, lock, editing a requested entry or revoking access prevents release. Queries match titles, dates, places, people, tags and stories locally. Keep any returned private facts out of persistent instructions.
+
 ## Privacy and the vault
 
-- The default home is `~/.pcontext`. Memories, rules, skills, candidates and projected instructions are ordinary local files. Vault fields and attachments are encrypted. Labels, field names, scenes and local audit details can be stored as plaintext metadata. Keep secrets out of names.
+- The default home is `~/.pcontext`. Work preferences, rules, skills, ordinary candidates and projected instructions are local plaintext. Personal memory titles, dates, places, people, stories, tags, evidence, originals and thumbnails are encrypted. Record IDs, revisions, scenes, grants and review status are local metadata. Vault fields and attachments are encrypted. Labels, field names, scenes and local audit details can be stored as plaintext metadata. Keep secrets out of names.
 - Models and background scans are disabled by default. When enabled, the provider receives user messages and scene descriptions. Local filtering can miss private data. Remote APIs may charge for requests. Store a key using the OS credential service or name an environment variable. Set the scheduled scan interval to zero to turn it off.
 - **Vault → Add item** handles passwords, images and PDFs, personal preferences and custom fields. The UI accepts PNG, JPEG, WebP and PDF attachments up to 16 MiB each. New items are private by default. Legacy identity records remain readable. Labels, field names, scene names and legacy filenames may be visible to tools allowed to list the catalog.
 - Set a scene limit in **Context & Skills**, choose direct scenes and vault grants in **Workspace → Configure**, and set each item's policy. All three limits apply to each access path. If an item belongs to multiple scenes, any authorized direct path may grant access. Check the tool list on the item. Inherited scenes never grant vault access. Catalog-only tools cannot read fields. An approved request is checked again before data is delivered.
@@ -205,6 +244,8 @@ The last command removes the managed handlers while keeping the tool attached. R
 - The console binds to loopback. Reserve `daemon --show-token` for trusted local integrations. Programs running under your OS account can launch the console and read local files. Treat those programs as trusted. Local audit history is editable by the account owner.
 
 ## Backup and migration
+
+Select **Include the vault, personal memories and photos** to move them. Verify the separate memory and photo counts. The memory total includes pending suggestions and saved recaps.
 
 1. On the old computer, unlock the vault if you want to include it, then open **Transfer**. Set a separate passphrase of at least eight characters. Choose **Create transfer file**. PContext verifies the result and shows the path, usually in Downloads.
 2. Copy the `.pctx.enc` file to the new machine. Keep the passphrase separate. Choose **Import from old computer** or **Transfer → New computer · Import**, select the file, enter the passphrase and inspect the counts.
