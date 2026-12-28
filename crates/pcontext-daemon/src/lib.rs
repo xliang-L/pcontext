@@ -1,8 +1,10 @@
 pub mod agent_files_api;
+mod distill_preview;
 pub mod launch;
 mod migration;
 pub mod routes;
 pub mod state;
+mod transfer;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -34,6 +36,8 @@ pub fn spawn_auto_sync_loop(state: AppState) {
             let interval = state
                 .store
                 .load_config()
+                .ok()
+                .filter(|c| c.distill.enabled)
                 .map(|c| c.distill.auto_sync_interval_minutes)
                 .unwrap_or(0);
             if interval == 0 {

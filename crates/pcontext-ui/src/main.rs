@@ -1,6 +1,7 @@
 mod agent_files_view;
 mod backup_view;
-use backup_view::BackupView;
+mod transfer_view;
+use transfer_view::TransferView;
 mod api;
 mod assets_view;
 mod i18n;
@@ -33,6 +34,7 @@ enum Tab {
     Assets,
     AgentFiles,
     Vault,
+    Transfer,
     Settings,
 }
 
@@ -43,7 +45,7 @@ struct HarnessDraft {
     vault_policy: String,
     max_tokens: usize,
     write_policy: String,
-    allowed_scenes_csv: String,
+    allowed_scenes: Vec<String>,
     ephemeral_ttl_seconds: u64,
 }
 
@@ -55,7 +57,7 @@ impl From<&BindingDto> for HarnessDraft {
             vault_policy: b.vault.policy.clone(),
             max_tokens: b.projection.max_static_tokens,
             write_policy: b.write_policy.clone(),
-            allowed_scenes_csv: b.vault.allowed_scenes.join(","),
+            allowed_scenes: b.vault.allowed_scenes.clone(),
             ephemeral_ttl_seconds: b.vault.ephemeral_ttl_seconds,
         }
     }
@@ -64,17 +66,12 @@ impl From<&BindingDto> for HarnessDraft {
 impl HarnessDraft {
     fn payload(&self) -> Value {
         let allowed: Vec<_> = self
-            .allowed_scenes_csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .allowed_scenes
+            .iter()
+            .filter(|s| self.scenes.contains(s))
             .collect();
-        let mut body = json!({"static_instructions":self.static_instructions,"scenes":self.scenes,"vault":self.vault_policy,"max_tokens":self.max_tokens,
-          "write_policy":self.write_policy,"ephemeral_ttl_seconds":self.ephemeral_ttl_seconds});
-        if !allowed.is_empty() {
-            body["allowed_scenes"] = json!(allowed);
-        }
-        body
+        json!({"static_instructions":self.static_instructions,"scenes":self.scenes,"vault":self.vault_policy,"max_tokens":self.max_tokens,
+          "write_policy":self.write_policy,"ephemeral_ttl_seconds":self.ephemeral_ttl_seconds,"allowed_scenes":allowed})
     }
 }
 
@@ -86,7 +83,7 @@ impl Default for HarnessDraft {
             vault_policy: "deny".into(),
             max_tokens: 2400,
             write_policy: "propose".into(),
-            allowed_scenes_csv: String::new(),
+            allowed_scenes: Vec::new(),
             ephemeral_ttl_seconds: 60,
         }
     }
@@ -114,7 +111,7 @@ fn harness_avatar_meta(id: &str) -> (&'static str, &'static str) {
 
 fn vault_policy_badge(policy: &str, lang: Lang) -> &'static str {
     match policy {
-        "ask-each-time" => lang.t("JIT 弹窗审批", "JIT Approval"),
+        "ask-each-time" => lang.t("每次需批准", "Ask each time"),
         "metadata-only" => lang.t("仅可见目录", "Metadata Only"),
         _ => lang.t("保险库隔离", "Vault Isolated"),
     }
@@ -142,6 +139,7 @@ fn App() -> impl IntoView {
         }
     });
 
+    let incoming_transfer = RwSignal::new(false);
     let (auth_checked, set_auth_checked) = signal(false);
     let (authenticated, set_authenticated) = signal(false);
     let (session_token_input, set_session_token_input) = signal(String::new());
@@ -599,6 +597,7 @@ fn App() -> impl IntoView {
             }
             Tab::AgentFiles => {}
             Tab::Vault => fetch_vault_and_audit(),
+            Tab::Transfer => fetch_overview(),
             Tab::Settings => fetch_settings(),
         }
     };
@@ -695,6 +694,7 @@ fn App() -> impl IntoView {
             }
             Tab::AgentFiles => fetch_scenes(),
             Tab::Vault => fetch_vault_and_audit(),
+            Tab::Transfer => fetch_overview(),
             Tab::Settings => fetch_settings(),
         }
     });
@@ -1066,10 +1066,20 @@ fn App() -> impl IntoView {
                         >
                             <span class="nav-btn-left">
                                 {icon_shield()}
-                                <span>{move || t("L0 保险库", "L0 Vault")}</span>
+                                <span>{move || t("个人保险库", "Vault")}</span>
                             </span>
                             <span class=move || if vault_unlocked.get() { "pill ok" } else { "pill" }>
                                 {move || if vault_unlocked.get() { t("已解锁", "Open") } else { t("锁定", "Locked") }}
+                            </span>
+                        </button>
+
+                        <button class=move||if active_tab.get()==Tab::Transfer{"nav-btn active regular-only"}else{"nav-btn regular-only"}
+                            on:click=move |_|{incoming_transfer.set(false);set_active_tab.set(Tab::Transfer)}>
+                            <span class="nav-btn-left">
+                                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M4 7h16m-4-4 4 4-4 4M20 17H4m4-4-4 4 4 4"/>
+                                </svg>
+                                {move||t("备份与换机","Transfer")}
                             </span>
                         </button>
 
@@ -1145,7 +1155,7 @@ fn App() -> impl IntoView {
                                 <Show when=move||matches!(active_tab.get(),Tab::Settings|Tab::Vault)>
                                     <div class="card">
                                         <h3>{move||t("仅在正式资料库中开放","Available in your regular profile")}</h3>
-                                        <p class="muted">{move||t("体验模式只使用示例文件和本地提炼，无法配置模型、保存凭据或操作真实目录。","This profile uses local examples and offline extraction. Credential storage, external models and real workspaces are disabled.")}</p>
+                                        <p class="muted">{move||t("体验模式使用预置的示例和待审建议。请在正式资料库试用模型提炼、保险库和换机。","The demo uses prepared examples. Try model distillation, the vault and migration in your own profile.")}</p>
                                         <button class="btn sm" on:click=move |_|set_active_tab.set(Tab::Inbox)>{move||t("试用收件箱","Try the inbox")}</button>
                                     </div>
                                 </Show>
@@ -1354,6 +1364,7 @@ fn App() -> impl IntoView {
                                                 set_rule_form.update(|v|*v = !*v); request_animation_frame(||ux::focus("quick-rule"));
                                             }>{icon_plus()}{move||t("写一条规则","Write a rule")}</button>
                                             <button class="btn ghost sm" on:click=move |_|{set_assets_subtab.set(AssetsSubTab::Skills);set_active_tab.set(Tab::Assets);}>{move||t("导入本机 Skills","Import skills")}</button>
+                                                <button class="btn ghost sm regular-only" on:click=move |_|{incoming_transfer.set(true);set_active_tab.set(Tab::Transfer);}>{move||t("从旧电脑迁入","Import from old computer")}</button>
                                         </div>
                                         </div>
                                         <button type="button" class="sample-rule" on:click=move |_|{
@@ -1439,7 +1450,8 @@ fn App() -> impl IntoView {
                                                     <div class="row-start" style="margin-bottom:8px;">
                                                         <span class="pill accent">{format!("Scenes: {}", res.resolved_scenes.join(" → "))}</span>
                                                         <span class="pill ok">{format!("{} / {} tok", res.token_budget.used, res.token_budget.max)}</span>
-                                                        <span class="pill">{format!("Vault: {}", res.vault_policy)}</span>
+                                                        <span class="pill">{vault_policy_badge(&res.vault_policy,lang.get())}</span>
+                                                        {res.vault_scope.into_iter().map(|(id,policy)|view!{<span class="pill">{id}" · "{vault_policy_badge(&policy,lang.get())}</span>}).collect_view()}
                                                     </div>
                                                     {res.draft.then(||view!{<p class="subtle">{move||t("按尚未应用的场景模拟，实际挂载未更改。","Simulated with the draft. No binding changed.")}</p>})}
                                                     {res.matched_items.is_empty().then(||view!{<p class="muted">{move||t("当前场景没有命中规则或记忆。试试更短的关键词。","No matching entries here. Try a shorter search term.")}</p>})}
@@ -1545,7 +1557,7 @@ fn App() -> impl IntoView {
                                                                 let bound = bindings.get().iter().find(|b| b.harness == hid_status).cloned();
                                                                 if let Some(b) = bound {
                                                                     let stale = binding_budgets.get().get(&hid_status).map(|bd| bd.out_of_sync).unwrap_or(false);
-                                                                    let vp = b.vault.policy.clone();
+                                                                    let vp = binding_budgets.with(|map|map.get(&b.harness).map(|entry|entry.vault_policy.clone()).unwrap_or_else(||"deny".into()));
                                                                     view! {
                                                                         <div class="row-start" style="gap:5px;">
                                                                             <span class="pill">{vault_policy_badge(&vp, lang.get())}</span>
@@ -1600,6 +1612,7 @@ fn App() -> impl IntoView {
                                                                                     if let Some(pos) = entry.scenes.iter().position(|x| x == &sid) {
                                                                                         if entry.scenes.len() > 1 {
                                                                                             entry.scenes.remove(pos);
+                                                                                entry.allowed_scenes.retain(|id|id!=&sid);
                                                                                         }
                                                                                     } else {
                                                                                         entry.scenes.push(sid);
@@ -1804,13 +1817,13 @@ fn App() -> impl IntoView {
                                         <h2 class="page-title">{move || t("提炼收件箱", "Review Inbox")}</h2>
                                         <div class="page-desc">
                                             {move || t(
-                                                "从最近有变化的会话里提取偏好和规则。你批准后才会写入知识库。",
+                                                "大模型提出建议，你对照原话决定是否长期保留。",
                                                 "Review suggested rules and preferences from recent sessions. Only approved entries enter your library."
                                             )}
                                         </div>
                                     </div>
                                 </div>
-                                <sync_panel::SyncPanel lang=lang sources=harvest_sources provider=distill_cfg
+                                <sync_panel::SyncPanel lang=lang sources=harvest_sources provider=distill_cfg demo=demo
                                     on_settings=Callback::new(move |_|set_active_tab.set(Tab::Settings))
                                     on_done=Callback::new(move |_|{fetch_inbox();fetch_overview();}) />
 
@@ -1865,8 +1878,8 @@ fn App() -> impl IntoView {
                                             <div class="empty-title">{move || t("收件箱已清空", "Inbox Zero")}</div>
                                             <div class="empty-sub">
                                                 {move || t(
-                                                    "选择会话来源，点击「离线采集」即可在本机查找可复用的规则。也可以在「指令文件」里导入已有内容。",
-                                                    "Click Sync Offline or Distill with LLM above to harvest reusable lessons from your recent AI sessions."
+                                                    "配置模型后先试一段文字，或从指定工具提炼。也可以在「指令文件」里导入自己的规则。",
+                                                    "Try a passage with a configured model or distill selected sessions. You can also import your own rules from Agent Files."
                                                 )}
                                             </div>
                                         </div>
@@ -1938,7 +1951,11 @@ fn App() -> impl IntoView {
                                                                     view!{<ReadMore text=c.body.clone() lang=lang/>}.into_any()
                                                                 }else{().into_any()}}
                                                                 <div class="subtle mono" style="margin-top:5px;">
-                                                                    {format!("[{}] · {}", c.scenes.join(", "), c.proposed_by)}
+                                                                    {format!("[{}] · {}{}", c.scenes.join(", "), c.proposed_by,c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
+                                                                </div>
+                                                                <div>{c.source_quote.clone().map(|quote|view!{
+                                                                    <details class="source-quote"><summary>{t("核对原话","View evidence")}</summary><blockquote>{quote}</blockquote></details>
+                                                                })}
                                                                 </div>
                                                             </div>
                                                         </div>
@@ -2175,6 +2192,7 @@ fn App() -> impl IntoView {
                                     vault_initialized=vault_initialized
                                     vault_unlocked=vault_unlocked
                                     auto_lock_minutes=vault_auto_lock_mins
+                                    scenes=scenes
                                     vault_items=vault_items
                                     audit_events=audit_events
                                     unlock_mode=unlock_mode
@@ -2243,6 +2261,14 @@ fn App() -> impl IntoView {
                                                     c.api_key_env = String::new();
                                                 });
                                             }>"Ollama"</button>
+                                            <button class="chip" on:click=move |_| {
+                                                set_settings_dirty.set(true);set_distill_cfg.update(|c| {
+                                                    c.enabled=true;
+                                                    c.base_url="http://127.0.0.1:8080/v1".into();
+                                                    c.model="default_model".into();
+                                                    c.api_key_env.clear();
+                                                });
+                                            }>"MLX"</button>
                                         </div>
                                     </div>
 
@@ -2385,7 +2411,13 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
                                 </div>
-                                <BackupView lang=lang initialized=vault_initialized unlocked=vault_unlocked/>
+                                <button class="btn secondary sm" on:click=move |_|{incoming_transfer.set(false);set_active_tab.set(Tab::Transfer)}>{move||t("备份与换机","Backup and migration")}</button>
+                            </Show>
+                            <Show when=move||active_tab.get()==Tab::Transfer && !demo.get()>
+                                <TransferView lang=lang initialized=vault_initialized unlocked=vault_unlocked incoming=incoming_transfer
+                                    on_vault=Callback::new(move |_|set_active_tab.set(Tab::Vault))
+                                    on_finish=Callback::new(move |_|refresh_active())
+                                    on_home=Callback::new(move |_|{set_assets_subtab.set(AssetsSubTab::Context);set_active_tab.set(Tab::Assets);})/>
                             </Show>
                         </main>
                     </div>
@@ -2409,7 +2441,7 @@ fn App() -> impl IntoView {
                         let h_wp = hid.clone();
                         let h_wp2 = hid.clone();
                         let h_as = hid.clone();
-                        let h_as2 = hid.clone();
+
                         let h_ttl = hid.clone();
                         let h_ttl2 = hid.clone();
                         let h_prev = hid.clone();
@@ -2445,7 +2477,7 @@ fn App() -> impl IntoView {
                                                                 set_harness_drafts.update(|m| {
                                                                     let e = m.entry(hk).or_default();
                                                                     if let Some(p) = e.scenes.iter().position(|x| x == &s) {
-                                                                        if e.scenes.len() > 1 { e.scenes.remove(p); }
+                                                                        if e.scenes.len() > 1 { e.scenes.remove(p); e.allowed_scenes.retain(|id|id!=&s); }
                                                                     } else {
                                                                         e.scenes.push(s);
                                                                     }
@@ -2467,12 +2499,16 @@ fn App() -> impl IntoView {
                                     })}
                                     <div class="form-grid-2">
                                         <div class="field-group">
-                                            <label class="field-label">{move || t("L0 保险库权限", "L0 Vault Policy")}</label>
+                                            <label class="field-label">{move || t("工具的保险库权限上限", "Tool vault limit")}</label>
                                             <select
                                                 disabled=!has_mcp prop:value=move || current_policy.get()
                                                 on:change=move |ev| {
                                                     let v = event_target_value(&ev);
-                                                    set_harness_drafts.update(|m| m.entry(h_vp2.clone()).or_default().vault_policy = v);
+                                                    set_harness_drafts.update(|m| {
+                                                        let draft=m.entry(h_vp2.clone()).or_default();
+                                                        if v=="deny"{draft.allowed_scenes.clear();}
+                                                        draft.vault_policy=v;
+                                                    });
                                                 }
                                             >
                                                 <option value="deny" selected=move||current_policy.get()=="deny">{move || t("禁止访问 · 完全隔离", "deny — Isolated")}</option>
@@ -2518,16 +2554,27 @@ fn App() -> impl IntoView {
                                     </div>
 
                                     <div class="field-group">
-                                        <label class="field-label">{move || t("Vault 限定访问场景（留空则跟随挂载场景）", "Vault Allowed Scenes (blank = mounted scenes)")}</label>
-                                        <input
-                                            type="text"
-                                            placeholder="life-admin"
-                                            prop:value=move || get_draft(&h_as).allowed_scenes_csv
-                                            on:input=move |ev| {
-                                                let v = event_target_value(&ev);
-                                                set_harness_drafts.update(|m| m.entry(h_as2.clone()).or_default().allowed_scenes_csv = v);
-                                            }
-                                        />
+                                        <label class="field-label">{move || t("允许访问保险库的场景", "Scenes allowed to access vault")}</label>
+                                        <div class="vault-scene-picker">
+                                        {move||{
+                                            let draft=get_draft(&h_as);
+                                            let hid=h_as.clone();
+                                            scenes.get().into_iter().filter(|s|draft.scenes.contains(&s.id)).map(|s|{
+                                                let id=s.id.clone();
+                                                let key=hid.clone();
+                                                let enabled=draft.vault_policy!="deny" && s.defaults.vault_access!="deny";
+                                                let selected=draft.allowed_scenes.contains(&id);
+                                                let access=if !enabled || !selected{"deny"}else if draft.vault_policy=="metadata-only"{"metadata-only"}else{&s.defaults.vault_access};
+                                                let text=vault_policy_badge(access,lang.get());
+                                                view!{<button class="chip" class:selected=selected disabled=!enabled && !selected aria-pressed=selected
+                                                    on:click=move |_|set_harness_drafts.update(|map|{
+                                                        let draft=map.entry(key.clone()).or_default();
+                                                        if draft.allowed_scenes.contains(&id){draft.allowed_scenes.retain(|x|x!=&id)}else{draft.allowed_scenes.push(id.clone());}
+                                                    })>{s.id}" · "{text}</button>}
+                                            }).collect_view()
+                                        }}
+                                        </div>
+                                        <p class="subtle">{move||t("未选中即隔离。场景上限可在「知识与技能 → 场景」中修改。普通技能可继承，保险库必须直接授权。","Unselected scenes stay isolated. Edit limits in Context & Skills → Scenes. Inherited skills never grant vault access.")}</p>
                                     </div>
 
                                     <div class="modal-footer">
@@ -2563,6 +2610,7 @@ fn App() -> impl IntoView {
                                 </div>
                                 <div class="row-start" style="margin-bottom:12px;">
                                     <span class="pill accent">{format!("{} · {}", t("场景","Scenes"),pv.resolved_scenes.join(" → "))}</span>
+                                    {pv.vault_scope.iter().map(|(id,policy)|view!{<span class="pill">{id.clone()}" · "{vault_policy_badge(policy,lang.get())}</span>}).collect_view()}
                                     <span class="pill ok">{format!("~{} tokens", pv.estimated_tokens)}</span>
                                     <span class="pill">{format!("{} {} · {} {}",t("直接写入","Inline"),pv.included_items,t("按需读取","On demand"),pv.omitted_items)}</span>
                                 </div>

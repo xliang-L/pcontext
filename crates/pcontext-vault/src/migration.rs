@@ -16,11 +16,18 @@ const FOLDERS: [&str; 5] = ["scenes", "memories", "methodologies", "skills", "in
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILES: usize = 50_000;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct MigrationReport {
     pub file_count: usize,
     pub data_bytes: u64,
     pub with_vault: bool,
+    pub scenes: usize,
+    pub memories: usize,
+    pub rules: usize,
+    pub skills: usize,
+    pub inbox: usize,
+    pub vault_items: usize,
+    pub attachments: usize,
 }
 
 fn invalid(msg: &str) -> VaultError {
@@ -89,17 +96,33 @@ pub fn export(
         file_count: 0,
         data_bytes: 0,
         with_vault: vault.is_some(),
+        ..Default::default()
     };
+    let _content = store.lock("content-write")?;
+    // Count actual library entries, not the number of auxiliary files in each skill.
+    report.scenes = store.list_scenes()?.len();
+    report.skills = store.list_skills()?.len();
+    report.inbox = store.list_inbox(false)?.len();
+    for item in store.list_context_items(None)? {
+        match item.kind {
+            pcontext_core::ContextKind::Memory => report.memories += 1,
+            pcontext_core::ContextKind::Methodology => report.rules += 1,
+        }
+    }
     let snapshot = tempfile::tempdir_in(store.runtime_dir())?;
     if let Some(vault) = vault {
+        let items = vault.list_metadata(None)?;
+        report.vault_items = items.len();
+        report.attachments = items.iter().filter(|v| v.has_blob).count();
         vault.portable_snapshot(&snapshot.path().join("vault"), passphrase)?;
     }
     let mut archive = tar::Builder::new(zstd::Encoder::new(Vec::new(), 3)?);
+    let library = store.library_root();
     for folder in FOLDERS.into_iter().chain(vault.map(|_| "vault")) {
         let root = if folder == "vault" {
             snapshot.path()
         } else {
-            store.root()
+            library.as_path()
         };
         let dir = root.join(folder);
         if dir.is_symlink() {
@@ -184,6 +207,7 @@ pub fn import(
         file_count: 0,
         data_bytes: 0,
         with_vault: false,
+        ..Default::default()
     };
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -225,13 +249,22 @@ pub fn import(
     }
     let ids: Vec<_> = store.list_scenes()?.into_iter().map(|s| s.id).collect();
     resolve_scenes(&store, &ids)?;
-    store.list_inbox(false)?;
-    store.list_context_items(None)?;
-    store.list_skills()?;
+    report.scenes = ids.len();
+    report.inbox = store.list_inbox(false)?.len();
+    for item in store.list_context_items(None)? {
+        match item.kind {
+            pcontext_core::ContextKind::Memory => report.memories += 1,
+            pcontext_core::ContextKind::Methodology => report.rules += 1,
+        }
+    }
+    report.skills = store.list_skills()?.len();
     if report.with_vault {
         let vault = VaultStore::unlock_with_passphrase(&store, passphrase)?;
         for item in vault.list_metadata(None)? {
+            report.vault_items += 1;
+            report.attachments += usize::from(item.has_blob);
             pcontext_core::validate_id(&item.id)?;
+            store.validate_scenes(&item.scenes)?;
             vault.reveal_secret(&item.id)?;
             if item.has_blob {
                 let _bytes = Zeroizing::new(vault.read_blob_bytes(&item.id)?.0);
@@ -244,5 +277,38 @@ pub fn import(
         }
         fs::rename(stage.path(), dest)?;
     }
+    Ok(report)
+}
+
+/// Restore a verified archive on a new machine without replacing a running
+/// daemon's configuration, live sockets or locks. Refuse to hide existing data.
+pub fn activate_on_empty(
+    store: &PContextStore,
+    source: &Path,
+    passphrase: &str,
+) -> Result<MigrationReport> {
+    let temp = tempfile::Builder::new()
+        .prefix(".pcontext-receive-")
+        .tempdir_in(store.root())?;
+    let staged = temp.path().join("verified");
+    let report = import(source, &staged, passphrase, false)?;
+    let ready = temp.path().join("library");
+    fs::create_dir(&ready)?;
+    for name in FOLDERS.into_iter().chain(["vault"]) {
+        fs::rename(staged.join(name), ready.join(name))?;
+    }
+    create_new(&ready.join(".pcontext-received"), b"1")?;
+    let _harvest = store.lock("harvest")?;
+    let _review = store.lock("review")?;
+    let _skills = store.lock("skills")?;
+    let _init = store.lock("vault-init")?;
+    let _vault = store.lock("vault-write")?;
+    let _scenes = store.lock("scenes")?;
+    let _bindings = store.lock("bindings")?;
+    let _content = store.lock("content-write")?;
+    if !store.can_activate_transfer()? {
+        return Err(invalid("当前资料库已有数据，请恢复到独立目录 / Existing data detected. Restore to a separate folder."));
+    }
+    fs::rename(ready, store.root().join("library"))?;
     Ok(report)
 }

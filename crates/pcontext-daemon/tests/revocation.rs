@@ -65,7 +65,34 @@ async fn policy_and_revocation_apply_to_pending_and_new_requests() {
             StatusCode::FORBIDDEN
         );
     }
-    for mode in ["revoke", "edit"] {
+    let mut life = store.get_scene("life-admin").unwrap();
+    let catalog = || client.get(format!("{base}/vault/items?binding=dsh"));
+    life.defaults.vault_access = VaultAccess::Deny;
+    store.save_scene(&life).unwrap();
+    assert_eq!(
+        catalog().send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request("secret").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    life.defaults.vault_access = VaultAccess::MetadataOnly;
+    store.save_scene(&life).unwrap();
+    let narrowed: Value = catalog().send().await.unwrap().json().await.unwrap();
+    assert_eq!(narrowed["items"].as_array().unwrap().len(), 2);
+    assert!(narrowed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|it| it["policy"] == "metadata-only"));
+    assert_eq!(
+        request("secret").send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    for mode in ["revoke", "edit", "scene", "allow-list"] {
+        life.defaults.vault_access = VaultAccess::AskEachTime;
+        store.save_scene(&life).unwrap();
         store.save_binding(&binding).unwrap();
         let task = tokio::spawn(request("secret").send());
         let id = tokio::time::timeout(Duration::from_secs(2), async {
@@ -80,6 +107,13 @@ async fn policy_and_revocation_apply_to_pending_and_new_requests() {
         .unwrap();
         if mode == "revoke" {
             store.delete_binding("dsh").unwrap();
+        } else if mode == "scene" {
+            life.defaults.vault_access = VaultAccess::MetadataOnly;
+            store.save_scene(&life).unwrap();
+        } else if mode == "allow-list" {
+            let mut revoked = binding.clone();
+            revoked.vault.allowed_scenes.clear();
+            store.save_binding(&revoked).unwrap();
         } else {
             app.vault
                 .lock()

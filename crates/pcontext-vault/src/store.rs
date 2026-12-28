@@ -771,6 +771,7 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> Result<VaultItemMeta> {
 
     let kind = match kind_raw.as_str() {
         "account" => VaultItemKind::Account,
+        "preference" => VaultItemKind::Preference,
         "identity" => VaultItemKind::Identity,
         "asset" => VaultItemKind::Asset,
         _ => VaultItemKind::Secret,

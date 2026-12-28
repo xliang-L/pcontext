@@ -5,11 +5,13 @@ pub mod harvest;
 pub mod pipeline;
 
 pub use error::{DistillError, Result};
-pub use extractor::{
-    classify_scenes, extract_heuristic, test_llm_connection, LlmDistillConfig, LLM_SERVICE,
-};
+pub use extractor::{distill_text, test_llm_connection, Extraction, LlmDistillConfig, LLM_SERVICE};
 pub use harvest::{harvest_adapter_sessions, HarvestedSession, SessionTurn};
 pub use pipeline::{run_sync, SyncOptions, SyncReport};
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 #[cfg(test)]
 mod tests {
@@ -82,7 +84,11 @@ mod tests {
         let registry =
             AdapterRegistry::load(&store, home.to_path_buf(), "pcontext".into()).unwrap();
 
+        assert!(run_sync(&store, &registry, home, &SyncOptions::default()).is_err());
+        assert!(store.list_inbox(false).unwrap().is_empty());
+        let (model, worker) = support::provider(4, support::echo);
         let opts = SyncOptions {
+            llm_config: Some(model),
             offline_only: true,
             ..Default::default()
         };
@@ -99,13 +105,17 @@ mod tests {
             assert!(!c.title.contains("ghp_1234567890"));
         }
 
-        // Verify scene classification placed Rust coding rule in `coding` and ID-card rule in `life-admin`
+        worker.join().unwrap();
+        assert_eq!(report1.llm_succeeded_sessions, 4);
+        assert_eq!(report1.skipped_sessions, 1);
         assert!(inbox
             .iter()
-            .any(|c| c.body.contains("Rust") && c.scenes.contains(&"coding".to_string())));
+            .all(|c| c.source_quote.as_deref() == Some(&c.body)
+                && c.source_model.as_deref() == Some("test-model")));
+        // A model result is authoritative even when a term suggests a different category.
         assert!(inbox
             .iter()
-            .any(|c| c.body.contains("身份证") && c.scenes.contains(&"life-admin".to_string())));
+            .any(|c| c.body.contains("身份证") && c.scenes == ["coding"]));
 
         // Second sync with unchanged files MUST skip all 5 sessions (incremental cursor!)
         let report2 = run_sync(&store, &registry, home, &opts).unwrap();

@@ -1,3 +1,4 @@
+mod support;
 use pcontext_distill::{test_llm_connection, LlmDistillConfig};
 use std::{
     io::{Read, Write},
@@ -82,7 +83,9 @@ fn later_turns_rescan_and_same_second_edits_are_seen_even_with_an_invalid_neighb
     write("甲", 100_000_000);
     fs::write(dir.join("bad.zst"), [0x28, 0xb5, 0x2f, 0xfd, 0x01]).unwrap();
     fs::write(dir.join("ignored.txt"), b"invalid text\n").unwrap();
+    let (model, worker) = support::provider(4, support::echo);
     let opts = SyncOptions {
+        llm_config: Some(model),
         offline_only: true,
         max_sessions_per_harness: 1,
         ..Default::default()
@@ -117,4 +120,80 @@ fn later_turns_rescan_and_same_second_edits_are_seen_even_with_an_invalid_neighb
         ),
         (1, 0, 2)
     );
+    worker.join().unwrap();
+}
+
+#[test]
+fn ungrounded_suggestions_and_transport_errors_do_not_consume_sessions() {
+    use pcontext_adapters::AdapterRegistry;
+    use pcontext_core::PContextStore;
+    use pcontext_distill::{run_sync, SyncOptions};
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(home.path().join("hub"));
+    store.init().unwrap();
+    let reg = AdapterRegistry::load(&store, home.path().into(), "pcontext".into()).unwrap();
+    let dir = home.path().join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let message = "以后每次提交都要补充测试。";
+    let mut turns = vec![
+        json!({"role":"user","content":message}),
+        json!({"role":"assistant","content":"以后每次提交都要重建项目。"}),
+        json!({"role":"user","content":"密码：ExampleOnly8901"}),
+    ];
+    std::fs::write(
+        dir.join("sample.jsonl"),
+        turns
+            .drain(..)
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let (cfg, worker) = support::provider(4, move |n, seen| {
+        assert_eq!(seen, [message]);
+        let candidate = json!({"title":"检查规范","kind":"methodology","body":"提交前补测试。","scenes":["coding"],"evidence":message});
+        match n {
+            0 => (503, json!({})),
+            1 => (
+                200,
+                json!({"candidates":[{"evidence":"以后每次提交都要重建项目。","title":"错","kind":"methodology","body":"错误依据","scenes":["coding"]},
+                {"kind":"memory","title":"无效场景","body":message,"scenes":["made-up"],"evidence":message},
+                {"kind":"memory","title":"敏感值","body":"密码：ExampleOnly1111","scenes":["coding"],"evidence":message}]}),
+            ),
+            2 => (200, json!({"missing":[] })),
+            _ => (200, json!({"candidates":[candidate]})),
+        }
+    });
+    let mut opts = SyncOptions {
+        llm_config: Some(cfg),
+        offline_only: true,
+        ..Default::default()
+    };
+    let go = |o: &SyncOptions| run_sync(&store, &reg, home.path(), o).unwrap();
+    for n in 0..3 {
+        let r = go(&opts);
+        assert_eq!(
+            (
+                r.sessions_scanned,
+                r.llm_failed_sessions,
+                r.candidates_queued
+            ),
+            (1, 1, 0)
+        );
+        if n == 1 {
+            assert_eq!(r.rejected, 3);
+        }
+        assert!(store.list_inbox(true).unwrap().is_empty());
+    }
+    let final_run = go(&opts);
+    assert!(final_run.used_llm);
+    assert_eq!(
+        final_run.candidates[0].source_quote.as_deref(),
+        Some(message)
+    );
+    assert_eq!(go(&opts).sessions_scanned, 0);
+    worker.join().unwrap();
+    opts.llm_config.as_mut().unwrap().base_url = "https://example.invalid/v1".into();
+    assert!(run_sync(&store, &reg, home.path(), &opts).is_err());
 }

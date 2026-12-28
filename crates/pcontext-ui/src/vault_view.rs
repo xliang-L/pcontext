@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use gloo_net::http::Request;
 use leptos::prelude::*;
 use serde_json::json;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::{FileReader, HtmlInputElement};
+use web_sys::HtmlInputElement;
 
 use crate::api::*;
 use crate::i18n::Lang;
@@ -19,6 +18,27 @@ pub enum VaultSubTab {
     Audit,
 }
 
+fn kind_label(kind: &str, lang: Lang) -> &'static str {
+    match kind {
+        "account" => lang.t("账号密码", "Password"),
+        "asset" => lang.t("图片资料", "Images & PDFs"),
+        "preference" => lang.t("生活偏好", "Personal preference"),
+        "identity" => lang.t("个人资料", "Personal record"),
+        _ => lang.t("自定义", "Custom"),
+    }
+}
+fn template(kind: &str) -> Vec<(String, String)> {
+    let keys: &[&str] = match kind {
+        "account" => &["username", "password"],
+        "asset" => &[],
+        "preference" => &["preference"],
+        _ => &["api_key"],
+    };
+    keys.iter()
+        .map(|k| (k.to_string(), String::new()))
+        .collect()
+}
+
 #[component]
 pub fn VaultView(
     lang: ReadSignal<Lang>,
@@ -27,6 +47,7 @@ pub fn VaultView(
     vault_initialized: ReadSignal<bool>,
     vault_unlocked: ReadSignal<bool>,
     auto_lock_minutes: ReadSignal<u64>,
+    scenes: ReadSignal<Vec<SceneDto>>,
     vault_items: ReadSignal<Vec<VaultItemMetaDto>>,
     audit_events: ReadSignal<Vec<AuditEventDto>>,
     unlock_mode: ReadSignal<String>,
@@ -42,30 +63,44 @@ pub fn VaultView(
     let (unlocking, set_unlocking) = signal(false);
     let (from_hint, set_from_hint) = signal(Option::<String>::None);
 
-    // Modals: Record Create/Edit & Asset Upload
+    // One editor for all encrypted items.
     let (show_record_modal, set_show_record_modal) = signal(false);
-    let (show_asset_modal, set_show_asset_modal) = signal(false);
+    let selected_file = RwSignal::new_local(None::<web_sys::File>);
+    let saving = RwSignal::new(false);
+    let draft_fields = RwSignal::new(BTreeMap::<String, Vec<(String, String)>>::new());
 
     let (edit_version, set_edit_version) = signal(Option::<String>::None);
     let (editing_id, set_editing_id) = signal(Option::<String>::None);
     let (rec_id, set_rec_id) = signal(String::new());
-    let (rec_kind, set_rec_kind) = signal("identity".to_string());
+    let (rec_kind, set_rec_kind) = signal("account".to_string());
     let (rec_label, set_rec_label) = signal(String::new());
-    let (rec_scenes, set_rec_scenes) = signal("life-admin".to_string());
+    let (rec_scenes, set_rec_scenes) = signal(vec![String::from("life-admin")]);
     let (rec_policy, set_rec_policy) = signal("ask-each-time".to_string());
     let (rec_notes, set_rec_notes) = signal(String::new());
-    let (rec_rows, set_rec_rows) = signal(vec![
-        ("full_name".to_string(), String::new()),
-        ("phone".to_string(), String::new()),
-    ]);
-
-    // Binary asset upload modal state
-    let (asset_id, set_asset_id) = signal(String::new());
-    let (asset_label, set_asset_label) = signal(String::new());
-    let (asset_scenes, set_asset_scenes) = signal("life-admin".to_string());
-    let (asset_policy, set_asset_policy) = signal("ask-each-time".to_string());
-    let (asset_filename, set_asset_filename) = signal(String::new());
-    let (asset_b64, set_asset_b64) = signal(String::new());
+    let (rec_rows, set_rec_rows) = signal(template("account"));
+    let choose_kind = move |kind: &'static str| {
+        if rec_kind.get_untracked() == kind {
+            return;
+        }
+        draft_fields.update(|drafts| {
+            drafts.insert(rec_kind.get_untracked(), rec_rows.get_untracked());
+        });
+        set_rec_kind.set(kind.to_owned());
+        set_rec_rows.set(
+            draft_fields
+                .with_untracked(|m| m.get(kind).cloned())
+                .unwrap_or_else(|| template(kind)),
+        );
+    };
+    let clear_draft = move || {
+        selected_file.set(None);
+        draft_fields.set(BTreeMap::new());
+        set_editing_id.set(None);
+        set_rec_label.set(String::new());
+        set_rec_id.set(String::new());
+        set_rec_rows.set(Vec::new());
+        set_rec_notes.set(String::new());
+    };
 
     // Reveal modal + 2-step delete confirmation
     let (vault_reveal_modal, set_vault_reveal_modal) = signal(Option::<VaultRevealDto>::None);
@@ -75,17 +110,18 @@ pub fn VaultView(
     let open_new_record_modal = move || {
         set_edit_version.set(None);
         set_from_hint.set(None);
-        set_editing_id.set(None);
-        set_rec_id.set(String::new());
-        set_rec_kind.set("identity".into());
-        set_rec_label.set(String::new());
-        set_rec_scenes.set("life-admin".into());
-        set_rec_policy.set("ask-each-time".into());
-        set_rec_notes.set(String::new());
-        set_rec_rows.set(vec![
-            ("full_name".into(), String::new()),
-            ("phone".into(), String::new()),
-        ]);
+        clear_draft();
+        set_rec_kind.set("account".into());
+        set_rec_scenes.set(
+            scenes
+                .get_untracked()
+                .iter()
+                .filter(|s| s.id == "life-admin")
+                .map(|s| s.id.clone())
+                .collect(),
+        );
+        set_rec_policy.set("deny".into());
+        set_rec_rows.set(template("account"));
         set_show_record_modal.set(true);
     };
 
@@ -106,23 +142,20 @@ pub fn VaultView(
             set_from_hint.set(None);
             set_confirm_del_id.set(None);
             set_show_record_modal.set(false);
-            set_show_asset_modal.set(false);
+            clear_draft();
             set_vault_reveal_modal.set(None);
             set_revealed_keys.set(vec![]);
             set_rec_rows.set(vec![]);
             set_rec_notes.set(String::new());
-            set_asset_b64.set(String::new());
         }
     });
     let close_record = move || {
+        if saving.get_untracked() {
+            return;
+        }
         set_show_record_modal.set(false);
         set_from_hint.set(None);
-        set_rec_rows.set(vec![]);
-        set_rec_notes.set(String::new());
-    };
-    let close_asset = move || {
-        set_show_asset_modal.set(false);
-        set_asset_b64.set(String::new());
+        clear_draft();
     };
     let unlock = move |keychain: bool| {
         if unlocking.get() {
@@ -177,21 +210,11 @@ pub fn VaultView(
         });
     };
 
-    let open_new_asset_modal = move || {
-        set_asset_id.set(String::new());
-        set_asset_label.set(String::new());
-        set_asset_scenes.set("life-admin".into());
-        set_asset_policy.set("ask-each-time".into());
-        set_asset_filename.set(String::new());
-        set_asset_b64.set(String::new());
-        set_show_asset_modal.set(true);
-    };
-
     view! {
         <div>
             <div class="page-header vault-header">
                 <div>
-                    <h2 class="page-title">{move || t("L0 加密保险库", "L0 Encrypted Vault")}</h2>
+                    <h2 class="page-title">{move || t("个人保险库","Personal vault")}</h2>
                     <div class="page-desc">
                         {move || t(
                             "资料在本机加密。工具申请资料时，由你逐次决定是否提供。",
@@ -213,13 +236,9 @@ pub fn VaultView(
                         }}
                     </span>
                     <Show when=move || vault_unlocked.get()>
-                        <button class="btn secondary sm" on:click=move |_| open_new_asset_modal()>
-                            {icon_plus()}
-                            <span>{move || t("上传证件照", "Upload ID")}</span>
-                        </button>
                         <button class="btn sm" on:click=move |_| open_new_record_modal()>
                             {icon_plus()}
-                            <span>{move || t("新增记录", "New Record")}</span>
+                            <span>{move || t("添加资料", "Add item")}</span>
                         </button>
                         <button class="btn danger sm" on:click=move |_| {
                             let msg = t("保险库已锁定", "Vault locked").to_string();
@@ -272,14 +291,14 @@ pub fn VaultView(
                         <div class="vault-hero-icon">{icon_lock()}</div>
                         <h3 style="margin:0 0 6px; font-size:17px;">
                             {move || if vault_initialized.get() {
-                                t("L0 保险库已锁定", "L0 Vault is Locked")
+                                t("保险库已锁定", "Vault is locked")
                             } else {
-                                t("开启本地 L0 加密保险库", "Set Up Local L0 Vault")
+                                t("开启个人保险库", "Set up your vault")
                             }}
                         </h3>
                         <p class="muted" style="margin:0;">
                             {move || if vault_initialized.get() {
-                                t("解锁后即可查看、编辑资产或响应 AI 工具的按次授权请求。", "Unlock to manage encrypted records or approve agent JIT requests.")
+                                t("解锁后管理密码、图片和生活偏好，逐次处理工具的读取申请。", "Unlock to manage passwords, images and preferences, or review access requests.")
                             } else {
                                 t("选择系统钥匙串（推荐，免记口令）或设置主口令完成初始化。", "Use OS Keychain (recommended) or a master passphrase to initialize.")
                             }}
@@ -288,14 +307,14 @@ pub fn VaultView(
                         <div class="vault-features">
                             <div class="vault-feat">
                                 <strong>{move || t("独立强加密", "XChaCha20")}</strong>
-                                {move || t("每条记录与证件照独立密文落盘", "Per-item AEAD encryption at rest")}
+                                {move || t("字段和图片在本机加密", "Per-item AEAD encryption at rest")}
                             </div>
                             <div class="vault-feat">
                                 <strong>{move || t("独立于提示词", "Separate from prompts")}</strong>
-                                {move || t("绝不注入系统提示词，隔离会话", "Never injected into system prompts")}
+                                {move || t("不写入工具的常驻指令", "Never injected into system prompts")}
                             </div>
                             <div class="vault-feat">
-                                <strong>{move || t("按次审批 + 覆零", "JIT + Auto-Wipe")}</strong>
+                                <strong>{move || t("按次审批", "Approve each request")}</strong>
                                 {move || t("临时文件到期后自动清理", "Temporary files expire automatically")}
                             </div>
                         </div>
@@ -338,19 +357,9 @@ pub fn VaultView(
                                 <div class="empty-title">{move || t("保险库中还没有资料", "Your Vault is Empty")}</div>
                                 <div class="empty-sub">
                                     {move || t(
-                                        "可录入实名身份信息、高频账号密码，或上传身份证/护照图片，在需要填表时通过 JIT 弹窗安全授权给 AI。",
-                                        "Store legal identity fields, credentials, or ID document photos for JIT agent handoff."
+                                        "把常用密码、图片资料和私人生活偏好加到这里。新资料默认仅自己可见。",
+                                        "Keep passwords, images and personal preferences here. New items are private by default."
                                     )}
-                                </div>
-                                <div class="row-start">
-                                    <button class="btn sm" on:click=move |_| open_new_record_modal()>
-                                        {icon_plus()}
-                                        <span>{move || t("新增结构化资料", "Add Record")}</span>
-                                    </button>
-                                    <button class="btn secondary sm" on:click=move |_| open_new_asset_modal()>
-                                        {icon_plus()}
-                                        <span>{move || t("上传证件照", "Upload ID Photo")}</span>
-                                    </button>
                                 </div>
                             </div>
                         </Show>
@@ -368,15 +377,15 @@ pub fn VaultView(
                                     <div class="list-row">
                                         <div class="list-row-body">
                                             <div class="row-start" style="gap:6px; margin-bottom:4px;">
-                                                <span class="pill warn">{v.kind}</span>
+                                                <span class="pill accent">{kind_label(&v.kind,lang.get())}</span>
                                                 <strong style="font-size:13.5px;">{v.label}</strong>
-                                                <span class="subtle mono">{v.id}</span>
+                                                <span class="pill">{super::vault_policy_badge(&v.policy,lang.get())}</span>
                                             </div>
                                             <div class="subtle mono">
-                                                "Scenes: [" {v.scenes.join(", ")} "] · Policy: " {v.policy}
-                                                {(!v.field_names.is_empty()).then(|| format!(" · Fields: {}", v.field_names.join(", ")))}
+                                                {v.scenes.join(" · ")}
+                                                {(!v.field_names.is_empty()).then(|| format!(" · {} {}", t("字段","Fields"),v.field_names.join(", ")))}
                                                 {if v.has_blob {
-                                                    format!(" · File: {} ({} B)", v.blob_filename.unwrap_or_default(), v.blob_size.unwrap_or(0))
+                                                    format!(" · {} ({} B)", v.blob_filename.unwrap_or_default(), v.blob_size.unwrap_or(0))
                                                 } else {
                                                     String::new()
                                                 }}
@@ -406,7 +415,7 @@ pub fn VaultView(
                                                             set_from_hint.set(None);
                                                             set_rec_kind.set(dto.meta.kind);
                                                             set_rec_label.set(dto.meta.label);
-                                                            set_rec_scenes.set(dto.meta.scenes.join(","));
+                                                            set_rec_scenes.set(dto.meta.scenes);
                                                             set_rec_policy.set(dto.meta.policy);
                                                             set_rec_notes.set(dto.secret.notes.unwrap_or_default());
                                                             let rows: Vec<(String, String)> = dto.secret.fields.into_iter().collect();
@@ -518,13 +527,13 @@ pub fn VaultView(
             // =================================================================
             <Show when=move || show_record_modal.get()>
                 <div class="modal-backdrop" on:click=move |_|close_record()>
-                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
+                    <div class="modal-panel vault-editor" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                         <div class="modal-header">
                             <h3>
                                 {move || if let Some(eid) = editing_id.get() {
                                     format!("{} · {eid}", t("编辑加密记录", "Edit Vault Record"))
                                 } else {
-                                    t("新增结构化加密资料", "New Encrypted Record").to_string()
+                                    t("添加资料", "Add item").to_string()
                                 }}
                             </h3>
                             <button class="btn ghost sm" on:click=move |_|close_record()>"×"</button>
@@ -533,145 +542,124 @@ pub fn VaultView(
                         <Show when=move||from_hint.get().is_some()>
                             <p class="subtle">{move||t("会话中的敏感值已过滤，请重新填写。保存后才会关闭提醒。","The original value was filtered. Enter it here to save and resolve the reminder.")}</p>
                         </Show>
-                        <Show when=move || editing_id.get().is_none()>
-                            <div class="preset-bar">
-                                <span class="subtle">{move || t("快速模板：", "Templates:")}</span>
-                                <button class="chip" on:click=move |_| {
-                                    set_rec_kind.set("identity".into());
-                                    set_rec_rows.set(vec![
-                                        ("full_name".into(), String::new()),
-                                        ("id_number".into(), String::new()),
-                                        ("phone".into(), String::new()),
-                                        ("email".into(), String::new()),
-                                        ("address".into(), String::new()),
-                                    ]);
-                                }>{move || t("实名身份", "Identity")}</button>
-                                <button class="chip" on:click=move |_| {
-                                    set_rec_kind.set("account".into());
-                                    set_rec_rows.set(vec![
-                                        ("service".into(), String::new()),
-                                        ("username".into(), String::new()),
-                                        ("password".into(), String::new()),
-                                        ("url".into(), String::new()),
-                                    ]);
-                                }>{move || t("账号密码", "Account")}</button>
-                                <button class="chip" on:click=move |_| {
-                                    set_rec_kind.set("secret".into());
-                                    set_rec_rows.set(vec![
-                                        ("provider".into(), String::new()),
-                                        ("api_key".into(), String::new()),
-                                    ]);
-                                }>{move || t("API 密钥", "Secret")}</button>
-                            </div>
-                        </Show>
-
-                        <div class="form-grid">
+                        <div class="vault-form">
+                            <Show when=move || editing_id.get().is_none() fallback=move||view!{
+                                <span class="pill accent">{move||kind_label(&rec_kind.get(),lang.get())}</span>
+                            }>
+                                <div class="vault-choices">
+                                    {["account","asset","preference","secret"].into_iter().map(|kind|view!{
+                                        <button type="button" class="vault-choice" class:selected=move||rec_kind.get()==kind
+                                            aria-pressed=move||rec_kind.get()==kind disabled=move||saving.get()
+                                            on:click=move |_|choose_kind(kind)>{move||kind_label(kind,lang.get())}</button>
+                                    }).collect_view()}
+                                </div>
+                            </Show>
                             <div class="field-group">
-                                <label class="field-label">{move || t("条目 ID", "Item ID")}</label>
-                                <input
-                                    type="text"
-                                    placeholder="cn-identity"
-                                    prop:disabled=move || editing_id.get().is_some()
-                                    prop:value=move || rec_id.get()
-                                    on:input=move |ev| set_rec_id.set(event_target_value(&ev))
-                                />
+                                <label for="vault-label" class="field-label">{move||t("资料名称","Label")}</label>
+                                <input id="vault-label" type="text" placeholder=move||t("例如，出行习惯。名称请勿包含秘密","e.g. Travel preferences. Keep secrets out of the label.")
+                                    prop:value=move||rec_label.get() on:input=move|ev|set_rec_label.set(event_target_value(&ev))/>
                             </div>
+                            <Show when=move||rec_kind.get()=="asset" && editing_id.get().is_none()>
+                                <div class="field-group vault-file">
+                                    <label class="field-label" for="vault-upload">{move||t("选择图片或 PDF，最大 16 MB","Choose an image or PDF, up to 16 MB")}</label>
+                                    <input id="vault-upload" type="file" accept="image/png,image/jpeg,image/webp,application/pdf" on:change=move|ev|{
+                                        let input=event_target::<HtmlInputElement>(&ev);
+                                        selected_file.set(None);
+                                        if let Some(file)=input.files().and_then(|files|files.get(0)){
+                                            if file.size()==0.0 || file.size()>16.*1024.*1024. || !matches!(file.type_().as_str(),"image/png"|"image/jpeg"|"image/webp"|"application/pdf"){
+                                                input.set_value("");
+                                                set_toast.set(Some(t("请选择 16 MB 内的 PNG、JPEG、WebP 或 PDF","Choose a PNG, JPEG, WebP or PDF up to 16 MB").into()));return;
+                                            }
+                                            selected_file.set(Some(file));
+                                        }
+                                    }/>
+                                    <span class="subtle">{move||selected_file.get().map(|f|format!("{} · {} KB",f.name(),(f.size()/1024.0).ceil()))}</span>
+                                </div>
+                            </Show>
+                            <Show when=move||editing_id.get().is_none() && rec_kind.get()=="account">
+                                <div class="form-grid vault-password-fields">
+                                    <div class="field-group"><label class="field-label" for="vault-account">{move||t("账号（可选）","Username (optional)")}</label>
+                                        <input id="vault-account" autocomplete="off" prop:value=move||rec_rows.with(|rows|rows.first().map(|r|r.1.clone()).unwrap_or_default())
+                                            on:input=move|ev|set_rec_rows.update(|rows|if let Some(row)=rows.first_mut(){row.1=event_target_value(&ev)})/>
+                                    </div>
+                                    <div class="field-group"><label class="field-label" for="vault-password">{move||t("密码","Password")}</label>
+                                        <input type="password" id="vault-password" autocomplete="new-password" prop:value=move||rec_rows.with(|rows|rows.get(1).map(|r|r.1.clone()).unwrap_or_default())
+                                            on:input=move|ev|set_rec_rows.update(|rows|if let Some(row)=rows.get_mut(1){row.1=event_target_value(&ev)})/>
+                                    </div>
+                                </div>
+                            </Show>
+                            <Show when=move||editing_id.get().is_none() && rec_kind.get()=="preference">
+                                <div class="field-group">
+                                    <label class="field-label" for="vault-preference">{move||t("私人偏好或习惯","Private preference or habit")}</label>
+                                    <textarea id="vault-preference" rows="3" placeholder=move||t("例如，长途出行尽量坐直达列车。","For example, book direct trains when possible.")
+                                        prop:value=move||rec_rows.with(|rows|rows.first().map(|r|r.1.clone()).unwrap_or_default())
+                                        on:input=move|ev|set_rec_rows.update(|rows|if let Some(row)=rows.first_mut(){row.1=event_target_value(&ev)})></textarea>
+                                    <span class="subtle">{move||t("偏好作为加密字段保存，不进入普通记忆或常驻指令。","Stored as an encrypted field, separate from memories and agent instructions.")}</span>
+                                </div>
+                            </Show>
+                            <Show when=move||editing_id.get().is_some() || rec_kind.get()=="secret">
+                                <div class="field-group"><label class="field-label">{move||t("加密字段","Encrypted fields")}</label>
+                                <For each={move||rec_rows.get().into_iter().enumerate().collect::<Vec<_>>()} key=|(idx,_)|*idx children=move|(idx,_)|view!{
+                                    <div class="kv-row">
+                                        <input type="text" placeholder="field_name" aria-label=move||t("字段名","Field name")
+                                            prop:value=move||rec_rows.with(|rows|rows.get(idx).map(|r|r.0.clone()).unwrap_or_default())
+                                            on:input=move|ev| set_rec_rows.update(|rows| if let Some(row)=rows.get_mut(idx){row.0=event_target_value(&ev)})/>
+                                        <input type="password" autocomplete="new-password" placeholder=move||t("字段值","Field value")
+                                            prop:value=move||rec_rows.with(|rows|rows.get(idx).map(|r|r.1.clone()).unwrap_or_default())
+                                            on:input=move|ev|set_rec_rows.update(|rows|if let Some(row)=rows.get_mut(idx){row.1=event_target_value(&ev)})/>
+                                        <button class="btn ghost xs" aria-label=move||t("移除字段","Remove field") on:click=move |_|set_rec_rows.update(|rows|if idx<rows.len(){rows.remove(idx);})>"×"</button>
+                                    </div>
+                                }/>
+                                <div><button class="btn secondary xs" on:click=move |_|set_rec_rows.update(|rows|rows.push((String::new(),String::new())))>{icon_plus()}{move||t("添加字段","Add field")}</button></div>
+                                </div>
+                            </Show>
                             <div class="field-group">
-                                <label class="field-label">{move || t("类别", "Kind")}</label>
-                                <select disabled=move || rec_kind.get()=="asset" prop:value=move || rec_kind.get() on:change=move |ev| set_rec_kind.set(event_target_value(&ev))>
-                                    <Show when=move || rec_kind.get()=="asset"><option value="asset" selected=move||rec_kind.get()=="asset">{move||t("附件","Attachment")}</option></Show>
-                                    <option value="identity" selected=move||rec_kind.get()=="identity">{move || t("实名身份", "Identity")}</option>
-                                    <option value="account" selected=move||rec_kind.get()=="account">{move || t("账号密码", "Account")}</option>
-                                    <option value="secret" selected=move||rec_kind.get()=="secret">{move || t("API 密钥", "Secret")}</option>
+                                <label class="field-label" for="vault-policy">{move||t("允许 AI 工具如何使用","Agent access")}</label>
+                                <select id="vault-policy" prop:value=move||rec_policy.get() on:change=move|ev|set_rec_policy.set(event_target_value(&ev))>
+                                    <option value="deny" selected=move||rec_policy.get()=="deny">{move||t("仅自己可见","Only me")}</option>
+                                    <option value="metadata-only" selected=move||rec_policy.get()=="metadata-only">{move||t("仅可查看目录","Catalog only")}</option>
+                                    <option value="ask-each-time" selected=move||rec_policy.get()=="ask-each-time">{move||t("每次读取都需我批准","Ask me before each request")}</option>
                                 </select>
                             </div>
                             <div class="field-group">
-                                <label class="field-label">{move || t("显示名称", "Label")}</label>
-                                <input
-                                    type="text"
-                                    placeholder=move || t("个人实名资料", "Legal Identity")
-                                    prop:value=move || rec_label.get()
-                                    on:input=move |ev| set_rec_label.set(event_target_value(&ev))
-                                />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("归属场景", "Scenes")}</label>
-                                <input
-                                    type="text"
-                                    placeholder="life-admin"
-                                    prop:value=move || rec_scenes.get()
-                                    on:input=move |ev| set_rec_scenes.set(event_target_value(&ev))
-                                />
-                            </div>
-                        </div>
-
-                        <div class="field-group" style="margin-bottom:12px;">
-                            <label class="field-label">{move || t("授权策略", "Access Policy")}</label>
-                            <select prop:value=move || rec_policy.get() on:change=move |ev| set_rec_policy.set(event_target_value(&ev))>
-                                <option value="ask-each-time" selected=move||rec_policy.get()=="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "JIT Approval (ask-each-time)")}</option>
-                                <option value="metadata-only" selected=move||rec_policy.get()=="metadata-only">{move || t("仅可见目录 (metadata-only)", "Catalog Only (metadata-only)")}</option>
-                                <option value="deny" selected=move||rec_policy.get()=="deny">{move || t("禁止任何 Agent 读取 (deny)", "Deny All Agents (deny)")}</option>
-                            </select>
-                        </div>
-
-                        <div class="field-label" style="margin-bottom:6px;">{move || t("加密字段", "Encrypted Fields")}</div>
-                        <For
-                            each={move || rec_rows.get().into_iter().enumerate().collect::<Vec<_>>()}
-                            key=|(idx, _)| *idx
-                            children=move |(idx, _)| view! {
-                                <div class="kv-row">
-                                    <input
-                                        type="text"
-                                        placeholder="field_name"
-                                        prop:value=move||rec_rows.with(|rows|rows.get(idx).map(|x|x.0.clone()).unwrap_or_default())
-                                        on:input=move |ev| {
-                                            let nv = event_target_value(&ev);
-                                            set_rec_rows.update(|rows| if let Some(r) = rows.get_mut(idx) { r.0 = nv; });
+                                <label class="field-label">{move||t("所属场景与权限上限","Scenes and access limits")}</label>
+                                <div class="vault-scene-picker">
+                                    <For each=move||scenes.get() key=|s|format!("{}:{}",s.id,s.defaults.vault_access) children=move|s|{
+                                        let id=s.id.clone();
+                                        let selected=Signal::derive(move||rec_scenes.with(|v|v.contains(&id)));
+                                        let click=s.id.clone();
+                                        view!{
+                                            <button class="chip" class:selected=move||selected.get() aria-pressed=move||selected.get() on:click=move |_|set_rec_scenes.update(|v|{
+                                                if v.contains(&click){v.retain(|key|key!=&click)}else{v.push(click.clone())}
+                                            })>{s.id}" · "{move||super::vault_policy_badge(&s.defaults.vault_access,lang.get())}</button>
                                         }
-                                    />
-                                    <input
-                                        type="password"
-                                        placeholder=move || t("敏感值（加密存储）", "Secret value")
-                                        prop:value=move||rec_rows.with(|rows|rows.get(idx).map(|x|x.1.clone()).unwrap_or_default())
-                                        on:input=move |ev| {
-                                            let nv = event_target_value(&ev);
-                                            set_rec_rows.update(|rows| if let Some(r) = rows.get_mut(idx) { r.1 = nv; });
-                                        }
-                                    />
-                                    <button class="btn ghost xs" on:click=move |_| {
-                                        set_rec_rows.update(|rows| if rows.len() > 1 && idx < rows.len() { rows.remove(idx); });
-                                    }>"×"</button>
+                                    }/>
                                 </div>
-                            }
-                        />
-                        <div class="row-start" style="margin:8px 0 12px;">
-                            <button class="btn secondary xs" on:click=move |_| {
-                                set_rec_rows.update(|rows| rows.push((String::new(), String::new())));
-                            }>
-                                {icon_plus()}
-                                <span>{move || t("添加字段", "Add Field")}</span>
-                            </button>
-                            <input
-                                type="text"
-                                style="flex:1;"
-                                placeholder=move || t("备注（可选）", "Notes (optional)")
-                                prop:value=move || rec_notes.get()
-                                on:input=move |ev| set_rec_notes.set(event_target_value(&ev))
-                            />
+                                <span class="subtle">{move||t("工具须直接挂载所选场景。工具、场景和资料取最严格的权限。","Access requires a direct mount. Tool, scene and item limits all apply.")}</span>
+                            </div>
+                            <details class="vault-other" open=move||editing_id.get().is_some()&&!rec_notes.get_untracked().is_empty()>
+                                <summary>{move||t("备注与标识","Notes and ID")}</summary>
+                                <div class="form-grid">
+                                    <div class="field-group"><label class="field-label" for="vault-notes">{move||t("加密备注（可选）","Encrypted notes (optional)")}</label>
+                                    <input id="vault-notes" prop:value=move||rec_notes.get() on:input=move|ev|set_rec_notes.set(event_target_value(&ev))/></div>
+                                    <div class="field-group"><label class="field-label" for="vault-id">{move||t("条目 ID","Item ID")}</label>
+                                    <input id="vault-id" placeholder=move||t("留空自动生成","Generated if empty") prop:disabled=move||editing_id.get().is_some()
+                                        prop:value=move||rec_id.get() on:input=move|ev|set_rec_id.set(event_target_value(&ev))/></div>
+                                </div>
+                            </details>
                         </div>
-
                         <div class="modal-footer">
-                            <span class="subtle">{move || t("XChaCha20-Poly1305 独立加密落盘", "Encrypted with XChaCha20-Poly1305")}</span>
+                            <span class="subtle">{move||t("名称、字段名和场景属于明文目录。","Labels, field names and scenes are plaintext metadata.")}</span>
                             <div class="row-start">
                                 <button class="btn ghost sm" on:click=move |_|close_record()>{move || t("取消", "Cancel")}</button>
-                                <button class="btn sm" on:click=move |_| {
+                                <button class="btn sm" disabled=move||saving.get() on:click=move |_| {
                                     let ed = editing_id.get();
                                     let version=edit_version.get();
                                     let id = rec_id.get();
                                     let kind = rec_kind.get();
                                     let label = rec_label.get();
                                     let policy = rec_policy.get();
-                                    let scs: Vec<String> = rec_scenes.get().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                                    let scs=rec_scenes.get();
                                     let mut fields = BTreeMap::new();
                                     for (k, v) in rec_rows.get() {
                                         if ed.is_some() && !k.trim().is_empty() && v.is_empty(){
@@ -685,12 +673,20 @@ pub fn VaultView(
                                         }
                                     }
                                     let notes = Some(rec_notes.get()).filter(|s| !s.trim().is_empty());
-                                    let ok_msg = t("已加密保存至 L0 保险库", "Encrypted & saved").to_string();
+                                    let ok_msg = t("已加密保存至个人保险库", "Encrypted & saved").to_string();
                                     if scs.is_empty(){set_toast.set(Some(t("请先选择归属场景","Choose a scene").into()));return;}
-                                    if id.trim().is_empty()||label.trim().is_empty()||(kind!="asset" && fields.is_empty() && notes.is_none()){
-                                        set_toast.set(Some(t("请填写 ID、显示名称和至少一项资料","Enter ID, label and at least one field").into()));return;
+                                    if label.trim().is_empty()||(kind!="asset" && fields.is_empty() && notes.is_none()){
+                                        set_toast.set(Some(t("请填写资料名称和内容","Enter a label and the contents").into()));return;
+                                    }
+                                    if ed.is_none() && ((kind=="account" && !fields.contains_key("password"))||(kind=="preference" && !fields.contains_key("preference"))){
+                                        set_toast.set(Some(t("请填写密码或偏好内容","Enter the password or preference").into()));return;
+                                    }
+                                    let file=selected_file.get();
+                                    if ed.is_none()&&kind=="asset"&&file.is_none(){
+                                        set_toast.set(Some(t("请先选择文件","Select a file first").into()));return;
                                     }
                                     let hint=from_hint.get();
+                                    saving.set(true);
                                     spawn_local(async move {
                                         let resp = if let Some(eid) = ed {
                                             Request::put(&format!("/api/vault/items/{eid}"))
@@ -698,6 +694,14 @@ pub fn VaultView(
                                                 .unwrap()
                                                 .send()
                                                 .await
+                                        } else if let Some(file)=file.filter(|_|kind=="asset"){
+                                            let Ok(buffer)=wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await else {
+                                                saving.try_set(false);set_toast.set(Some(t("无法读取文件","Cannot read file").into()));return;
+                                            };
+                                            if !vault_unlocked.try_get_untracked().unwrap_or(false){saving.try_set(false);return;}
+                                            let content=STANDARD.encode(js_sys::Uint8Array::new(&buffer).to_vec());
+                                            let name=match file.type_().as_str(){"image/png"=>"image.png","image/jpeg"=>"image.jpg","image/webp"=>"image.webp",_=>"document.pdf"};
+                                            Request::post("/api/vault/assets").json(&json!({"id":id,"label":label,"scenes":scs,"policy":policy,"filename":name,"content_base64":content,"fields":fields,"notes":notes})).unwrap().send().await
                                         } else {
                                             Request::post("/api/vault/items")
                                                 .json(&json!({"id": id, "kind": kind, "label": label, "scenes": scs, "policy": policy, "fields": fields, "notes": notes}))
@@ -705,7 +709,9 @@ pub fn VaultView(
                                                 .send()
                                                 .await
                                         };
-                                        match ux::read_response(resp).await{
+                                        let result=ux::read_response(resp).await;
+                                        if saving.try_set(false).is_some(){return;}
+                                        match result{
                                             Ok(_)=>{
                                                 close_record();
                                                 if let Some(candidate)=hint{
@@ -719,103 +725,6 @@ pub fn VaultView(
                                         }
                                     });
                                 }>{move || t("加密保存", "Encrypt & Save")}</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </Show>
-
-            // =================================================================
-            // MODAL: Upload Encrypted ID Photo / Binary Asset
-            // =================================================================
-            <Show when=move || show_asset_modal.get()>
-                <div class="modal-backdrop" on:click=move |_|close_asset()>
-                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                        <div class="modal-header">
-                            <h3>{move || t("加密上传证件照 / 文档", "Upload Encrypted ID / Document")}</h3>
-                            <button class="btn ghost sm" on:click=move |_|close_asset()>"×"</button>
-                        </div>
-                        <div class="form-grid">
-                            <div class="field-group">
-                                <label class="field-label">{move || t("资产 ID", "Asset ID")}</label>
-                                <input type="text" placeholder="cn-id-front" prop:value=move || asset_id.get() on:input=move |ev| set_asset_id.set(event_target_value(&ev)) />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("名称", "Label")}</label>
-                                <input type="text" placeholder=move || t("身份证人像面", "ID Card Front") prop:value=move || asset_label.get() on:input=move |ev| set_asset_label.set(event_target_value(&ev)) />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("归属场景", "Scenes")}</label>
-                                <input type="text" placeholder="life-admin" prop:value=move || asset_scenes.get() on:input=move |ev| set_asset_scenes.set(event_target_value(&ev)) />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("授权策略", "Policy")}</label>
-                                <select prop:value=move || asset_policy.get() on:change=move |ev| set_asset_policy.set(event_target_value(&ev))>
-                                    <option value="ask-each-time" selected=move||asset_policy.get()=="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "ask-each-time")}</option>
-                                    <option value="metadata-only" selected=move||asset_policy.get()=="metadata-only">{move || t("仅可见目录 (metadata-only)", "metadata-only")}</option>
-                                    <option value="deny" selected=move||asset_policy.get()=="deny">{move || t("禁止读取 (deny)", "deny")}</option>
-                                </select>
-                            </div>
-                        </div>
-                        <div class="field-group">
-                            <label class="field-label">{move || t("选择图片或 PDF，最大 16 MB", "Image or PDF, up to 16 MB")}</label>
-                            <input type="file" accept="image/png,image/jpeg,image/webp,application/pdf" on:change=move |ev| {
-                                set_asset_b64.set(String::new());
-                                if let Some(input) = ev.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) {
-                                    if let Some(files) = input.files() {
-                                        if let Some(file) = files.get(0) {
-                                            if file.size()>16.*1024.*1024. {
-                                                input.set_value("");set_toast.set(Some(t("文件不能超过 16 MB","File must be 16 MB or smaller").into()));return;
-                                            }
-                                            set_asset_filename.set(file.name());
-                                            if let Ok(reader) = FileReader::new() {
-                                                let reader_clone = reader.clone();
-                                                let onload = Closure::<dyn FnMut()>::new(move || {
-                                                    if let Ok(res) = reader_clone.result() {
-                                                        if let Some(data_url) = res.as_string() {
-                                                            let b64 = data_url.split(',').nth(1).unwrap_or(&data_url).to_string();
-                                                            set_asset_b64.set(b64);
-                                                        }
-                                                    }
-                                                });
-                                                reader.set_onload(Some(onload.as_ref().unchecked_ref()));
-                                                onload.forget();
-                                                let _ = reader.read_as_data_url(&file);
-                                            }
-                                        }
-                                    }
-                                }
-                            } />
-                        </div>
-                        <div class="modal-footer">
-                            <span class="subtle">{move || t("上传后仅以密文存储，绝不明文留盘", "Stored strictly encrypted at rest")}</span>
-                            <div class="row-start">
-                                <button class="btn ghost sm" on:click=move |_|close_asset()>{move || t("取消", "Cancel")}</button>
-                                <button class="btn sm" on:click=move |_| {
-                                    let id = asset_id.get();
-                                    let label = asset_label.get();
-                                    let policy = asset_policy.get();
-                                    let scs: Vec<String> = asset_scenes.get().split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                                    let fname = asset_filename.get();
-                                    let b64 = asset_b64.get();
-                                    if id.trim().is_empty() || b64.is_empty() {
-                                        set_toast.set(Some(t("请选择文件并输入小写 ID", "Select a file and enter a lowercase ID").into()));
-                                        return;
-                                    }
-                                    let ok_msg = t("证件文件已加密入库", "Document encrypted & stored").to_string();
-
-                                    spawn_local(async move {
-                                        let resp = Request::post("/api/vault/assets")
-                                            .json(&json!({"id": id, "label": label, "scenes": scs, "policy": policy, "filename": fname, "content_base64": b64}))
-                                            .unwrap()
-                                            .send()
-                                            .await;
-                                        match ux::read_response(resp).await{
-                                            Ok(_)=>{close_asset();set_toast.set(Some(ok_msg));on_hub_changed.run(());}
-                                            Err(e)=>set_toast.set(Some(e)),
-                                        }
-                                    });
-                                }>{move || t("加密入库", "Encrypt & Store")}</button>
                             </div>
                         </div>
                     </div>
@@ -837,7 +746,7 @@ pub fn VaultView(
                             <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                                 <div class="modal-header">
                                     <div class="row-start">
-                                        <span class="pill warn">{dto.meta.kind}</span>
+                                        <span class="pill accent">{kind_label(&dto.meta.kind,lang.get())}</span>
                                         <h3 style="margin:0;">{dto.meta.label}</h3>
                                         <span class="subtle mono">{dto.meta.id}</span>
                                     </div>

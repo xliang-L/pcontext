@@ -59,8 +59,69 @@ impl PContextStore {
         self.root.join("pcontext.toml")
     }
 
+    /// Configuration, bindings, runtime locks and the local index stay at the same
+    /// paths. A first-run import publishes the whole content tree in one rename.
+    pub fn library_root(&self) -> PathBuf {
+        let imported = self.root.join("library");
+        if imported.join(".pcontext-received").is_file() && !imported.is_symlink() {
+            imported
+        } else {
+            self.root.clone()
+        }
+    }
+
+    /// Only an untouched set of starter scenes and empty library folders qualify.
+    /// Treat unrecognized files as user data, including an incomplete vault.
+    pub fn can_activate_transfer(&self) -> Result<bool> {
+        self.ensure_initialized()?;
+        let destination = self.root.join("library");
+        if destination.try_exists()?
+            || destination.is_symlink()
+            || !self.load_config()?.projects.is_empty()
+        {
+            return Ok(false);
+        }
+        for dir in [
+            self.memories_dir(),
+            self.methodologies_dir(),
+            self.skills_dir(),
+            self.inbox_dir(),
+            self.bindings_dir(),
+        ] {
+            if dir.is_symlink() || fs::read_dir(dir)?.next().is_some() {
+                return Ok(false);
+            }
+        }
+        if self.vault_dir().is_symlink() || self.scenes_dir().is_symlink() {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(self.vault_dir())? {
+            let entry = entry?;
+            if entry.file_name() != "blobs"
+                || !entry.file_type()?.is_dir()
+                || fs::read_dir(entry.path())?.next().is_some()
+            {
+                return Ok(false);
+            }
+        }
+        let defaults = starter_scenes();
+        if fs::read_dir(self.scenes_dir())?.count() != defaults.len() {
+            return Ok(false);
+        }
+        for scene in defaults {
+            let path = self.scenes_dir().join(format!("{}.toml", scene.id));
+            if path.is_symlink()
+                || !path.is_file()
+                || fs::read_to_string(path)? != toml::to_string_pretty(&scene)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn scenes_dir(&self) -> PathBuf {
-        self.root.join("scenes")
+        self.library_root().join("scenes")
     }
 
     pub fn bindings_dir(&self) -> PathBuf {
@@ -72,23 +133,23 @@ impl PContextStore {
     }
 
     pub fn memories_dir(&self) -> PathBuf {
-        self.root.join("memories")
+        self.library_root().join("memories")
     }
 
     pub fn methodologies_dir(&self) -> PathBuf {
-        self.root.join("methodologies")
+        self.library_root().join("methodologies")
     }
 
     pub fn skills_dir(&self) -> PathBuf {
-        self.root.join("skills")
+        self.library_root().join("skills")
     }
 
     pub fn inbox_dir(&self) -> PathBuf {
-        self.root.join("inbox")
+        self.library_root().join("inbox")
     }
 
     pub fn vault_dir(&self) -> PathBuf {
-        self.root.join("vault")
+        self.library_root().join("vault")
     }
 
     pub fn runtime_dir(&self) -> PathBuf {
@@ -335,6 +396,7 @@ impl PContextStore {
 
     fn write_context_item(&self, item: &ContextItem, exclusive: bool) -> Result<PathBuf> {
         self.ensure_initialized()?;
+        let _guard = self.lock("content-write")?;
         validate_id(&item.id)?;
         self.validate_scenes(&item.scenes)?;
         crate::scrubber::validate_plaintext(&[&item.title, &item.body])?;
@@ -566,6 +628,7 @@ impl PContextStore {
     pub fn save_binding(&self, binding: &HarnessBinding) -> Result<PathBuf> {
         self.ensure_initialized()?;
         validate_id(&binding.harness)?;
+        let _guard = self.lock("bindings")?;
         let path = self
             .bindings_dir()
             .join(format!("{}.toml", binding.harness));
@@ -592,6 +655,7 @@ impl PContextStore {
 
     pub fn delete_binding(&self, harness: &str) -> Result<bool> {
         self.ensure_initialized()?;
+        let _guard = self.lock("bindings")?;
         validate_id(harness)?;
         let path = self.bindings_dir().join(format!("{harness}.toml"));
         if path.exists() {
@@ -627,8 +691,14 @@ impl PContextStore {
 
     pub fn add_inbox_candidate(&self, candidate: &InboxCandidate) -> Result<PathBuf> {
         self.ensure_initialized()?;
+        let _guard = self.lock("content-write")?;
         validate_id(&candidate.id)?;
-        crate::scrubber::validate_plaintext(&[&candidate.title, &candidate.body])?;
+        crate::scrubber::validate_plaintext(&[
+            &candidate.title,
+            &candidate.body,
+            candidate.source_quote.as_deref().unwrap_or(""),
+            candidate.source_model.as_deref().unwrap_or(""),
+        ])?;
         let path = self.inbox_dir().join(format!("{}.toml", candidate.id));
         create_new(&path, toml::to_string_pretty(candidate)?)?;
         Ok(path)

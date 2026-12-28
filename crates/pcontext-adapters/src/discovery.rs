@@ -642,6 +642,8 @@ pub fn absorb_agent_file(
             status: CandidateStatus::Pending,
             skill_name: None,
             is_vault_hint: false,
+            source_quote: None,
+            source_model: None,
         };
         if !seen.reserve(&mut cand) {
             duplicates_skipped += 1;

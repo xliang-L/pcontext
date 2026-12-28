@@ -171,3 +171,145 @@ fn stale_clients_cannot_overwrite_or_recreate_records_and_locked_scene_refs_are_
     assert!(vault.list_metadata(None).unwrap().is_empty());
     assert!(VaultStore::delete_scene_if_unused(&store, "life-admin").unwrap());
 }
+
+#[test]
+fn activate_empty_profile_is_atomic_keeps_local_settings_and_can_export_again() {
+    use pcontext_vault::migration::activate_on_empty;
+    let dir = TempDir::new().unwrap();
+    let source = PContextStore::new(dir.path().join("sender"));
+    let receiver = PContextStore::new(dir.path().join("receiver"));
+    source.init().unwrap();
+    receiver.init().unwrap();
+    let mut local = receiver.load_config().unwrap();
+    local.daemon_port = 39999;
+    receiver.save_config(&local).unwrap();
+    fs::write(receiver.runtime_dir().join("local-service"), "alive").unwrap();
+    let mut sc = source.get_scene("life-admin").unwrap();
+    sc.defaults.vault_access = VaultAccess::MetadataOnly;
+    source.save_scene(&sc).unwrap();
+    source
+        .create_context_item(&new_context_item(
+            "voice".into(),
+            ContextKind::Memory,
+            "Voice".into(),
+            vec!["core".into()],
+            Priority::Normal,
+            "Lead with the decision".into(),
+        ))
+        .unwrap();
+    source
+        .save_binding(&HarnessBinding::new(
+            "codex",
+            vec!["coding".into()],
+            VaultAccess::AskEachTime,
+        ))
+        .unwrap();
+    let vault = VaultStore::init_with_passphrase(&source, "fixture-old").unwrap();
+    vault
+        .put_record(
+            "food",
+            VaultItemKind::Preference,
+            "Food",
+            &["life-admin".into()],
+            VaultAccess::AskEachTime,
+            [("preference".into(), "sample-text".into())].into(),
+            None,
+        )
+        .unwrap();
+    vault
+        .put_asset_bytes(
+            "receipt",
+            "Ticket",
+            &["life-admin".into()],
+            VaultAccess::Deny,
+            "image.png",
+            b"demo-image",
+            Default::default(),
+            None,
+        )
+        .unwrap();
+    let path = dir.path().join("move.pctx.enc");
+    let password = "fixture-transfer";
+    export(&source, Some(&vault), password, &path).unwrap();
+    assert!(receiver.can_activate_transfer().unwrap());
+    assert!(activate_on_empty(&receiver, &path, "wrong-passphrase").is_err());
+    assert_eq!(receiver.library_root(), receiver.root());
+    let info = activate_on_empty(&receiver, &path, password).unwrap();
+    assert_eq!(
+        (info.memories, info.vault_items, info.attachments),
+        (1, 2, 1)
+    );
+    assert!(!receiver.can_activate_transfer().unwrap());
+    let reopened = PContextStore::new(receiver.root().to_owned());
+    assert_eq!(reopened.load_config().unwrap().daemon_port, 39999);
+    assert!(reopened.list_bindings().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(reopened.runtime_dir().join("local-service")).unwrap(),
+        "alive"
+    );
+    assert_eq!(
+        reopened
+            .get_scene("life-admin")
+            .unwrap()
+            .defaults
+            .vault_access,
+        VaultAccess::MetadataOnly
+    );
+    assert_eq!(reopened.list_context_items(None).unwrap()[0].id, "voice");
+    let new_vault = VaultStore::unlock_with_passphrase(&reopened, password).unwrap();
+    assert_eq!(
+        new_vault.get_metadata("food").unwrap().kind,
+        VaultItemKind::Preference
+    );
+    assert_eq!(
+        new_vault.read_blob_bytes("receipt").unwrap().0,
+        b"demo-image"
+    );
+    new_vault
+        .put_record(
+            "food",
+            VaultItemKind::Preference,
+            "Food",
+            &["life-admin".into()],
+            VaultAccess::Deny,
+            [("preference".into(), "edited".into())].into(),
+            None,
+        )
+        .unwrap();
+    let next = dir.path().join("next.pctx.enc");
+    export(&reopened, Some(&new_vault), password, &next).unwrap();
+    let last = PContextStore::new(dir.path().join("last"));
+    import(&next, last.root(), password, false).unwrap();
+    assert_eq!(last.list_context_items(None).unwrap()[0].id, "voice");
+    assert_eq!(
+        VaultStore::unlock_with_passphrase(&last, password)
+            .unwrap()
+            .reveal_secret("food")
+            .unwrap()
+            .fields["preference"],
+        "edited"
+    );
+    assert!(activate_on_empty(&receiver, &path, password).is_err());
+    assert_eq!(
+        vault.reveal_secret("food").unwrap().fields["preference"],
+        "sample-text"
+    );
+}
+
+#[test]
+fn transfer_does_not_hide_changes_made_after_inspection() {
+    let tmp = TempDir::new().unwrap();
+    let store = PContextStore::new(tmp.path().join("existing"));
+    store.init().unwrap();
+    let pass = "transfer-fixture";
+    let path = tmp.path().join("test.pctx.enc");
+    export(&store, None, pass, &path).unwrap();
+    assert!(store.can_activate_transfer().unwrap());
+    let mut scene = store.get_scene("coding").unwrap();
+    scene.name = "My modified scene".into();
+    store.save_scene(&scene).unwrap();
+    assert!(!store.can_activate_transfer().unwrap());
+    assert!(pcontext_vault::migration::activate_on_empty(&store, &path, pass).is_err());
+    assert_eq!(store.get_scene("coding").unwrap().name, "My modified scene");
+    assert!(!store.root().join("library").exists());
+}

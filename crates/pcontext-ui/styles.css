@@ -1241,3 +1241,52 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 .demo-note > div:first-child {flex:1 1 280px;min-width:0;}
 .demo-note strong {display:block;color:var(--accent-fg);font-size:13px;}
 .demo-end {max-width:530px;margin:12vh auto;line-height:1.7;}
+
+/* Model-only review. Evidence stays separate from the proposed library text. */
+.distill-tools,.distill-intro {display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;}
+.distill-intro p,.passage p {margin:5px 0 0;}
+.distill-intro div{flex:1 1 280px;}
+.distill-tools {padding:4px 0 12px;}
+.passage {display:grid;gap:12px;margin-bottom:12px;overflow-wrap:anywhere;}
+.passage .row,.passage .row-start,.distill-tools .row-start {flex-wrap:wrap;}
+.passage .mono {font-size:11px;min-width:0;word-break:break-all;}
+.passage textarea {font-size:14px;line-height:1.7;}
+.passage-result {padding:14px 0;line-height:1.6;border-top:1px solid var(--border);}
+.passage-results .row {margin-top:8px;}
+.passage blockquote,.source-quote blockquote {font-size:12px;color:var(--text-secondary);border-left:2px solid var(--accent);padding:2px 12px;line-height:1.6;margin:6px 0 0;white-space:pre-wrap;}
+.source-quote {margin-top:7px;font-size:12px;overflow-wrap:anywhere;}
+.source-quote summary {cursor:pointer;color:var(--text-secondary);}
+
+.vault-editor {width:min(620px,100%);}
+.vault-form {display:grid;gap:14px;min-width:0;}
+.vault-form .field-group,.vault-form .form-grid {margin:0;min-width:0;}
+.vault-choices{display:grid;gap:5px;padding:4px;background:var(--bg-subtle);border:1px solid var(--border);border-radius:10px;grid-template-columns:repeat(4,minmax(0,1fr));}
+.vault-choice {padding:9px 3px;min-width:0;text-align:center;font-size:12px;border:1px solid transparent;border-radius:7px;color:var(--text-secondary);background:none;cursor:pointer;}
+.vault-choice:hover {background:var(--surface-hover);}
+.vault-choice.selected {background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-fg);font-weight:600;}
+.vault-other summary,.source-quote summary{cursor:pointer;font-size:12px;color:var(--text-secondary);}
+.vault-other summary{margin-bottom:6px;}
+.vault-form .subtle,.vault-editor .modal-footer .subtle {line-height:1.55;font-size:12px;overflow-wrap:anywhere;}
+.vault-scene-picker {display:flex;flex-wrap:wrap;gap:6px;}
+.vault-file {padding:12px;background:var(--bg-subtle);border-radius:10px;border:1px dashed var(--border-strong);}
+.vault-form input[type=file]{width:100%;}
+.vault-editor .modal-footer {flex-wrap:wrap;}
+@media(max-width:560px){.vault-choices{grid-template-columns:repeat(2,minmax(0,1fr));}.vault-editor .modal-footer .row-start{margin-left:auto;}}
+
+.transfer-card {display:grid;gap:18px;max-width:900px;}
+.transfer-card .field-group,.transfer-card .form-grid,.transfer-card p {margin:0;}
+.transfer-card .row-start {flex-wrap:wrap;}
+.transfer-mode{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;}
+.transfer-mode button{display:grid;gap:5px;text-align:left;cursor:pointer;color:var(--text);background:var(--bg-subtle);border:1px solid var(--border);padding:16px;border-radius:var(--radius-md);}
+.transfer-mode button.selected {background:var(--accent-soft);border-color:var(--accent-border);color:var(--accent-fg);}
+.transfer-mode button span,.transfer-counts span {color:var(--text-secondary);font-size:12px;}
+.transfer-report {display:grid;gap:12px;overflow-wrap:anywhere;line-height:1.55;}
+.transfer-report>strong {color:var(--ok-fg);}
+.transfer-path {display:block;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace;padding:12px;background:var(--bg-subtle);border:1px solid var(--border);border-radius:var(--radius-sm);user-select:all;}
+.transfer-counts{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;}
+.transfer-counts div{display:grid;padding:10px;gap:3px;border-radius:8px;background:var(--bg-subtle);}
+.transfer-counts b{font-size:19px;}
+.transfer-advanced {margin-top:18px;}
+.transfer-advanced>summary {cursor:pointer;color:var(--text-secondary);font-size:13px;margin-bottom:12px;}
+@media(max-width:900px){.transfer-counts{grid-template-columns:repeat(3,minmax(0,1fr));}}
+@media(max-width:600px){.transfer-mode{gap:6px;}.transfer-mode button{padding:10px;}.transfer-mode button span{display:none;}.transfer-card input[type=file]{max-width:100%;}.transfer-card>*{min-width:0;}}

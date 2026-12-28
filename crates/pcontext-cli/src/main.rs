@@ -469,7 +469,7 @@ struct SyncArgs {
     /// Comma-separated tool IDs (by default, new presets are scanned only when bound)
     #[arg(long, value_delimiter = ',')]
     from: Vec<String>,
-    /// Use offline deterministic extractor only (no LLM API calls)
+    /// Use only a configured local model on loopback. Remote models are refused.
     #[arg(long)]
     offline: bool,
     /// Explicitly use an LLM provider from the environment for this run
@@ -546,6 +546,7 @@ impl From<VaultArg> for VaultAccess {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum VaultKindArg {
     Account,
+    Preference,
     Identity,
     Secret,
 }
@@ -553,6 +554,7 @@ enum VaultKindArg {
 impl From<VaultKindArg> for VaultItemKind {
     fn from(k: VaultKindArg) -> Self {
         match k {
+            VaultKindArg::Preference => VaultItemKind::Preference,
             VaultKindArg::Account => VaultItemKind::Account,
             VaultKindArg::Identity => VaultItemKind::Identity,
             VaultKindArg::Secret => VaultItemKind::Secret,
@@ -714,7 +716,11 @@ fn test_mcp(store: &PContextStore, binding: &str, as_json: bool) -> Result<()> {
     )?;
     if scope["mounted_scenes"] != json!(compiled.resolved_scenes)
         || !names.contains(&"pcontext_search")
-        || names.contains(&"pcontext_vault_request") != (b.vault.policy == VaultAccess::AskEachTime)
+        || scope["vault_scope"] != json!(compiled.vault_scope)
+        || names.contains(&"pcontext_vault_list")
+            != (compiled.vault_scope.maximum() != VaultAccess::Deny)
+        || names.contains(&"pcontext_vault_request")
+            != (compiled.vault_scope.maximum() == VaultAccess::AskEachTime)
         || names.contains(&"pcontext_memory_propose")
             != (b.write_policy == pcontext_core::WritePolicy::Propose)
     {
@@ -1753,7 +1759,7 @@ fn main() -> Result<()> {
                     if report.used_llm {
                         "llm"
                     } else {
-                        "offline-heuristic"
+                        "no successful model calls"
                     },
                     args.dry_run
                 );
@@ -1794,6 +1800,12 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+            }
+            if report.llm_failed_sessions > 0 {
+                bail!(
+                    "{} session(s) need another model attempt. Progress retained for retry.",
+                    report.llm_failed_sessions
+                );
             }
         }
 

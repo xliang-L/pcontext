@@ -154,7 +154,8 @@ impl Default for HubConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Ordered from least to most access. Intersect independent limits with min().
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum VaultAccess {
     #[default]
@@ -444,4 +445,8 @@ pub struct InboxCandidate {
     /// True when emitted by secret scrubber as a prompt to store credentials safely in L0 Vault.
     #[serde(default)]
     pub is_vault_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_model: Option<String>,
 }

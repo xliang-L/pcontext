@@ -11,6 +11,8 @@ import sys
 import tempfile
 import time
 import termios
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else 'target/debug/pcontext').resolve(strict=True)
 checks = []
@@ -154,13 +156,40 @@ def test(root):
     sessions.mkdir(parents=True)
     session = sessions / 'events.jsonl'
     session.write_text(json.dumps({'role': 'user', 'content': '工作流：检查数据库备份，再进入部署步骤。'}))
-    preview = request('sync', '--offline', '--dry-run')
-    assert preview['candidates_queued'] == 1 and request('inbox', 'list') == []
-    incoming = request('sync', '--offline')['candidates'][0]
-    assert request('inbox', 'approve', incoming['id'])['target'] == 'skill'
-    assert request('sync', '--offline', '--rescan')['candidates_queued'] == 0
-    cli('inbox', 'approve', incoming['id'], ok=False)
-    passed('offline extraction, no preview writes, accurate skill approval and deduplication')
+    assert 'Configure a model' in cli('sync', '--offline', ok=False)
+    assert request('inbox', 'list') == []
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            user = json.loads(payload['messages'][1]['content'])['user_messages'][0]
+            candidate = dict(title='部署检查', kind='skill', scenes=['coding'], skill_name='release-check',
+                             body='检查数据库备份，再进入部署步骤。', evidence=user)
+            body = json.dumps({'choices':[{'message':{'content':json.dumps({'candidates':[candidate]})}}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(('127.0.0.1', 0), Provider) as provider:
+        worker = threading.Thread(target=provider.serve_forever,daemon=True)
+        worker.start()
+        model = dict(PCONTEXT_LLM_BASE_URL=f'http://127.0.0.1:{provider.server_port}/v1',
+                     PCONTEXT_LLM_API_KEY='test-only', PCONTEXT_LLM_MODEL='fixture')
+        preview = request('sync', '--use-env', '--dry-run', extra=model)
+        assert preview['candidates_queued'] == 1 and request('inbox', 'list') == []
+        incoming = request('sync', '--use-env', extra=model)['candidates'][0]
+        assert incoming['source_quote'] and incoming['source_model']=='fixture'
+        assert request('inbox', 'approve', incoming['id'])['target'] == 'skill'
+        assert request('sync', '--use-env', '--rescan',extra=model)['candidates_queued'] == 0
+        cli('inbox', 'approve', incoming['id'], ok=False)
+        provider.shutdown()
+        worker.join()
+    passed('no-model refusal, model preview, source evidence, skill approval and deduplication')
 
     passphrase, value, backup_pass = (secrets.token_urlsafe(18) for _ in range(3))
     hidden_input(env, ['vault', 'init'], [passphrase, passphrase])

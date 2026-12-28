@@ -713,7 +713,7 @@ pub fn AssetsView(
                     </div>
                     <For
                         each=move || scenes.get()
-                        key=|s| format!("{}:{}:{}:{}", s.id, s.name, s.token_budget, s.inherits.join(","))
+                        key=|s| format!("{}:{}:{}:{}:{}:{}", s.id, s.name, s.token_budget, s.inherits.join(","),s.defaults.vault_access,s.description)
                         children=move |s| {
                             let sid_del = s.id.clone();
                             let s_edit = s.clone();
@@ -728,7 +728,7 @@ pub fn AssetsView(
                                             <strong style="font-size:13.5px;">{s.name}</strong>
                                             <span class="pill accent">{s.id}</span>
                                             <span class="pill">{format!("{} tok", s.token_budget)}</span>
-                                            <span class="pill">{format!("vault: {}", s.defaults.vault_access)}</span>
+                                            <span class="pill">{super::vault_policy_badge(&s.defaults.vault_access,lang.get())}</span>
                                             {(!s.inherits.is_empty()).then(|| view! {
                                                 <span class="subtle">{format!("↳ {}", s.inherits.join(", "))}</span>
                                             })}
@@ -1084,12 +1084,13 @@ pub fn AssetsView(
                             </div>
                         </div>
                         <div class="field-group" style="margin-bottom:12px;">
-                            <label class="field-label">{move || t("默认 L0 保险库策略", "Default Vault Policy")}</label>
-                            <select prop:value=move || sc_vault.get() on:change=move |ev| set_sc_vault.set(event_target_value(&ev))>
+                            <label class="field-label">{move || t("本场景的保险库权限上限", "Vault limit for this scene")}</label>
+                            <select id="scene-vault-limit" prop:value=move || sc_vault.get() on:change=move |ev| set_sc_vault.set(event_target_value(&ev))>
                                 <option value="deny" selected=move||sc_vault.get()=="deny">{move || t("禁止访问 (deny)", "deny")}</option>
                                 <option value="metadata-only" selected=move||sc_vault.get()=="metadata-only">{move || t("仅目录 (metadata-only)", "metadata-only")}</option>
-                                <option value="ask-each-time" selected=move||sc_vault.get()=="ask-each-time">{move || t("每次弹窗审批 (ask-each-time)", "ask-each-time")}</option>
+                                <option value="ask-each-time" selected=move||sc_vault.get()=="ask-each-time">{move || t("每次读取都需批准", "Ask every time")}</option>
                             </select>
+                            <span class="subtle">{move||t("权限收紧立即生效，包括等待审批的申请。提高上限后仍需工具和资料分别允许。","Tighter limits also apply to pending requests. Tool and item permissions are still required.")}</span>
                         </div>
                         <div class="field-group">
                             <label class="field-label">{move || t("场景说明（用于 AI 提炼自动归类）", "Description")}</label>

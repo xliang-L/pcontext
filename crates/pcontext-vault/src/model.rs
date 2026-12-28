@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum VaultItemKind {
     Account,
+    Preference,
     Identity,
     Asset,
     Secret,
@@ -17,6 +18,7 @@ pub enum VaultItemKind {
 impl std::fmt::Display for VaultItemKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            VaultItemKind::Preference => write!(f, "preference"),
             VaultItemKind::Account => write!(f, "account"),
             VaultItemKind::Identity => write!(f, "identity"),
             VaultItemKind::Asset => write!(f, "asset"),

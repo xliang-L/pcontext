@@ -61,6 +61,7 @@ pub struct McpServer {
     store: PContextStore,
     binding: HarnessBinding,
     resolved_scenes: Vec<String>,
+    vault_scope: pcontext_core::VaultScope,
     daemon_base_url: String,
     follow_daemon: bool,
     persisted: bool,
@@ -89,6 +90,7 @@ impl McpServer {
         let persisted = store.get_binding(&binding.harness).is_ok();
         let resolved_scenes = resolve_scenes(&store, &binding.scenes)?;
         Ok(Self {
+            vault_scope: pcontext_core::VaultScope::load(&store, &binding)?,
             store,
             binding,
             resolved_scenes,
@@ -146,6 +148,10 @@ impl McpServer {
                 let Ok(scenes) = resolve_scenes(&self.store, &latest.scenes) else {
                     return false;
                 };
+                let Ok(scope) = pcontext_core::VaultScope::load(&self.store, &latest) else {
+                    return false;
+                };
+                self.vault_scope = scope;
                 self.persisted = true;
                 self.binding = latest;
                 self.resolved_scenes = scenes;
@@ -311,7 +317,7 @@ impl McpServer {
             }));
         }
 
-        if self.binding.vault.policy != VaultAccess::Deny {
+        if self.vault_scope.maximum() != VaultAccess::Deny {
             tools.push(json!({
                 "name": "pcontext_vault_list",
                 "description": "List non-sensitive metadata (IDs, labels, field names, document filenames) of L0 Vault items allowed for this harness's scenes. Never returns secrets.",
@@ -323,7 +329,7 @@ impl McpServer {
             }));
         }
 
-        if self.binding.vault.policy == VaultAccess::AskEachTime {
+        if self.vault_scope.maximum() == VaultAccess::AskEachTime {
             tools.push(json!({
                 "name": "pcontext_vault_request",
                 "description": "Request specific fields or an ephemeral decrypted document path from L0 Vault. Triggers a real-time Just-in-Time (JIT) human approval prompt in PContext Desktop/Web and logs an audit entry.",
@@ -355,7 +361,8 @@ impl McpServer {
                 "harness": self.binding.harness,
                 "mounted_scenes": self.resolved_scenes,
                 "write_policy": self.binding.write_policy,
-                "vault_policy": self.binding.vault.policy.to_string(),
+                "vault_policy": self.vault_scope.maximum().to_string(),
+                "vault_scope":self.vault_scope,
                 "daemon_url": (!self.daemon_base_url.is_empty()).then_some(&self.daemon_base_url),
             })),
             "pcontext_search" => {
@@ -508,6 +515,8 @@ impl McpServer {
                     status: CandidateStatus::Pending,
                     skill_name: None,
                     is_vault_hint: false,
+                    source_quote: None,
+                    source_model: None,
                 };
                 let _guard = self.store.lock("review").map_err(|e| e.to_string())?;
                 let mut seen =
@@ -530,7 +539,7 @@ impl McpServer {
                 }))
             }
             "pcontext_vault_list" => {
-                if self.binding.vault.policy == VaultAccess::Deny {
+                if self.vault_scope.maximum() == VaultAccess::Deny {
                     return Err(format!(
                         "vault access is denied for binding '{}'",
                         self.binding.harness
@@ -569,10 +578,11 @@ impl McpServer {
                 Ok(payload)
             }
             "pcontext_vault_request" => {
-                if self.binding.vault.policy != VaultAccess::AskEachTime {
+                if self.vault_scope.maximum() != VaultAccess::AskEachTime {
                     return Err(format!(
                         "vault_request requires policy 'ask-each-time'; binding '{}' has '{}'",
-                        self.binding.harness, self.binding.vault.policy
+                        self.binding.harness,
+                        self.vault_scope.maximum()
                     ));
                 }
                 let item_id = args
@@ -704,8 +714,11 @@ mod tests {
         let mut cfg = store.load_config().unwrap();
         cfg.daemon_port = listener.local_addr().unwrap().port();
         store.save_config(&cfg).unwrap();
-        let binding =
-            HarnessBinding::new("codex", vec!["coding".to_owned()], VaultAccess::AskEachTime);
+        let binding = HarnessBinding::new(
+            "codex",
+            vec!["life-admin".to_owned()],
+            VaultAccess::AskEachTime,
+        );
         let mut server =
             McpServer::from_binding_with_daemon(store, binding, String::new()).unwrap();
         assert!(server.call_tool("pcontext_scenes", &json!({})).unwrap()["daemon_url"].is_null());

@@ -392,7 +392,8 @@ pub async fn route_check(
         "harness": binding.harness,
         "draft":req.draft.is_some(),
         "resolved_scenes": resolved_scenes,
-        "vault_policy": binding.vault.policy.to_string(),
+        "vault_policy": compiled.vault_scope.maximum(),
+        "vault_scope": compiled.vault_scope,
         "token_budget": {
             "used": compiled.estimated_tokens,
             "max": binding.projection.max_static_tokens,

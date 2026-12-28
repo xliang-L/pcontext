@@ -1,18 +1,27 @@
 use crate::{
-    api::{DistillSettingsDto, SyncReportDto},
+    api::{DistillSettingsDto, InboxCandidateDto, SyncReportDto},
     i18n::Lang,
     icons::icon_sparkles,
     ux,
 };
 use leptos::prelude::*;
+use serde::Deserialize;
 use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
+
+#[derive(Clone, Deserialize)]
+struct Preview {
+    preview_id: String,
+    candidates: Vec<InboxCandidateDto>,
+    rejected: usize,
+}
 
 #[component]
 pub fn SyncPanel(
     lang: ReadSignal<Lang>,
     sources: ReadSignal<Vec<(String, String)>>,
     provider: ReadSignal<DistillSettingsDto>,
+    demo: ReadSignal<bool>,
     on_settings: Callback<()>,
     on_done: Callback<()>,
 ) -> impl IntoView {
@@ -20,6 +29,10 @@ pub fn SyncPanel(
     let rescan = RwSignal::new(false);
     let confirm = RwSignal::new(false);
     let busy = RwSignal::new(false);
+    let trial = RwSignal::new(false);
+    let input = RwSignal::new(String::new());
+    let preview = RwSignal::new(None::<Preview>);
+    let note = RwSignal::new(None::<Result<String, String>>);
     let result = RwSignal::new(Option::<Result<SyncReportDto, String>>::None);
     let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
     let chosen = move || {
@@ -30,14 +43,14 @@ pub fn SyncPanel(
             .filter(|(key, _)| id.is_empty() || *key == id)
             .collect::<Vec<_>>()
     };
-    let run = move |offline: bool| {
+    let run = move || {
         let ids: Vec<_> = chosen().into_iter().map(|(id, _)| id).collect();
-        if busy.get_untracked() || ids.is_empty() {
+        if busy.get_untracked() || ids.is_empty() || !confirm.get_untracked() {
             return;
         }
         let cfg = provider.get_untracked();
-        let data = json!({"offline_only":offline,"rescan":rescan.get_untracked(),"harnesses":ids,
-            "expected_endpoint":(!offline).then_some(cfg.base_url),"expected_model":(!offline).then_some(cfg.model)});
+        let data = json!({"rescan":rescan.get_untracked(),"harnesses":ids,
+            "expected_endpoint":cfg.base_url,"expected_model":cfg.model});
         confirm.set(false);
         busy.set(true);
         result.set(None);
@@ -55,52 +68,165 @@ pub fn SyncPanel(
             }
         });
     };
+    let sample = move || {
+        t("我出差订车票时一向选直达，换乘的话至少留四十分钟。团队以后每次发布前都要验证备份，并指定复核人。今天先帮我把周报排个版。","When I travel I prefer direct trains and need forty minutes between connections. For every release, verify the backup and assign a reviewer. Format today's report for me.").to_owned()
+    };
+    let try_text = move || {
+        let cfg = provider.get_untracked();
+        if busy.get_untracked() || input.get_untracked().trim().is_empty() {
+            return;
+        }
+        let data = json!({"expected_endpoint":cfg.base_url,"expected_model":cfg.model,"text":input.get_untracked()});
+        busy.set(true);
+        note.set(None);
+        preview.set(None);
+        spawn_local(async move {
+            let response = ux::post("/api/distill/preview", data)
+                .await
+                .and_then(|v| serde_json::from_value::<Preview>(v).map_err(|e| e.to_string()));
+            if busy.try_set(false).is_none() {
+                match response {
+                    Ok(v) => preview.set(Some(v)),
+                    Err(e) => note.set(Some(Err(e))),
+                }
+            }
+        });
+    };
+    let queue = move || {
+        let Some(p) = preview.get_untracked() else {
+            return;
+        };
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        note.set(None);
+        spawn_local(async move {
+            let response = ux::post("/api/distill/queue", json!({"preview_id":p.preview_id})).await;
+            if busy.try_set(false).is_none() {
+                match response {
+                    Ok(v) => {
+                        let count = v["queued"].as_u64().unwrap_or_default();
+                        preview.set(None);
+                        let msg = if count == 0 {
+                            t(
+                                "这些内容已在资料库或收件箱中。",
+                                "Already in your library or inbox.",
+                            )
+                            .to_owned()
+                        } else if lang.get() == Lang::Zh {
+                            format!("已加入 {count} 条待审建议。")
+                        } else {
+                            format!("Queued {count} suggestions for review.")
+                        };
+                        note.set(Some(Ok(msg)));
+                        on_done.run(());
+                    }
+                    Err(e) => note.set(Some(Err(e))),
+                }
+            }
+        });
+    };
     view! {
         <section class="sync-panel">
-            <div class="sync-controls">
-                <select id="sync-source" aria-label=move||t("会话来源","Session source") disabled=move||busy.get()||confirm.get()
-                    prop:value=move||source.get() on:change=move|ev|source.set(event_target_value(&ev))>
-                    <option value="">{move||if sources.get().is_empty(){t("未发现会话来源","No sources found")}else{t("全部会话来源","All session sources")}}</option>
-                    <For each=move||sources.get() key=|(id,_)|id.clone() children=move|(id,name)|view!{<option value=id>{name}</option>} />
-                </select>
-                <label class="row-start muted"><input type="checkbox" id="sync-rescan" prop:checked=move||rescan.get() disabled=move||busy.get()||confirm.get()
-                    on:change=move|ev|rescan.set(event_target_checked(&ev)) />{move||t("包含已扫描的会话","Include previously scanned")}</label>
-                <div class="row-start sync-actions">
-                    <button class="btn sm" disabled=move||busy.get()||chosen().is_empty()||confirm.get()
-                        on:click=move |_|run(true)>{move||t("离线采集","Sync Offline")}</button>
-                    <button class="btn secondary sm regular-only" disabled=move||busy.get()||confirm.get()||(provider.get().enabled && chosen().is_empty())
-                        on:click=move |_|{if provider.get().enabled{confirm.set(true);}else{on_settings.run(());}}>
-                        {icon_sparkles()}
-                        {move||if provider.get().enabled{t("LLM 智能提炼","Distill with LLM")}else{t("配置提炼模型","Configure model")}}
-                    </button>
+            {move || if demo.get(){
+                view!{<p class="muted">{t("预置的审核示例，未调用模型。","Prepared suggestions for this walkthrough. No model was called.")}</p>}.into_any()
+            } else if !provider.get().enabled {
+                view!{<div class="card distill-intro">
+                    <div><strong>{t("选一个模型，先试一段文字","Choose a model and try a passage")}</strong>
+                    <p class="muted">{t("支持本机模型或兼容的 API。未配置时不会扫描会话或自动生成建议。","Use a local model or a compatible API. No scans or suggestions until a model is configured.")}</p></div>
+                    <button class="btn sm" on:click=move |_|on_settings.run(())>{t("配置提炼模型","Configure model")}</button>
+                </div>}.into_any()
+            }else{
+                view!{
+                    <div class="distill-tools">
+                        <div class="row-start">
+                            <button class=move||if trial.get(){"btn sm"}else{"btn secondary sm"} disabled=move||busy.get() on:click=move |_|{
+                                trial.update(|v| *v = !*v);confirm.set(false);result.set(None);
+                                if input.get_untracked().is_empty(){input.set(sample());}
+                            }>{icon_sparkles()}{move||if trial.get(){t("返回会话提炼","Back to sessions")}else{t("试提炼","Try a passage")}}</button>
+                            <button class="btn ghost sm" disabled=move||busy.get() on:click=move |_|on_settings.run(())>{provider.get().model}</button>
+                        </div>
+                        <Show when=move||!trial.get()>
+                            <div class="sync-controls">
+                                <select id="sync-source" aria-label=move||t("会话来源","Session source") disabled=move||busy.get()||confirm.get()
+                                    prop:value=move||source.get() on:change=move|ev|{source.set(event_target_value(&ev));result.set(None);}>
+                                    <option value="">{move||if sources.get().is_empty(){t("未发现会话来源","No sources found")}else{t("全部会话来源","All session sources")}}</option>
+                                    <For each=move||sources.get() key=|(id,_)|id.clone() children=move|(id,name)|view!{<option value=id>{name}</option>} />
+                                </select>
+                                <label class="row-start muted"><input type="checkbox" id="sync-rescan" prop:checked=move||rescan.get() disabled=move||busy.get()||confirm.get()
+                                    on:change=move|ev|rescan.set(event_target_checked(&ev)) />{move||t("包含已扫描的会话","Include previously scanned")}</label>
+                                <button class="btn sm" disabled=move||busy.get()||confirm.get()||chosen().is_empty()
+                                    on:click=move |_|{result.set(None);confirm.set(true);}>{move||t("模型提炼","Distill sessions")}</button>
+                            </div>
+                        </Show>
+                    </div>
+                }.into_any()
+            }}
+            <Show when=move||trial.get() && !demo.get() && provider.get().enabled>
+                <div class="card passage">
+                    <label class="field-label" for="passage-input">{move||t("只发送下方文字和场景说明，不读取历史会话。请勿填写秘密。","Only this passage and scene descriptions will be sent. No session history. Keep secrets out.")}</label>
+                    <textarea id="passage-input" rows="4" disabled=move||busy.get() prop:value=move||input.get() on:input=move|ev|{input.set(event_target_value(&ev));preview.set(None);note.set(None);} />
+                    <div class="row">
+                        <span class="subtle mono">{move||format!("{}  ·  {}",provider.get().model,provider.get().base_url)}</span>
+                        <div class="row-start">
+                            <button class="btn ghost sm" disabled=move||busy.get() on:click=move |_|{input.set(sample());preview.set(None);note.set(None);}>{move||t("换回示例","Use example")}</button>
+                            <button class="btn sm" disabled=move||busy.get()||input.get().trim().is_empty() on:click=move |_|try_text()>{move||t("发送并预览","Send and preview")}</button>
+                        </div>
+                    </div>
+                    {move||preview.get().map(|p|{
+                        let count=p.candidates.len();
+                        view!{
+                            <div class="passage-results">
+                                {(p.rejected>0).then(||view!{<p class="feedback error">{t("缺少原文或格式不符的建议已过滤。","Suggestions without evidence or in the wrong format were filtered.")}</p>})}
+                                {(count==0).then(||view!{<div class="muted">{t("没有可长期保留的建议。未写入任何内容。","No lasting preferences or rules found. Nothing was saved.")}</div>})}
+                                {p.candidates.into_iter().map(|c|view!{
+                                    <div class="passage-result">
+                                        <div class="row-start"><span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("记忆","Memory")}}</span>
+                                            <strong>{c.title}</strong><span class="pill">{c.scenes.join(", ")}</span></div>
+                                        <p>{c.body}</p>
+                                        <blockquote>{c.source_quote}</blockquote>
+                                    </div>
+                                }).collect_view()}
+                                {(count>0).then(||view!{
+                                    <div class="row"><div class="muted">{t("预览未保存。加入后仍需逐条审核。","Preview only. Review each suggestion in the inbox.")}</div>
+                                    <button class="btn sm" disabled=move||busy.get() on:click=move |_|queue()>{t("加入待审","Queue for review")}</button></div>
+                                })}
+                            </div>
+                        }
+                    })}
+                    {move||note.get().map(|r|match r{
+                        Ok(s)=>view!{<p role="status" class="feedback ok">{s}</p>}.into_any(),
+                        Err(e)=>view!{<p role="alert" class="feedback error">{e}</p>}.into_any()
+                    })}
                 </div>
-            </div>
+            </Show>
             <Show when=move||confirm.get()>
                 <div class="sync-report">
-                    <strong>{move||t("确认发送会话片段","Confirm sending excerpts")}</strong>
+                    <strong>{move||t("确认发送用户消息","Confirm sending user messages")}</strong>
                     <div>{move||chosen().into_iter().map(|(_,n)|n).collect::<Vec<_>>().join(" · ")} " → " {move||format!("{} · {}",provider.get().model,provider.get().base_url)}</div>
-                    <p>{move||t("每个来源最多读取最近 20 个会话。会先过滤常见密钥，但仍可能包含私密信息。","Up to 20 recent sessions per source. Local filtering catches common keys but may miss private details.")}</p>
+                    <p>{move||t("每个来源最多 20 个会话。仅发送近期用户原话和场景说明，跳过助手回复与检测到的密钥。过滤仍可能遗漏隐私。","Up to 20 sessions per source. Only recent user messages and scene descriptions are sent. Assistant replies and detected secrets are skipped. Filtering can miss private details.")}</p>
                     <div class="row-start">
-                        <button class="btn sm" on:click=move |_|run(false)>{move||t("确认发送并提炼","Send and distill")}</button>
+                        <button class="btn sm" on:click=move |_|run()>{move||t("确认发送并提炼","Send and distill")}</button>
                         <button class="btn ghost sm" data-dismiss="" on:click=move |_|confirm.set(false)>{move||t("取消","Cancel")}</button>
                     </div>
                 </div>
             </Show>
             <div role="status" aria-live="polite">
-                <Show when=move||busy.get()><div class="sync-report">{move||t("正在采集和过滤会话…","Scanning and filtering sessions…")}</div></Show>
+                <Show when=move||busy.get()><div class="sync-report">{move||t("正在处理，请稍候…","Working…")}</div></Show>
                 {move||result.get().map(|outcome|match outcome{
                     Err(e)=>view!{<div class="sync-report sync-error">{e}</div>}.into_any(),
                     Ok(rep)=>{
-                        let mode=if rep.used_llm && rep.llm_failed_sessions>0 {t("模型与离线","LLM and offline")} else if rep.used_llm {"LLM"} else if rep.llm_configured && rep.llm_failed_sessions>0 {t("已回退离线","Offline fallback")}else{t("离线","Offline")};
                         let count=rep.sessions_scanned;
                         let summary=if count==0 {
                             t("没有新的有效会话。如需重试，请勾选「包含已扫描的会话」。","No new readable sessions. Select “Include previously scanned” to retry.").to_owned()
                         } else if lang.get()==Lang::Zh{
-                            format!("{mode} · 读取 {count} 个会话 · 脱敏 {} 处 · 跳过 {} 条重复 · 新增 {} 条待审",rep.secrets_scrubbed,rep.duplicates_skipped,rep.candidates_queued)
+                            format!("模型完成 {} / {count} 个会话 · 脱敏 {} 处 · 跳过 {} 条重复 · 过滤 {} 条 · 新增 {} 条待审",rep.llm_succeeded_sessions,rep.secrets_scrubbed,rep.duplicates_skipped,rep.rejected,rep.candidates_queued)
                         }else{
-                            format!("{mode} · {count} sessions · {} redactions · {} duplicates · {} new",rep.secrets_scrubbed,rep.duplicates_skipped,rep.candidates_queued)
+                            format!("Model completed {} / {count} sessions · {} redactions · {} duplicates · {} rejected · {} new",rep.llm_succeeded_sessions,rep.secrets_scrubbed,rep.duplicates_skipped,rep.rejected,rep.candidates_queued)
                         };
                         view!{<div class="sync-report">{summary}
+                            {(rep.llm_failed_sessions>0).then(||view!{<div class="feedback error">{t("部分会话提炼失败，进度已保留，请重试。","Some sessions failed. Retry to process them.")}</div>})}
                             {(!rep.warnings.is_empty()).then(|| view!{
                                 <details><summary>{t("查看采集提示","View scan warnings")} " (" {rep.warnings.len()} ")"</summary>
                                     {rep.warnings.into_iter().map(|w|view!{<div>{w}</div>}).collect_view()}

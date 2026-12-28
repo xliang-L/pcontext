@@ -11,6 +11,8 @@ use crate::{VaultAccess, WritePolicy};
 pub struct CompiledContext {
     pub harness: String,
     pub resolved_scenes: Vec<String>,
+    #[serde(default)]
+    pub vault_scope: crate::VaultScope,
     pub static_markdown: String,
     pub skills: Vec<SkillMeta>,
     pub estimated_tokens: usize,
@@ -76,7 +78,7 @@ fn fingerprint_projection(scenes: &[String], md: &str, skills: &[SkillMeta]) -> 
 }
 
 /// Keep the list in sync with the binding's MCP permissions.
-fn mcp_instructions(binding: &HarnessBinding) -> String {
+fn mcp_instructions(binding: &HarnessBinding, access: VaultAccess) -> String {
     if !binding.projection.mcp {
         return String::new();
     }
@@ -84,9 +86,9 @@ fn mcp_instructions(binding: &HarnessBinding) -> String {
     if binding.write_policy == WritePolicy::Propose {
         text.push_str(" Suggest lessons for review with `pcontext_memory_propose`.");
     }
-    if binding.vault.policy != VaultAccess::Deny {
+    if access != VaultAccess::Deny {
         text.push_str(" `pcontext_vault_list` lists permitted metadata.");
-        if binding.vault.policy == VaultAccess::AskEachTime {
+        if access == VaultAccess::AskEachTime {
             text.push_str(
                 " Use `pcontext_vault_request` only for required fields with human approval.",
             );
@@ -201,6 +203,7 @@ fn compile_snapshot(
     binding: &HarnessBinding,
 ) -> Result<CompiledContext> {
     let resolved_scenes = resolve_graph(&snapshot.scenes, &binding.scenes)?;
+    let vault_scope = crate::VaultScope::from_catalog(&snapshot.scenes, binding)?;
     let scene_set: HashSet<_> = resolved_scenes.iter().map(String::as_str).collect();
     let mut scene_budget: HashMap<_, _> = resolved_scenes
         .iter()
@@ -256,10 +259,10 @@ fn compile_snapshot(
             .map(|s| format!("`{s}`"))
             .collect::<Vec<_>>()
             .join(", "),
-        binding.vault.policy
+        vault_scope.maximum()
     ));
 
-    let mut footer = mcp_instructions(binding);
+    let mut footer = mcp_instructions(binding, vault_scope.maximum());
     if estimate_tokens(&md) + estimate_tokens(&footer) > max_tokens {
         md = format!("# PContext · {}\n\n", binding.harness);
     }
@@ -384,6 +387,7 @@ fn compile_snapshot(
     Ok(CompiledContext {
         harness: binding.harness.clone(),
         resolved_scenes,
+        vault_scope,
         static_markdown: md,
         skills,
         estimated_tokens,

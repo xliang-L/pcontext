@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -17,9 +17,9 @@ use pcontext_adapters::{
     AdapterRegistry, AdapterSource, AdapterSpec, ConfigFormat, InstructionMode,
 };
 use pcontext_core::{
-    compile_for_binding, new_context_item, resolve_scenes, slugify, ApprovedOutcome, ContextKind,
-    CoreError, DistillSettings, HarnessBinding, ItemStatus, Priority, Scene, SceneDefaults,
-    SearchIndex, VaultAccess, WritePolicy,
+    compile_for_binding, new_context_item, slugify, ApprovedOutcome, ContextKind, CoreError,
+    DistillSettings, HarnessBinding, ItemStatus, Priority, Scene, SceneDefaults, SearchIndex,
+    VaultAccess, VaultScope, WritePolicy,
 };
 use pcontext_distill::{run_sync, test_llm_connection, LlmDistillConfig, SyncOptions};
 use pcontext_vault::{zeroize_and_remove_file, AuditLog, AuditOutcome, VaultItemKind, VaultStore};
@@ -58,6 +58,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings", get(get_settings).post(save_settings))
         .route("/settings/test-llm", post(test_llm_settings))
         .route("/backup", post(crate::migration::run))
+        .route("/backup/send", post(crate::transfer::send))
+        .route(
+            "/backup/inspect",
+            post(crate::transfer::inspect).layer(axum::extract::DefaultBodyLimit::max(
+                crate::transfer::MAX_FILE + 8192,
+            )),
+        )
+        .route("/backup/receive", post(crate::transfer::receive))
         // Scenes (Full CRUD)
         .route("/scenes", get(list_scenes).post(create_scene))
         .route("/scenes/:id", put(update_scene).delete(delete_scene))
@@ -99,6 +107,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Cross-Harness Sync / Distillation & Review Inbox
         .route("/sync", post(trigger_sync))
+        .route("/distill/preview", post(crate::distill_preview::preview))
+        .route("/distill/queue", post(crate::distill_preview::queue))
         .route("/inbox", get(list_inbox))
         .route("/inbox/batch", post(batch_inbox))
         .route("/inbox/:id/approve", post(approve_inbox))
@@ -155,8 +165,10 @@ async fn enforce_loopback_origin(
     if state.demo_end.is_some() {
         let path = req.uri().path().trim_start_matches("/api/");
         let feature = path.trim_start_matches('/').split('/').next().unwrap_or("");
-        if matches!(feature, "backup" | "vault" | "adapters")
-            || (feature == "settings" && req.method() != axum::http::Method::GET)
+        if matches!(
+            feature,
+            "backup" | "vault" | "adapters" | "sync" | "distill"
+        ) || (feature == "settings" && req.method() != axum::http::Method::GET)
         {
             return api_err(StatusCode::FORBIDDEN,"体验模式仅使用示例资料，不支持外部目录、模型或凭据。 / This feature is disabled in the disposable demo.").into_response();
         }
@@ -335,7 +347,7 @@ async fn auth_session(State(state): State<AppState>, Json(req): Json<AuthSession
     resp
 }
 
-fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+pub(crate) fn api_err(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "error": msg.into() })))
 }
 
@@ -487,6 +499,8 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
                 binding_budgets.insert(
                     b.harness.clone(),
                     json!({
+                        "vault_policy":comp.vault_scope.maximum(),
+                        "vault_scope":comp.vault_scope,
                         "used": comp.estimated_tokens,
                         "max": b.projection.max_static_tokens,
                         "included_items": comp.included_items,
@@ -1475,7 +1489,7 @@ async fn trigger_sync(
     let bin = state.pcontext_bin.clone();
     let mut opts = SyncOptions {
         harnesses: req.harnesses,
-        offline_only: req.offline_only || state.demo_end.is_some(),
+        offline_only: req.offline_only,
         rescan: req.rescan,
         dry_run: req.dry_run,
         ..Default::default()
@@ -1483,13 +1497,13 @@ async fn trigger_sync(
 
     let report = tokio::task::spawn_blocking(move || {
         let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
-        if !opts.offline_only && req.expected_endpoint.is_some() {
+        if !opts.offline_only || req.expected_endpoint.is_some() {
             let cfg = store.load_config()?.distill;
             if req.expected_endpoint.as_deref() != Some(&cfg.base_url) || req.expected_model.as_deref() != Some(&cfg.model) || !cfg.enabled {
                 return Err(pcontext_distill::DistillError::Distill("模型设置已变更，请刷新后重试。 / Model settings changed. Reload and try again.".into()));
             }
             opts.llm_config = Some(LlmDistillConfig::from_hub_or_env(&cfg).ok_or_else(||pcontext_distill::DistillError::Distill(
-                "未找到可用的模型密钥，请检查设置或选择离线采集。 / Check your provider key or choose offline sync.".into()
+                "未找到可用的模型密钥，请检查设置。 / Check your provider key and model settings.".into()
             ))?);
         }
         run_sync(&store, &registry, &home, &opts)
@@ -1704,35 +1718,20 @@ async fn vault_list_items(
     headers: HeaderMap,
     Query(q): Query<VaultListQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let allowed_scenes = if let Some(ref binding_name) = q.binding {
+    let scope = if let Some(ref name) = q.binding {
         let binding = state
             .store
-            .get_binding(binding_name)
+            .get_binding(name)
             .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
-        if !binding.enabled || !binding.projection.mcp || binding.vault.policy == VaultAccess::Deny
-        {
+        let scope = VaultScope::load(&state.store, &binding)
+            .map_err(|e| api_err(StatusCode::FORBIDDEN, e.to_string()))?;
+        if scope.maximum() == VaultAccess::Deny {
             return Err(api_err(
                 StatusCode::FORBIDDEN,
-                format!("vault access denied for binding '{binding_name}'"),
+                "Tool or scene denies vault access",
             ));
         }
-        let resolved = resolve_scenes(&state.store, &binding.scenes)
-            .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let allowed_set: HashSet<&str> = binding
-            .vault
-            .allowed_scenes
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let scoped: Vec<String> = if allowed_set.is_empty() {
-            resolved
-        } else {
-            resolved
-                .into_iter()
-                .filter(|s| allowed_set.contains(s.as_str()))
-                .collect()
-        };
-        Some(scoped)
+        Some(scope)
     } else {
         require_admin(&state, &headers)?;
         None
@@ -1743,16 +1742,29 @@ async fn vault_list_items(
         return Err(api_err(StatusCode::LOCKED, "vault is locked"));
     };
     let mut items = vault
-        .list_metadata(allowed_scenes.as_deref())
+        .list_metadata(None)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if q.binding.is_some() {
-        items.retain(|item| item.policy != VaultAccess::Deny);
+    if let Some(scope) = scope {
+        items.retain_mut(|item| {
+            // Do not leak other scene labels or advertise more access than the caller has.
+            item.scenes
+                .retain(|id| scope.access(id) != VaultAccess::Deny);
+            let ceiling = item
+                .scenes
+                .iter()
+                .map(|id| scope.access(id))
+                .max()
+                .unwrap_or_default();
+            item.policy = item.policy.min(ceiling);
+            item.policy != VaultAccess::Deny
+        });
     }
     Ok(Json(json!({ "items": items })))
 }
 
 #[derive(Deserialize)]
 struct VaultPutRecordReq {
+    #[serde(default)]
     id: String,
     kind: VaultItemKind,
     label: String,
@@ -1786,9 +1798,12 @@ fn default_ask() -> VaultAccess {
 async fn vault_put_record(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<VaultPutRecordReq>,
+    Json(mut req): Json<VaultPutRecordReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     require_admin(&state, &headers)?;
+    if req.id.trim().is_empty() {
+        req.id = format!("item-{}", Uuid::new_v4().simple());
+    }
     let scenes = if req.scenes.is_empty() {
         vec!["life-admin".to_string()]
     } else {
@@ -1880,6 +1895,7 @@ async fn vault_update_record(
 
 #[derive(Deserialize)]
 struct VaultPutAssetReq {
+    #[serde(default)]
     id: String,
     label: String,
     #[serde(default)]
@@ -1895,8 +1911,11 @@ struct VaultPutAssetReq {
 
 async fn vault_put_asset(
     State(state): State<AppState>,
-    Json(req): Json<VaultPutAssetReq>,
+    Json(mut req): Json<VaultPutAssetReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.id.trim().is_empty() {
+        req.id = format!("file-{}", Uuid::new_v4().simple());
+    }
     let bytes = B64
         .decode(req.content_base64.trim())
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, format!("invalid base64: {e}")))?;
@@ -1907,6 +1926,12 @@ async fn vault_put_asset(
     };
 
     let bytes = zeroize::Zeroizing::new(bytes);
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(api_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "File exceeds 16 MiB",
+        ));
+    }
     state
         .store
         .validate_scenes(&scenes)
@@ -2081,10 +2106,9 @@ async fn request_vault_approval(
         .get_binding(&req.harness)
         .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
 
-    if !binding.enabled
-        || !binding.projection.mcp
-        || binding.vault.policy != VaultAccess::AskEachTime
-    {
+    let vault_scope = VaultScope::load(&state.store, &binding)
+        .map_err(|e| api_err(StatusCode::FORBIDDEN, e.to_string()))?;
+    if vault_scope.maximum() != VaultAccess::AskEachTime {
         let _ = audit.record(
             &req.harness,
             "-",
@@ -2096,19 +2120,9 @@ async fn request_vault_approval(
         );
         return Err(api_err(
             StatusCode::FORBIDDEN,
-            format!("binding '{}' vault policy blocks requests", req.harness),
+            "Tool or scene blocks this request",
         ));
     }
-
-    let resolved_scenes = resolve_scenes(&state.store, &binding.scenes)
-        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let allowed_scenes: HashSet<&str> = resolved_scenes
-        .iter()
-        .filter(|s| {
-            binding.vault.allowed_scenes.is_empty() || binding.vault.allowed_scenes.contains(*s)
-        })
-        .map(String::as_str)
-        .collect();
     if req.reason.trim().is_empty() || (req.fields.is_empty() && !req.include_blob) {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -2129,10 +2143,20 @@ async fn request_vault_approval(
                 "vault is locked; notified PContext Desktop/Web UI — unlock the vault and retry",
             ));
         };
-        let meta = vault
+        // Check the scene before disclosing the existence of a field or attachment.
+        let permitted = vault
             .get_metadata(&req.item_id)
-            .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
-        if meta.policy != VaultAccess::AskEachTime {
+            .ok()
+            .filter(|meta| meta.policy == VaultAccess::AskEachTime)
+            .and_then(|meta| {
+                let scene = meta
+                    .scenes
+                    .iter()
+                    .find(|id| vault_scope.access(id) == VaultAccess::AskEachTime)?
+                    .clone();
+                Some((meta, scene))
+            });
+        let Some((meta, scene)) = permitted else {
             let _ = audit.record(
                 &req.harness,
                 "-",
@@ -2144,9 +2168,9 @@ async fn request_vault_approval(
             );
             return Err(api_err(
                 StatusCode::FORBIDDEN,
-                "Item policy blocks secret access",
+                "Item or scene blocks this request",
             ));
-        }
+        };
         if (req.include_blob && !meta.has_blob)
             || req.fields.iter().any(|f| !meta.field_names.contains(f))
         {
@@ -2155,29 +2179,6 @@ async fn request_vault_approval(
                 "Requested field or asset is unavailable",
             ));
         }
-        let scene = meta
-            .scenes
-            .iter()
-            .find(|s| allowed_scenes.contains(s.as_str()))
-            .cloned();
-        let Some(scene) = scene else {
-            let _ = audit.record(
-                &req.harness,
-                "-",
-                &req.item_id,
-                &req.fields,
-                &req.reason,
-                AuditOutcome::BlockedByPolicy,
-                None,
-            );
-            return Err(api_err(
-                StatusCode::FORBIDDEN,
-                format!(
-                    "vault item '{}' is outside allowed scenes for '{}'",
-                    req.item_id, req.harness
-                ),
-            ));
-        };
         (meta.label, scene, meta.updated_at)
     };
 
@@ -2212,21 +2213,25 @@ async fn request_vault_approval(
 
     match decision {
         Ok(Ok(dec)) if dec.approved => {
-            // Binding and item permissions can change while a prompt is open.
+            // Recheck against the exact scene shown to the user and retain the same
+            // guards until release. No locks are held while waiting for a decision.
+            let guard = state.vault.lock().unwrap();
+            let locked = |domain| {
+                state
+                    .store
+                    .lock(domain)
+                    .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))
+            };
+            let _vault = locked("vault-write")?;
+            let _scenes = locked("scenes")?;
+            let _bindings = locked("bindings")?;
             let current = state.store.get_binding(&req.harness).ok().filter(|b| {
-                b.enabled
-                    && b.projection.mcp
-                    && b.vault.policy == VaultAccess::AskEachTime
-                    && (b.vault.allowed_scenes.is_empty()
-                        || b.vault.allowed_scenes.contains(&matched_scene))
-                    && resolve_scenes(&state.store, &b.scenes)
-                        .is_ok_and(|scenes| scenes.contains(&matched_scene))
+                VaultScope::load(&state.store, b)
+                    .is_ok_and(|scope| scope.access(&matched_scene) == VaultAccess::AskEachTime)
             });
-            let still_valid = state
-                .vault
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref()?.get_metadata(&req.item_id).ok())
+            let still_valid = guard
+                .as_ref()
+                .and_then(|v| v.get_metadata(&req.item_id).ok())
                 .is_some_and(|m| {
                     m.policy == VaultAccess::AskEachTime
                         && m.updated_at == version
@@ -2255,7 +2260,6 @@ async fn request_vault_approval(
                 .ttl_seconds
                 .clamp(1, current.vault.ephemeral_ttl_seconds.clamp(1, 300));
             let (fields_map, lease_opt) = {
-                let guard = state.vault.lock().unwrap();
                 let Some(ref vault) = *guard else {
                     return Err(api_err(
                         StatusCode::LOCKED,

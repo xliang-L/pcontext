@@ -209,7 +209,7 @@ async function empty({page,button,nav,shot,start,cmd,home}){
   await shot('07-light-narrow',860,580);
   pass('language and theme survive refresh');
   await nav('Settings');
-  await page.locator('#archive-file').waitFor();
+  await page.locator('#provider-key').waitFor();
   await shot('08-settings-en',1160,760);
   const ctx=page.context();
   const loginCookie=(await ctx.cookies(new URL('/api/overview',page.url()).href)).find(c=>c.httpOnly && c.path==='/api');
@@ -242,7 +242,9 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   cmd('attach','claude-code','--scenes','coding');
   cmd('attach','codex','--scenes','coding');
   cmd('attach','dsh','--scenes','life-admin','--vault','ask-each-time');
-  cmd('sync','--offline');
+  // Existing profiles may still contain a legacy hint. New extraction requires a model.
+  put('.pcontext/inbox/deploy-upgrade.toml', 'id="deploy-upgrade"\nkind="methodology"\ntitle="发布质量"\nbody="以后每次发布生产代码前必须执行完整测试并核实回滚路径。"\nscenes=["coding"]\nproposed_by="distill:dsh"\ncreated_at="2026-12-20T12:00:00Z"');
+  put('.pcontext/inbox/legacy-hint.toml','id="legacy-hint"\nkind="memory"\ntitle="Filtered"\nbody="Filtered"\nscenes=["life-admin"]\nproposed_by="scrubber:dsh"\nis_vault_hint=true\ncreated_at="2026-12-20T11:00:00Z"');
   const {api}=await start();
   const card=page.locator('.harness-card').filter({hasText:'Claude Code'});
   await card.getByText('待同步',{exact:true}).waitFor();
@@ -333,17 +335,12 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   pass('external edits block saving until comparison and snapshot restore reverses the change');
   await page.setViewportSize({width:1160,height:760});
   await nav('提炼收件箱');
-  await page.locator('#sync-source').selectOption('dsh');
-  await button('离线采集').click();
-  await page.locator('.sync-report').getByText(/没有新的有效会话/).first().waitFor();
-  await page.locator('#sync-rescan').check();
-  const [rescan]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync') && r.ok()),button('离线采集').click()]);
-  assert.equal((await rescan.json()).report.duplicates_skipped,2);
-  await page.locator('.sync-report').filter({hasText:'新增 0 条待审'}).waitFor();
+  await button('配置提炼模型').waitFor();
+  assert.equal(await button('离线采集').count(),0);
   assert.equal((await api('inbox')).candidates.length,2);
-  await shot('14b-harvest',860,580);
+  await shot('14b-no-model',860,580);
   await page.setViewportSize({width:1160,height:760});
-  pass('selecting a source, retrying unchanged sessions and deduplicating explicitly');
+  pass('disabled extraction does not generate rules without a model');
   await page.locator('details.related-entry summary').first().click();
   await shot('15-review');
   await button('保留原 ID 更新').click();
@@ -370,9 +367,10 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   await inputs.first().fill('test-passphrase');
   await inputs.first().press('Enter');
   await page.locator('.modal-panel').waitFor();
-  assert.equal(await page.locator('.modal-panel select').first().inputValue(),'secret','vault hint displays actual record type');
-  await page.locator('.modal-panel [placeholder="cn-identity"]').fill('demo-item');
-  await page.locator('.modal-panel [placeholder="个人实名资料"]').fill('测试记录');
+  await page.locator('.vault-choice.selected').filter({hasText:'自定义'}).waitFor();
+  await page.locator('.vault-other summary').click();
+  await page.locator('#vault-id').fill('demo-item');
+  await page.locator('#vault-label').fill('测试记录');
   await page.locator('.modal-panel .kv-row input[type=password]').first().fill('demo-value');
   await button('加密保存').click();
   await page.locator('.modal-panel').waitFor({state:'hidden'});
@@ -381,10 +379,10 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   assert.equal((await api('vault/items')).items[0].kind,'secret');
   await shot('17-vault-open');
   pass('vault hint survives lock and cancel, disappears only after encrypted save');
-  const record=page.locator('.list-row').filter({hasText:'demo-item'});
+  const record=page.locator('.list-row').filter({hasText:'测试记录'});
   await button('编辑',record).click();
-  assert.equal(await page.locator('.modal-panel select').first().inputValue(),'secret','edit displays persisted record type');
-  await page.locator('.modal-panel [placeholder="个人实名资料"]').fill('旧网页草稿');
+  await page.locator('.vault-editor .pill').filter({hasText:'自定义'}).waitFor();
+  await page.locator('#vault-label').fill('旧网页草稿');
   execFileSync(binary,['vault','edit','demo-item','--label','由 CLI 更新'],{
     env:{...env,PCONTEXT_VAULT_PASSPHRASE:'test-passphrase'},timeout:15000
   });
@@ -392,13 +390,14 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   assert.equal(changed.status(),409);
   await page.locator('.toast-floating:visible').filter({hasText:'条目已在其他位置修改'}).waitFor();
   assert.equal((await api('vault/items')).items[0].label,'由 CLI 更新');
-  assert.equal(await page.locator('.modal-panel [placeholder="个人实名资料"]').inputValue(),'旧网页草稿');
+  assert.equal(await page.locator('#vault-label').inputValue(),'旧网页草稿');
   await shot('17b-stale-editor',860,580);
   await page.keyboard.press('Escape');
   await page.locator('.modal-panel').waitFor({state:'hidden'});
   await page.setViewportSize({width:1160,height:760});
   pass('a stale vault editor preserves the new CLI version and its local draft');
-  await nav('设置');
+  await nav('备份与换机');
+  await page.locator('.transfer-advanced > summary').click();
   await page.locator('#archive-pass').fill('transfer-fixture');
   await page.locator('#archive-repeat').fill('transfer-fixture');
   await button('导出加密备份').click();
@@ -438,7 +437,7 @@ async function demo({page,button,nav,shot,start,home,put,text}) {
   assert(!(await button('添加其他工具').isVisible()));
   await shot('21-demo');
   await shot('22-demo-narrow',860,580);
-  for(const feature of ['settings','vault/init','adapters','settings/test-llm','backup']){
+  for(const feature of ['settings','vault/init','adapters','settings/test-llm','backup','backup/send','backup/inspect','backup/receive','distill/preview','distill/queue','sync']){
     const blocked=await page.context().request.post(base+'/api/'+feature,{data:{}});
     assert.equal(blocked.status(),403);
   }
@@ -489,9 +488,11 @@ async function model({page,button,nav,shot,start,put,text}) {
     for await(const part of req)body+=part;
     const data=JSON.parse(body);
     received.push({url:req.url,body,authorization:req.headers.authorization});
-    const content=data.messages[0].role==='user'?'OK':JSON.stringify({candidates:[
-      {kind:'methodology',title:'模拟模型建议',body:'合并数据库变更前在临时库演练回滚。',scenes:['coding']},
-      {kind:'memory',title:'过滤测试',body:'密码：DROPME9001',scenes:['coding']}
+    const check=data.messages[0].role==='user';
+    const evidence=check?'':JSON.parse(data.messages[1].content).user_messages[0];
+    const content=check?'OK':JSON.stringify({candidates:[
+      {kind:'methodology',title:'模拟模型建议',body:evidence,scenes:['coding'],evidence},
+      ...(evidence==='模型的试提炼示例。'?[{kind:'memory',title:'过滤测试',body:'密码：DROPME9001',scenes:['coding'],evidence}]:[])
     ]});
     res.writeHead(badReply?503:200,{'Content-Type':'application/json'});
     res.end(JSON.stringify({choices:[{message:{content}}]}));
@@ -526,47 +527,195 @@ async function model({page,button,nav,shot,start,put,text}) {
     pass('loopback connection test uses a disposable key without persisting it or sending any session');
     await nav('提炼收件箱');
     await page.locator('#sync-source').selectOption('dsh');
-    await button('LLM 智能提炼').click();
+    await button('模型提炼').click();
     await page.locator('.sync-report').filter({hasText:'fixture-model'}).waitFor();
     await shot('19-model-consent',860,580);
     await button('取消',page.locator('.sync-panel')).click();
     assert.equal(received.length,1);
     assert.equal((await api('inbox')).candidates.length,0);
-    await button('LLM 智能提炼').click();
+    await button('模型提炼').click();
     const [report]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')&&r.ok()),button('确认发送并提炼').click()]);
     const result=(await report.json()).report;
     assert.equal(result.used_llm,true);
     assert.equal(result.secrets_scrubbed,1);
-    assert.equal(result.candidates_queued,2);
+    assert.equal(result.candidates_queued,1);
     assert.equal(received.length,2);
     assert(received[1].body.includes('数据库变更'));
     assert(!received[1].body.includes('FAKEFIXTURE') && !received[1].body.includes('其他工具的无关资料'));
     assert.equal(received[1].authorization,undefined);
     const inbox=(await api('inbox')).candidates;
-    assert(inbox.some(c=>c.title==='模拟模型建议') && inbox.some(c=>c.is_vault_hint));
-    assert(!JSON.stringify(inbox).includes('DROPME9001'));
+    assert.equal(inbox.length,1);assert.equal(inbox[0].title,'模拟模型建议');assert(inbox[0].source_quote.includes('演练回滚'));
+    await button('试提炼').click();
+    await page.locator('#passage-input').fill('模型的试提炼示例。');
+    await button('发送并预览').click();
+    await page.locator('.passage-result').waitFor();
+    assert.equal((await api('inbox')).candidates.length,1);
+    assert.equal(await page.locator('.passage-result').count(),1);
+    assert(!(await page.locator('.passage').innerText()).includes('DROPME9001'));
+    await button('加入待审').click();
+    await page.locator('.passage .feedback.ok').waitFor();
+    assert.equal((await api('inbox')).candidates.length,2);
+    await button('返回会话提炼').click();
+    await page.locator('#sync-source').selectOption('dsh');
     pass('model selection and consent, cancel, local filtering, source isolation and output validation');
     badReply=true;
     put('.dsh/sessions/today/new.jsonl',JSON.stringify({role:'user',content:'每次生产部署之前必须再次核对目标环境。'}));
-    await button('LLM 智能提炼').click();
+    await button('模型提炼').click();
     const [fallback]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')&&r.ok()),button('确认发送并提炼').click()]);
     const failed=(await fallback.json()).report;
     assert.equal(failed.llm_failed_sessions,1);
-    assert.equal(failed.candidates_queued,1);
-    assert.deepEqual(failed.candidates[0].scenes,['coding']);
-    await page.locator('.sync-report').filter({hasText:'已回退离线'}).waitFor();
+    assert.equal(failed.candidates_queued,0);
+    await page.locator('.sync-report').filter({hasText:'提炼失败'}).waitFor();
     await page.locator('.sync-report details summary').click();
     await page.locator('.sync-report').filter({hasText:'503'}).waitFor();
-    await shot('20-model-fallback');
-    pass('an unavailable model falls back to local rules with a visible reason');
+    await shot('20-model-retry');
+    badReply=false;
+    await button('模型提炼').click();
+    const [retry]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')&&r.ok()),button('确认发送并提炼').click()]);
+    assert.equal((await retry.json()).report.candidates_queued,1);
+    await page.locator('#sync-rescan').check();
+    await button('模型提炼').click();
+    const [rescan]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')&&r.ok()),button('确认发送并提炼').click()]);
+    assert.equal((await rescan.json()).report.duplicates_skipped,2);
+    pass('a model failure queues nothing, an unchanged file is retried and a rescan deduplicates');
   }finally{
     stub.close();
     stub.closeAllConnections();
   }
 }
 
+async function transfer({page,nav,button,shot,start,cmd,home,put}){
+  cmd('init');
+  cmd('memory','add','--id','writing','--title','写作偏好','--scenes','core','--body','先交代结论，再列出依据。');
+  cmd('skill','add','release','--description','发布检查','--scenes','coding','--body','Run tests and check the release notes.');
+  put('.codex/AGENTS.md','User instructions\n');
+  cmd('attach','codex','--scenes','life-admin','--vault','ask-each-time');
+  const {api,base}=await start();
+  await nav('个人保险库');
+  const inputs=page.locator('.vault-pass input');
+  await inputs.first().fill('source-fixture-only');
+  await inputs.nth(1).fill('source-fixture-only');
+  await button('用口令创建保险库').click();
+  await button('添加资料').waitFor();
+  assert.equal(await button('上传证件照').count(),0);
+  const add=async(kind,label,setup)=>{
+    await button('添加资料').click();
+    const dialog=page.locator('.vault-editor');
+    await button(kind,dialog).click();
+    await page.locator('#vault-label').fill(label);
+    assert.equal(await page.locator('#vault-policy').inputValue(),'deny');
+    await setup(dialog);
+    await button('加密保存',dialog).click();
+    await dialog.waitFor({state:'hidden'});
+    await page.getByText(label,{exact:true}).first().waitFor();
+  };
+  await add('账号密码','测试账号',async()=>{
+    await page.locator('#vault-account').fill('fixture-user');
+    await page.locator('#vault-password').fill('fixture-account-only');
+    await shot('24-password',1160,800);
+  });
+  await add('生活偏好','行程安排',async()=>{
+    await page.locator('#vault-preference').fill('优先直达列车，转车至少预留四十分钟。');
+    await page.locator('#vault-policy').selectOption('ask-each-time');
+    await shot('25-preference',1160,800);
+    await shot('25b-preference',390,844);
+    await page.setViewportSize({width:1160,height:800});
+  });
+  const bytes=fs.readFileSync(path.join(root,'apps/pcontext-desktop/icons/icon.png'));
+  await add('图片资料','示例图片',async()=>{
+    await page.locator('#vault-upload').setInputFiles({name:'sample-file.png',mimeType:'image/png',buffer:bytes});
+    await shot('26-image',1160,800);
+  });
+  const items=(await api('vault/items')).items;
+  assert.equal(items.length,3);
+  assert.equal(new Set(items.map(x=>x.id)).size,3);
+  const picture=items.find(x=>x.kind==='asset');
+  assert.equal(picture.blob_filename,'image.png');
+  const preference=items.find(x=>x.kind==='preference');
+  assert.deepEqual((await api('vault/items?binding=codex')).items.map(x=>x.id),[preference.id]);
+  const image=await page.context().request.get(base+'/api/vault/items/'+picture.id+'/blob');
+  assert.deepEqual(await image.body(),bytes);
+  await shot('27-vault-library');
+  pass('one editor, automatic IDs, private defaults, passwords, images and preferences');
+  await nav('知识与技能');
+  await page.locator('.seg-btn').filter({hasText:'场景隔离'}).click();
+  const scene=page.locator('.list-row').filter({hasText:'life-admin'}).last();
+  const change=async policy=>{
+    await button('编辑',scene).click();
+    await page.locator('#scene-vault-limit').selectOption(policy);
+    if(policy==='metadata-only')await shot('28-scene-limit',1120,800);
+    await button('保存场景').click();
+    await page.locator('#scene-vault-limit').waitFor({state:'hidden'});
+  };
+  await change('metadata-only');
+  assert.equal((await api('vault/items?binding=codex')).items[0].policy,'metadata-only');
+  const read=await page.context().request.post(base+'/api/approvals/request',{data:{harness:'codex',item_id:preference.id,fields:['preference'],reason:'fixture'}});
+  assert.equal(read.status(),403);
+  await change('deny');
+  assert.equal((await page.context().request.get(base+'/api/vault/items?binding=codex')).status(),403);
+  pass('editing the scene immediately narrows the vault catalog and blocks requests');
+  await nav('备份与换机');
+  const password='test-transfer-phrase';
+  await page.locator('#transfer-pass').fill(password);
+  await page.locator('#transfer-repeat').fill(password);
+  await button('生成加密换机包').click();
+  const file=page.locator('.transfer-path').first();
+  await file.waitFor({timeout:12000});
+  const archive=await file.innerText();
+  assert(archive.startsWith(home));
+  const content=fs.readFileSync(archive);
+  assert(!content.includes('fixture-account-only') && !content.includes('优先直达列车'));
+  await shot('29-transfer-ready');
+  await button('新电脑 · 从文件迁入 先核对内容，再决定是否启用').click();
+  await page.locator('#transfer-file').setInputFiles(archive);
+  await page.locator('#transfer-pass').fill(password);
+  await button('校验并查看内容').click();
+  await button('恢复到独立目录').waitFor();
+  assert(!await button('导入并启用').count());
+  await button('恢复到独立目录').click();
+  await page.locator('.transfer-path').first().waitFor();
+  assert(fs.existsSync(path.join(await page.locator('.transfer-path').first().innerText(),'memories/writing.md')));
+  assert.equal((await api('vault/items')).items.length,3);
+  pass('transfer file verified and existing profile restored separately');
+  await trial('new-device',async({page,button,nav,shot,start,cmd,home})=>{
+    const {api}=await start();
+    await button('从旧电脑迁入').click();
+    await page.locator('#transfer-file').setInputFiles({name:'move.pctx.enc',mimeType:'application/octet-stream',buffer:content});
+    await page.locator('#transfer-pass').fill('wrong-entry');
+    await button('校验并查看内容').click();
+    await page.locator('.transfer-card [role=alert]').waitFor();
+    assert(!fs.existsSync(path.join(home,'.pcontext/library')));
+    await page.locator('#transfer-pass').fill(password);
+    await button('校验并查看内容').click();
+    await button('导入并启用').waitFor({timeout:12000});
+    await shot('30-new-device');
+    await shot('30b-new-device',390,844);
+    await button('导入并启用').click();
+    await button('查看迁入的资料').waitFor({timeout:12000});
+    await shot('31-migrated',1160,760);
+    const info=await api('overview');
+    assert.equal(info.counts.bindings,0);
+    assert.equal(info.counts.memories,1);
+    assert.equal(info.counts.skills,1);
+    assert(!fs.existsSync(path.join(home,'.codex')));
+    assert(cmd('memory','search','结论').includes('写作偏好'));
+    await button('查看迁入的资料').click();
+    await page.getByText('写作偏好',{exact:true}).waitFor();
+    await nav('个人保险库');
+    await page.locator('.vault-pass input').first().fill(password);
+    await button('口令解锁').click();
+    await page.getByText('行程安排',{exact:true}).waitFor();
+    assert.equal((await api('vault/items')).items.length,3);
+    assert.equal((await api('vault/items/'+preference.id+'/secret')).secret.fields.preference,'优先直达列车，转车至少预留四十分钟。');
+    assert((await api('scenes')).scenes.some(x=>x.id==='life-admin'&&x.defaults.vault_access==='deny'));
+    assert.equal((await api('settings')).config.distill.enabled,false);
+    pass('file picker, wrong passphrase, review, activate, CLI search, vault unlock, no imported connections');
+  });
+}
+
+
 try {
-  for(const [name,run] of Object.entries({empty,experienced,model,demo,catalog})){
+  for(const [name,run] of Object.entries({empty,experienced,model,demo,catalog,transfer})){
     if(!process.env.PCONTEXT_TEST_CASE || process.env.PCONTEXT_TEST_CASE===name)await trial(name,run);
   }
   assert(results.length>0,'No matching test case');

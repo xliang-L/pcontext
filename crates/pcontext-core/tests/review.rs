@@ -18,6 +18,8 @@ fn proposal(id: &str, text: &str) -> InboxCandidate {
         created_at: Utc::now(),
         skill_name: None,
         is_vault_hint: false,
+        source_quote: None,
+        source_model: None,
     }
 }
 

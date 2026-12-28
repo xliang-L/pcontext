@@ -134,6 +134,10 @@ pub struct InboxCandidateDto {
     pub skill_name: Option<String>,
     #[serde(default)]
     pub is_vault_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_model: Option<String>,
 }
 
 fn default_pending() -> String {
@@ -238,6 +242,8 @@ pub struct AuditEventDto {
 pub struct CompiledPreviewDto {
     pub harness: String,
     pub resolved_scenes: Vec<String>,
+    #[serde(default)]
+    pub vault_scope: BTreeMap<String, String>,
     pub static_markdown: String,
     pub estimated_tokens: usize,
     pub included_items: usize,
@@ -255,6 +261,8 @@ pub struct DistillSettingsDto {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TokenBudgetDto {
+    #[serde(default = "default_deny")]
+    pub vault_policy: String,
     pub used: usize,
     pub max: usize,
     pub included_items: usize,
@@ -334,6 +342,8 @@ pub struct RouteCheckResultDto {
     #[serde(default)]
     pub draft: bool,
     pub resolved_scenes: Vec<String>,
+    #[serde(default)]
+    pub vault_scope: BTreeMap<String, String>,
     pub vault_policy: String,
     pub token_budget: TokenBudgetDto,
     pub matched_items: Vec<SearchHitDto>,
@@ -353,9 +363,9 @@ pub struct SyncReportDto {
     #[serde(default)]
     pub candidates_queued: usize,
     #[serde(default)]
-    pub used_llm: bool,
+    pub llm_succeeded_sessions: usize,
     #[serde(default)]
-    pub llm_configured: bool,
+    pub rejected: usize,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

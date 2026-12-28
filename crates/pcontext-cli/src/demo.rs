@@ -8,11 +8,11 @@ use pcontext_core::{
     compile_for_binding, new_context_item, ContextKind, HarnessBinding, PContextStore, Priority,
     VaultAccess,
 };
+use pcontext_core::{CandidateStatus, InboxCandidate};
 use pcontext_daemon::{
     launch::{launch_url, LocalDaemon},
     AppState,
 };
-use pcontext_distill::{run_sync, SyncOptions};
 use tokio::sync::Notify;
 
 fn seed(home: &Path) -> Result<AppState> {
@@ -96,15 +96,39 @@ fn seed(home: &Path) -> Result<AppState> {
         let compiled = compile_for_binding(&store, &binding)?;
         registry.attach_and_save(&store, &mut binding, &compiled)?;
     }
-    run_sync(
-        &store,
-        &registry,
-        home,
-        &SyncOptions {
-            offline_only: true,
-            ..Default::default()
-        },
-    )?;
+    // A fixed walkthrough works without a key and never reads a real conversation.
+    for (id, title, body, scene, kind) in [
+        (
+            "release-suggestion",
+            "发布前增加复核人",
+            "以后每次发布之前都必须先验证数据库备份，记录回滚路径，并安排一名复核人。",
+            "coding",
+            ContextKind::Methodology,
+        ),
+        (
+            "answer-suggestion",
+            "汇报格式",
+            "我习惯先看一段中文总结，再看需要手工复查的项目。",
+            "core",
+            ContextKind::Memory,
+        ),
+    ] {
+        store.add_inbox_candidate(&InboxCandidate {
+            id: id.into(),
+            kind,
+            title: title.into(),
+            body: body.into(),
+            scenes: vec![scene.into()],
+            priority: Priority::High,
+            proposed_by: "demo:claude-code".into(),
+            created_at: std::time::SystemTime::now().into(),
+            status: CandidateStatus::Pending,
+            skill_name: None,
+            is_vault_hint: false,
+            source_quote: Some(body.into()),
+            source_model: None,
+        })?;
+    }
     let mut state = AppState::new(store, home.to_path_buf(), exe);
     state.demo_end = Some(Arc::new(Notify::new()));
     Ok(state)

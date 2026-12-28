@@ -9,6 +9,8 @@ pub mod review;
 pub use review::{ReviewAction, ReviewEdit};
 pub mod scrubber;
 pub mod store;
+mod vault_scope;
+pub use vault_scope::VaultScope;
 
 pub use compiler::{
     compile_for_binding, estimate_tokens, resolve_scenes, CompilationSnapshot, CompiledContext,
@@ -143,6 +145,13 @@ mod tests {
         )
         .unwrap();
         let mut b = HarnessBinding::new("dsh", vec!["coding".into()], VaultAccess::AskEachTime);
+        assert!(!compile_for_binding(&store, &b)
+            .unwrap()
+            .static_markdown
+            .contains("pcontext_vault_list"));
+        let mut scene = store.get_scene("coding").unwrap();
+        scene.defaults.vault_access = VaultAccess::AskEachTime;
+        store.save_scene(&scene).unwrap();
         b.write_policy = WritePolicy::ReadOnly;
         let before = compile_for_binding(&store, &b).unwrap();
         assert!(before.static_markdown.contains("pcontext_vault_request"));
@@ -297,6 +306,8 @@ mod tests {
                 status: CandidateStatus::Pending,
                 skill_name: None,
                 is_vault_hint: false,
+                source_quote: None,
+                source_model: None,
             })
             .unwrap();
 
