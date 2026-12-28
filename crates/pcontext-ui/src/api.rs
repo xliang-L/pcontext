@@ -10,7 +10,6 @@ pub struct OverviewCounts {
     pub skills: usize,
     pub pending_inbox: usize,
     pub bindings: usize,
-    pub vault_items: usize,
     #[serde(default)]
     pub out_of_sync: usize,
 }
@@ -268,7 +267,6 @@ pub struct DiscoveredAgentFileDto {
     pub project_name: Option<String>,
     pub kind: String,
     pub exists: bool,
-    pub line_count: usize,
     pub estimated_tokens: usize,
     pub has_managed_block: bool,
 }
