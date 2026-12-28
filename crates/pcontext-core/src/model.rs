@@ -1,0 +1,338 @@
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, Result};
+
+/// Validate a safe identifier/slug used in filenames and TOML keys.
+pub fn validate_id(id: &str) -> Result<()> {
+    let valid = !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !valid {
+        return Err(CoreError::InvalidId(id.to_string()));
+    }
+    Ok(())
+}
+
+/// Convert freeform text into a clean lowercase slug.
+pub fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("item-{}", Utc::now().timestamp())
+    } else {
+        trimmed
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubConfig {
+    pub version: u32,
+    pub daemon_host: String,
+    pub daemon_port: u16,
+    #[serde(default = "default_core_scene")]
+    pub default_scene: String,
+}
+
+fn default_core_scene() -> String {
+    "core".to_string()
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            daemon_host: "127.0.0.1".to_string(),
+            daemon_port: 4720,
+            default_scene: default_core_scene(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VaultAccess {
+    #[default]
+    Deny,
+    MetadataOnly,
+    AskEachTime,
+}
+
+impl std::fmt::Display for VaultAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VaultAccess::Deny => write!(f, "deny"),
+            VaultAccess::MetadataOnly => write!(f, "metadata-only"),
+            VaultAccess::AskEachTime => write!(f, "ask-each-time"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritePolicy {
+    ReadOnly,
+    #[default]
+    Propose,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SceneDefaults {
+    #[serde(default)]
+    pub vault_access: VaultAccess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Scene {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub inherits: Vec<String>,
+    #[serde(default = "default_scene_token_budget")]
+    pub token_budget: usize,
+    #[serde(default)]
+    pub defaults: SceneDefaults,
+}
+
+fn default_scene_token_budget() -> usize {
+    1800
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextKind {
+    Memory,
+    Methodology,
+}
+
+impl std::fmt::Display for ContextKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ContextKind::Memory => write!(f, "memory"),
+            ContextKind::Methodology => write!(f, "methodology"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Priority {
+    Critical = 0,
+    High = 1,
+    #[default]
+    Normal = 2,
+    Low = 3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ItemStatus {
+    #[default]
+    Active,
+    Archived,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSource {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextItem {
+    pub id: String,
+    pub kind: ContextKind,
+    pub title: String,
+    #[serde(default)]
+    pub scenes: Vec<String>,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default = "default_confidence")]
+    pub confidence: f32,
+    #[serde(default)]
+    pub status: ItemStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ItemSource>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(skip)]
+    pub body: String,
+}
+
+fn default_confidence() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillMeta {
+    pub name: String,
+    pub description: String,
+    pub scenes: Vec<String>,
+    pub dir: PathBuf,
+    pub skill_md_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectionConfig {
+    #[serde(default = "default_true")]
+    pub static_instructions: bool,
+    #[serde(default = "default_true")]
+    pub skills: bool,
+    #[serde(default = "default_true")]
+    pub mcp: bool,
+    #[serde(default = "default_max_static_tokens")]
+    pub max_static_tokens: usize,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_static_tokens() -> usize {
+    2400
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            static_instructions: true,
+            skills: true,
+            mcp: true,
+            max_static_tokens: default_max_static_tokens(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultBindingPolicy {
+    #[serde(default)]
+    pub policy: VaultAccess,
+    #[serde(default)]
+    pub allowed_scenes: Vec<String>,
+    #[serde(default = "default_ephemeral_ttl")]
+    pub ephemeral_ttl_seconds: u64,
+}
+
+fn default_ephemeral_ttl() -> u64 {
+    60
+}
+
+impl Default for VaultBindingPolicy {
+    fn default() -> Self {
+        Self {
+            policy: VaultAccess::Deny,
+            allowed_scenes: Vec::new(),
+            ephemeral_ttl_seconds: default_ephemeral_ttl(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_scrub_secrets: bool,
+}
+
+impl Default for HarvestConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_scrub_secrets: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarnessBinding {
+    pub harness: String,
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub scenes: Vec<String>,
+    #[serde(default)]
+    pub write_policy: WritePolicy,
+    #[serde(default)]
+    pub projection: ProjectionConfig,
+    #[serde(default)]
+    pub vault: VaultBindingPolicy,
+    #[serde(default)]
+    pub harvest: HarvestConfig,
+}
+
+fn default_profile() -> String {
+    "default".to_string()
+}
+
+impl HarnessBinding {
+    pub fn new(harness: impl Into<String>, scenes: Vec<String>, vault: VaultAccess) -> Self {
+        let allowed_scenes = match vault {
+            VaultAccess::Deny => Vec::new(),
+            VaultAccess::MetadataOnly | VaultAccess::AskEachTime => scenes.clone(),
+        };
+        Self {
+            harness: harness.into(),
+            profile: default_profile(),
+            enabled: true,
+            scenes,
+            write_policy: WritePolicy::Propose,
+            projection: ProjectionConfig::default(),
+            vault: VaultBindingPolicy {
+                policy: vault,
+                allowed_scenes,
+                ephemeral_ttl_seconds: default_ephemeral_ttl(),
+            },
+            harvest: HarvestConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CandidateStatus {
+    #[default]
+    Pending,
+    Approved,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxCandidate {
+    pub id: String,
+    pub kind: ContextKind,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub scenes: Vec<String>,
+    #[serde(default)]
+    pub priority: Priority,
+    pub proposed_by: String,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub status: CandidateStatus,
+}

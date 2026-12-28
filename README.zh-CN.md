@@ -90,6 +90,33 @@ pcontext attach antigravity --scenes core,coding,indie-dev --vault metadata-only
 pcontext attach dsh         --scenes core,life-admin --vault ask
 ```
 
+## 快速开始（V0.1 可用）
+
+```bash
+git clone https://github.com/xliang-L/pcontext.git
+cd pcontext
+cargo install --path crates/pcontext-cli
+
+# 初始化 ~/.pcontext（内置 core / coding / life-admin 三个基础场景）
+pcontext init
+pcontext doctor
+
+# 录入个人方法论、长期记忆与按场景归类的 Skill
+pcontext methodology add --title "保持改动精准" --body "只修改当前任务直接相关的文件与代码。" --scenes coding --priority high
+pcontext memory add --title "开发环境" --body "Apple Silicon Mac，常用 Claude Code / Codex / Antigravity / dsh。" --scenes core
+pcontext skill add rust-ship --description "发版前执行 clippy 与测试校验" --scenes coding --body "# Rust Ship\nRun cargo clippy and cargo test."
+
+# 先 dry-run 预览改动，再按场景选择性挂载到各 Harness
+pcontext attach claude-code --scenes core,coding --dry-run
+pcontext attach claude-code --scenes core,coding --vault deny
+pcontext attach codex       --scenes core,coding --vault deny
+pcontext attach antigravity --scenes core,coding --vault deny
+pcontext attach dsh         --scenes core,life-admin --vault ask-each-time
+
+# 随时干净卸载回滚，不伤原有配置
+pcontext detach claude-code
+```
+
 ## 设计文档
 
 - **[RFC-0001：系统架构设计](./docs/RFC-0001-architecture.md)** — 完整说明四层存储模型、场景编译器、L0 加密保险库与 JIT 授权协议、跨 Harness 提炼管道、全 Rust Cargo Workspace 结构及多端交互设计。
@@ -98,14 +125,14 @@ pcontext attach dsh         --scenes core,life-admin --vault ask
 ## 演进路线
 
 - [x] **V0.0 · 架构与规范** — 完成架构 RFC、安全模型与四大 Harness 适配器规范。
-- [ ] **V0.1 · Rust 核心 + 单向挂载 + 作用域 MCP** — 搭建 Cargo Workspace、`~/.pcontext` 存储、Scene 编译器、四大 Harness `attach`/`detach` 投影与只读 `pcontext mcp` + SQLite FTS5 检索。
+- [x] **V0.1 · Rust 核心 + 单向挂载 + 作用域 MCP** — 完成 Cargo Workspace（`pcontext-core` / `pcontext-adapters` / `pcontext-mcp` / `pcontext-cli`）、`~/.pcontext` 存储、Scene DAG 编译器、四大 Harness `attach`/`detach`/`--dry-run`、声明式 `adapter.toml`、SQLite FTS5 检索与场景隔离 MCP Server。
 - [ ] **V0.2 · 加密保险库 + 本地 Daemon + Magpie 式 Web/桌面应用** — 落地 L0 加密保险库（Keychain + XChaCha20-Poly1305 + 加密二进制证件库）、本地守护进程、统一 Rust Web UI、Tauri v2 菜单栏桌面应用及实时 JIT 授权弹窗与审计日志。
 - [ ] **V0.3 · 跨 Harness 自动提炼闭环 + Review Inbox** — 四大 Harness 增量日志采集（JSONL & zstd-JSONL）、确定性脱敏、LLM 结构化抽取（记忆/方法论/Skill/Vault Hint）、自动场景归类与可视化审阅收件箱。
 - [ ] **V0.4 · 生态扩展** — 声明式 `adapter.toml` 社区市场、语义+全文混合检索、1Password/Bitwarden 桥接、端到端加密多设备同步。
 
 ## 项目状态
 
-🚧 **架构规范已就绪，即将启动 V0.1 Rust 核心实现**。欢迎交流想法与提交新 Harness 适配提案。
+🚧 **积极开发中** — V0.1（Rust 核心存储、四大 Harness 外科手术式接入、声明式 `adapter.toml`、SQLite FTS5 检索与场景隔离 MCP）已可用；下一步将推进 V0.2（L0 加密保险库、本地 Daemon 与 Magpie 式 Rust Web / Tauri v2 桌面应用）。欢迎交流想法与提交新 Harness 适配提案。
 
 ## 开源协议
 

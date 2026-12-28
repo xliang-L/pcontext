@@ -1,0 +1,462 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use pcontext_core::SkillMeta;
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_yaml::{Mapping as YamlMap, Value as YamlValue};
+use toml_edit::{Array, DocumentMut, Item, Table};
+
+use crate::error::{AdapterError, Result};
+
+const FENCE_START_PREFIX: &str = "<!-- pcontext:start";
+const FENCE_END: &str = "<!-- pcontext:end -->";
+
+pub fn expand_home(raw: &str, home_dir: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home_dir.join(rest)
+    } else if raw == "~" {
+        home_dir.to_path_buf()
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+/// Copy an existing external file to `~/.pcontext/runtime/backups/<harness>/` before mutating it.
+pub fn backup_file(src: &Path, backups_root: &Path, harness_id: &str) -> Result<Option<PathBuf>> {
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let dir = backups_root.join(harness_id);
+    fs::create_dir_all(&dir)?;
+    let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let ts = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+    let dst = dir.join(format!("{fname}.{ts}.bak"));
+    fs::copy(src, &dst)?;
+    Ok(Some(dst))
+}
+
+/// Insert or replace the PContext managed fence block without altering any surrounding user content.
+pub fn upsert_managed_fence(
+    existing: &str,
+    binding_id: &str,
+    scenes: &[String],
+    body: &str,
+) -> String {
+    let block = format!(
+        "<!-- pcontext:start binding=\"{binding_id}\" scenes=\"{}\" -->\n{}\n{FENCE_END}",
+        scenes.join(","),
+        body.trim()
+    );
+
+    if let Some((start_idx, end_idx)) = find_fence_span(existing) {
+        let mut out = String::with_capacity(existing.len() + block.len());
+        out.push_str(&existing[..start_idx]);
+        out.push_str(&block);
+        out.push_str(&existing[end_idx..]);
+        ensure_trailing_newline(out)
+    } else if existing.trim().is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{}\n\n{block}\n", existing.trim_end())
+    }
+}
+
+/// Remove the managed fence block cleanly, preserving all user-written Markdown.
+pub fn remove_managed_fence(existing: &str) -> (String, bool) {
+    if let Some((start_idx, end_idx)) = find_fence_span(existing) {
+        let before = existing[..start_idx].trim_end();
+        let after = existing[end_idx..].trim_start();
+        let cleaned = match (before.is_empty(), after.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("{before}\n"),
+            (true, false) => format!("{after}\n"),
+            (false, false) => format!("{before}\n\n{after}\n"),
+        };
+        (cleaned, true)
+    } else {
+        (existing.to_string(), false)
+    }
+}
+
+fn find_fence_span(text: &str) -> Option<(usize, usize)> {
+    let start = text.find(FENCE_START_PREFIX)?;
+    let rest = &text[start..];
+    let rel_end = rest.find(FENCE_END)?;
+    Some((start, start + rel_end + FENCE_END.len()))
+}
+
+fn ensure_trailing_newline(mut s: String) -> String {
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// Render a standalone SKILL.md bundle for harnesses like DeepSeek Harness (`dsh`)
+/// that surface context through filesystem skill discovery.
+pub fn render_managed_skill_bundle(binding_id: &str, scenes: &[String], body: &str) -> String {
+    let scenes_csv = scenes.join(", ");
+    format!(
+        "---\nname: pcontext-core\ndescription: \"PContext managed personal context for binding '{binding_id}' (scenes: {scenes_csv})\"\nmanaged_by: pcontext\n---\n\n{}\n",
+        body.trim()
+    )
+}
+
+// ---- JSON surgical merge ----
+
+pub fn upsert_json_mcp(
+    existing: Option<&str>,
+    key_segments: &[String],
+    command: &str,
+    args: &[String],
+    include_transport: bool,
+) -> Result<String> {
+    if key_segments.is_empty() {
+        return Err(AdapterError::InvalidConfig(
+            "json".into(),
+            "empty mcp key_path".into(),
+        ));
+    }
+    let mut root: JsonValue = match existing {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw)?,
+        _ => JsonValue::Object(JsonMap::new()),
+    };
+
+    let mut cur = &mut root;
+    for seg in &key_segments[..key_segments.len() - 1] {
+        let obj = cur.as_object_mut().ok_or_else(|| {
+            AdapterError::InvalidConfig("json".into(), format!("expected object before '{seg}'"))
+        })?;
+        cur = obj
+            .entry(seg.clone())
+            .or_insert_with(|| JsonValue::Object(JsonMap::new()));
+    }
+
+    let leaf_parent = cur.as_object_mut().ok_or_else(|| {
+        AdapterError::InvalidConfig("json".into(), "expected object at leaf parent".into())
+    })?;
+    let mut entry = JsonMap::new();
+    if include_transport {
+        entry.insert("transport".into(), JsonValue::String("stdio".into()));
+    }
+    entry.insert("command".into(), JsonValue::String(command.to_string()));
+    entry.insert(
+        "args".into(),
+        JsonValue::Array(args.iter().cloned().map(JsonValue::String).collect()),
+    );
+    leaf_parent.insert(
+        key_segments.last().unwrap().clone(),
+        JsonValue::Object(entry),
+    );
+
+    Ok(format!("{}\n", serde_json::to_string_pretty(&root)?))
+}
+
+pub fn remove_json_mcp(existing: &str, key_segments: &[String]) -> Result<(String, bool)> {
+    if existing.trim().is_empty() || key_segments.is_empty() {
+        return Ok((existing.to_string(), false));
+    }
+    let mut root: JsonValue = serde_json::from_str(existing)?;
+    let mut cur = &mut root;
+    for seg in &key_segments[..key_segments.len() - 1] {
+        let Some(next) = cur.as_object_mut().and_then(|m| m.get_mut(seg)) else {
+            return Ok((existing.to_string(), false));
+        };
+        cur = next;
+    }
+    let removed = cur
+        .as_object_mut()
+        .and_then(|m| m.remove(key_segments.last().unwrap()))
+        .is_some();
+    if removed {
+        Ok((format!("{}\n", serde_json::to_string_pretty(&root)?), true))
+    } else {
+        Ok((existing.to_string(), false))
+    }
+}
+
+// ---- TOML surgical edit (preserves comments & formatting via toml_edit) ----
+
+pub fn upsert_toml_mcp(
+    existing: Option<&str>,
+    key_segments: &[String],
+    command: &str,
+    args: &[String],
+) -> Result<String> {
+    if key_segments.is_empty() {
+        return Err(AdapterError::InvalidConfig(
+            "toml".into(),
+            "empty mcp key_path".into(),
+        ));
+    }
+    let mut doc: DocumentMut = match existing {
+        Some(raw) if !raw.trim().is_empty() => raw.parse::<DocumentMut>()?,
+        _ => DocumentMut::new(),
+    };
+
+    let mut table = doc.as_table_mut();
+    for seg in &key_segments[..key_segments.len() - 1] {
+        if !table.contains_key(seg) {
+            let mut new_tbl = Table::new();
+            new_tbl.set_implicit(true);
+            table.insert(seg, Item::Table(new_tbl));
+        }
+        table = table
+            .get_mut(seg)
+            .and_then(|i| i.as_table_mut())
+            .ok_or_else(|| {
+                AdapterError::InvalidConfig("toml".into(), format!("'{seg}' is not a TOML table"))
+            })?;
+    }
+
+    let mut entry = Table::new();
+    entry["command"] = toml_edit::value(command);
+    let mut arr = Array::new();
+    for a in args {
+        arr.push(a.as_str());
+    }
+    entry["args"] = toml_edit::value(arr);
+    table.insert(key_segments.last().unwrap(), Item::Table(entry));
+
+    Ok(ensure_trailing_newline(doc.to_string()))
+}
+
+pub fn remove_toml_mcp(existing: &str, key_segments: &[String]) -> Result<(String, bool)> {
+    if existing.trim().is_empty() || key_segments.is_empty() {
+        return Ok((existing.to_string(), false));
+    }
+    let mut doc = existing.parse::<DocumentMut>()?;
+    let mut table = doc.as_table_mut();
+    for seg in &key_segments[..key_segments.len() - 1] {
+        let Some(next) = table.get_mut(seg).and_then(|i| i.as_table_mut()) else {
+            return Ok((existing.to_string(), false));
+        };
+        table = next;
+    }
+    let removed = table.remove(key_segments.last().unwrap()).is_some();
+    if removed {
+        Ok((ensure_trailing_newline(doc.to_string()), true))
+    } else {
+        Ok((existing.to_string(), false))
+    }
+}
+
+// ---- YAML surgical merge ----
+
+pub fn upsert_yaml_mcp(
+    existing: Option<&str>,
+    key_segments: &[String],
+    command: &str,
+    args: &[String],
+    include_transport: bool,
+) -> Result<String> {
+    if key_segments.is_empty() {
+        return Err(AdapterError::InvalidConfig(
+            "yaml".into(),
+            "empty mcp key_path".into(),
+        ));
+    }
+    let mut root: YamlValue = match existing {
+        Some(raw) if !raw.trim().is_empty() => serde_yaml::from_str(raw)?,
+        _ => YamlValue::Mapping(YamlMap::new()),
+    };
+    if root.is_null() {
+        root = YamlValue::Mapping(YamlMap::new());
+    }
+
+    let mut cur = &mut root;
+    for seg in &key_segments[..key_segments.len() - 1] {
+        let map = cur.as_mapping_mut().ok_or_else(|| {
+            AdapterError::InvalidConfig("yaml".into(), format!("expected mapping before '{seg}'"))
+        })?;
+        let key = YamlValue::String(seg.clone());
+        if !map.contains_key(&key) {
+            map.insert(key.clone(), YamlValue::Mapping(YamlMap::new()));
+        }
+        cur = map.get_mut(&key).unwrap();
+    }
+
+    let leaf_parent = cur.as_mapping_mut().ok_or_else(|| {
+        AdapterError::InvalidConfig("yaml".into(), "expected mapping at leaf parent".into())
+    })?;
+    let mut entry = YamlMap::new();
+    if include_transport {
+        entry.insert(
+            YamlValue::String("transport".into()),
+            YamlValue::String("stdio".into()),
+        );
+    }
+    entry.insert(
+        YamlValue::String("command".into()),
+        YamlValue::String(command.to_string()),
+    );
+    entry.insert(
+        YamlValue::String("args".into()),
+        YamlValue::Sequence(args.iter().cloned().map(YamlValue::String).collect()),
+    );
+    leaf_parent.insert(
+        YamlValue::String(key_segments.last().unwrap().clone()),
+        YamlValue::Mapping(entry),
+    );
+
+    Ok(ensure_trailing_newline(serde_yaml::to_string(&root)?))
+}
+
+pub fn remove_yaml_mcp(existing: &str, key_segments: &[String]) -> Result<(String, bool)> {
+    if existing.trim().is_empty() || key_segments.is_empty() {
+        return Ok((existing.to_string(), false));
+    }
+    let mut root: YamlValue = serde_yaml::from_str(existing)?;
+    let mut cur = &mut root;
+    for seg in &key_segments[..key_segments.len() - 1] {
+        let key = YamlValue::String(seg.clone());
+        let Some(next) = cur.as_mapping_mut().and_then(|m| m.get_mut(&key)) else {
+            return Ok((existing.to_string(), false));
+        };
+        cur = next;
+    }
+    let leaf_key = YamlValue::String(key_segments.last().unwrap().clone());
+    let removed = cur
+        .as_mapping_mut()
+        .and_then(|m| m.remove(&leaf_key))
+        .is_some();
+    if removed {
+        Ok((ensure_trailing_newline(serde_yaml::to_string(&root)?), true))
+    } else {
+        Ok((existing.to_string(), false))
+    }
+}
+
+// ---- Collision-safe skill symlink management ----
+
+pub fn is_managed_skill_link(link_path: &Path, pcontext_skills_root: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(link_path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = fs::read_link(link_path) else {
+        return false;
+    };
+    let canonical_root = pcontext_skills_root
+        .canonicalize()
+        .unwrap_or_else(|_| pcontext_skills_root.to_path_buf());
+    let resolved_target = target.canonicalize().unwrap_or(target);
+    resolved_target.starts_with(&canonical_root)
+        || resolved_target.starts_with(pcontext_skills_root)
+}
+
+#[derive(Debug, Default)]
+pub struct SkillSyncOutcome {
+    pub linked: Vec<String>,
+    pub skipped_conflicts: Vec<String>,
+    pub stale_removed: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SkillSyncPlan {
+    pub to_link: Vec<(String, PathBuf, PathBuf)>,
+    pub conflicts: Vec<(String, PathBuf)>,
+    pub stale: Vec<(String, PathBuf)>,
+}
+
+/// Inspect existing skill directory and compute which links to add, skip, or prune.
+pub fn inspect_skill_sync(
+    skills_dir: &Path,
+    desired: &[SkillMeta],
+    pcontext_skills_root: &Path,
+) -> SkillSyncPlan {
+    let mut plan = SkillSyncPlan::default();
+
+    let desired_names: HashSet<&str> = desired.iter().map(|s| s.name.as_str()).collect();
+
+    for skill in desired {
+        let link_path = skills_dir.join(&skill.name);
+        if fs::symlink_metadata(&link_path).is_ok() {
+            if is_managed_skill_link(&link_path, pcontext_skills_root) {
+                plan.to_link
+                    .push((skill.name.clone(), link_path, skill.dir.clone()));
+            } else {
+                plan.conflicts.push((skill.name.clone(), link_path));
+            }
+        } else {
+            plan.to_link
+                .push((skill.name.clone(), link_path, skill.dir.clone()));
+        }
+    }
+
+    if let Ok(entries) = fs::read_dir(skills_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !desired_names.contains(name.as_str())
+                && is_managed_skill_link(&path, pcontext_skills_root)
+            {
+                plan.stale.push((name, path));
+            }
+        }
+    }
+
+    plan
+}
+
+pub fn apply_skill_symlinks(
+    skills_dir: &Path,
+    desired: &[SkillMeta],
+    pcontext_skills_root: &Path,
+) -> Result<SkillSyncOutcome> {
+    fs::create_dir_all(skills_dir)?;
+    let plan = inspect_skill_sync(skills_dir, desired, pcontext_skills_root);
+    let mut outcome = SkillSyncOutcome::default();
+
+    for (name, path) in plan.stale {
+        fs::remove_file(&path)?;
+        outcome.stale_removed.push(name);
+    }
+
+    for (name, _) in plan.conflicts {
+        outcome.skipped_conflicts.push(name);
+    }
+
+    for (name, link_path, target) in plan.to_link {
+        if fs::symlink_metadata(&link_path).is_ok() {
+            fs::remove_file(&link_path)?;
+        }
+        create_dir_symlink(&target, &link_path)?;
+        outcome.linked.push(name);
+    }
+
+    Ok(outcome)
+}
+
+pub fn remove_all_managed_skill_links(
+    skills_dir: &Path,
+    pcontext_skills_root: &Path,
+) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(skills_dir) else {
+        return Ok(removed);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_managed_skill_link(&path, pcontext_skills_root) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            fs::remove_file(&path)?;
+            removed.push(name);
+        }
+    }
+    Ok(removed)
+}
+
+#[cfg(unix)]
+fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn create_dir_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}

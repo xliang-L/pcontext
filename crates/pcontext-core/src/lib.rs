@@ -1,0 +1,155 @@
+pub mod compiler;
+pub mod error;
+pub mod index;
+pub mod markdown;
+pub mod model;
+pub mod store;
+
+pub use compiler::{compile_for_binding, resolve_scenes, CompiledContext};
+pub use error::{CoreError, Result};
+pub use index::{SearchHit, SearchIndex};
+pub use model::{
+    slugify, validate_id, CandidateStatus, ContextItem, ContextKind, HarnessBinding, HarvestConfig,
+    HubConfig, InboxCandidate, ItemSource, ItemStatus, Priority, ProjectionConfig, Scene,
+    SceneDefaults, SkillMeta, VaultAccess, VaultBindingPolicy, WritePolicy,
+};
+pub use store::{new_context_item, PContextStore};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    #[test]
+    fn init_and_scene_inheritance_work() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().to_path_buf());
+        assert!(store.init().unwrap());
+        assert!(!store.init().unwrap()); // idempotent
+
+        let resolved = resolve_scenes(&store, &["coding".to_string()]).unwrap();
+        assert_eq!(resolved, vec!["core", "coding"]);
+    }
+
+    #[test]
+    fn cycle_detection_catches_bad_scene_graph() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().to_path_buf());
+        store.init().unwrap();
+
+        store
+            .save_scene(&Scene {
+                id: "a".into(),
+                name: "A".into(),
+                description: String::new(),
+                inherits: vec!["b".into()],
+                token_budget: 500,
+                defaults: SceneDefaults::default(),
+            })
+            .unwrap();
+        store
+            .save_scene(&Scene {
+                id: "b".into(),
+                name: "B".into(),
+                description: String::new(),
+                inherits: vec!["a".into()],
+                token_budget: 500,
+                defaults: SceneDefaults::default(),
+            })
+            .unwrap();
+
+        let err = resolve_scenes(&store, &["a".into()]).unwrap_err();
+        assert!(matches!(err, CoreError::CycleDetected(_)));
+    }
+
+    #[test]
+    fn fts5_search_enforces_scene_isolation() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().to_path_buf());
+        store.init().unwrap();
+
+        store
+            .save_context_item(&new_context_item(
+                "rust-errors".into(),
+                ContextKind::Methodology,
+                "Use thiserror in Rust crates".into(),
+                vec!["coding".into()],
+                Priority::High,
+                "Prefer typed errors with thiserror in library crates.".into(),
+            ))
+            .unwrap();
+
+        store
+            .save_context_item(&new_context_item(
+                "passport-note".into(),
+                ContextKind::Memory,
+                "Passport renewal schedule".into(),
+                vec!["life-admin".into()],
+                Priority::Normal,
+                "Renew passport before Rust conference travel.".into(),
+            ))
+            .unwrap();
+
+        let mut idx = SearchIndex::open_for_store(&store).unwrap();
+        assert_eq!(idx.rebuild(&store).unwrap(), 2);
+
+        // Coding-only search MUST NOT leak life-admin memory even though both mention "Rust"
+        let coding_hits = idx
+            .search("Rust", &["core".into(), "coding".into()], None, 10)
+            .unwrap();
+        assert_eq!(coding_hits.len(), 1);
+        assert_eq!(coding_hits[0].id, "rust-errors");
+
+        // Life-admin search returns passport-note
+        let life_hits = idx
+            .search("Rust", &["life-admin".into()], None, 10)
+            .unwrap();
+        assert_eq!(life_hits.len(), 1);
+        assert_eq!(life_hits[0].id, "passport-note");
+    }
+
+    #[test]
+    fn compiler_and_inbox_approval_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let store = PContextStore::new(dir.path().to_path_buf());
+        store.init().unwrap();
+
+        store
+            .create_skill(
+                "rust-release",
+                "Check clippy, tests, and changelog before tagging",
+                &["coding".into()],
+                "# Rust Release\nRun cargo test.",
+            )
+            .unwrap();
+
+        store
+            .add_inbox_candidate(&InboxCandidate {
+                id: "prefer-surgical-diffs".into(),
+                kind: ContextKind::Methodology,
+                title: "Keep diffs surgical".into(),
+                body: "Touch only files required for the user's request.".into(),
+                scenes: vec!["coding".into()],
+                priority: Priority::Critical,
+                proposed_by: "claude-code".into(),
+                created_at: Utc::now(),
+                status: CandidateStatus::Pending,
+            })
+            .unwrap();
+
+        assert_eq!(store.list_inbox(true).unwrap().len(), 1);
+        let item = store
+            .approve_inbox_candidate("prefer-surgical-diffs", None)
+            .unwrap();
+        assert_eq!(item.id, "prefer-surgical-diffs");
+        assert_eq!(store.list_inbox(true).unwrap().len(), 0);
+
+        let binding = HarnessBinding::new("claude-code", vec!["coding".into()], VaultAccess::Deny);
+        let compiled = compile_for_binding(&store, &binding).unwrap();
+        assert_eq!(compiled.resolved_scenes, vec!["core", "coding"]);
+        assert!(compiled.static_markdown.contains("Keep diffs surgical"));
+        assert!(compiled.static_markdown.contains("rust-release"));
+        assert_eq!(compiled.skills.len(), 1);
+    }
+}

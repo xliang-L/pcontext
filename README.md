@@ -90,6 +90,33 @@ pcontext attach antigravity --scenes core,coding,indie-dev --vault metadata-only
 pcontext attach dsh         --scenes core,life-admin --vault ask
 ```
 
+## Quick Start (V0.1)
+
+```bash
+git clone https://github.com/xliang-L/pcontext.git
+cd pcontext
+cargo install --path crates/pcontext-cli
+
+# Initialize ~/.pcontext with starter scenes (core, coding, life-admin)
+pcontext init
+pcontext doctor
+
+# Add a methodology, a memory, and a scene-scoped skill
+pcontext methodology add --title "Keep diffs surgical" --body "Only touch files required by the task." --scenes coding --priority high
+pcontext memory add --title "Workstation" --body "Apple Silicon Mac with Rust, Claude Code, Codex, Antigravity, and dsh." --scenes core
+pcontext skill add rust-ship --description "Check clippy and tests before shipping" --scenes coding --body "# Rust Ship\nRun cargo clippy and cargo test."
+
+# Preview exact mutations first, then attach selectively by scene
+pcontext attach claude-code --scenes core,coding --dry-run
+pcontext attach claude-code --scenes core,coding --vault deny
+pcontext attach codex       --scenes core,coding --vault deny
+pcontext attach antigravity --scenes core,coding --vault deny
+pcontext attach dsh         --scenes core,life-admin --vault ask-each-time
+
+# Cleanly roll back any harness anytime
+pcontext detach claude-code
+```
+
 ## Architecture & Docs
 
 - **[RFC-0001: System Architecture](./docs/RFC-0001-architecture.md)** — Full design covering the four-layer storage model, Scene compiler, L0 Vault cryptography & JIT approval flow, cross-harness distillation pipeline, and unified Rust Cargo workspace layout.
@@ -98,14 +125,14 @@ pcontext attach dsh         --scenes core,life-admin --vault ask
 ## Roadmap
 
 - [x] **V0.0 · Design & RFC** — Core architecture RFC, security model, and 4-harness adapter specification.
-- [ ] **V0.1 · Rust Core + Static Mounting + Scoped MCP** — Cargo workspace, `~/.pcontext` store, Scene compiler, surgical `attach`/`detach` for Claude Code, Codex, Antigravity, and DeepSeek Harness (`dsh`), plus read-only `pcontext mcp` and SQLite FTS5 search.
+- [x] **V0.1 · Rust Core + Static Mounting + Scoped MCP** — Cargo workspace (`pcontext-core`, `pcontext-adapters`, `pcontext-mcp`, `pcontext-cli`), `~/.pcontext` store, Scene DAG compiler, surgical `attach`/`detach` + `--dry-run` for Claude Code, Codex, Antigravity, DeepSeek Harness (`dsh`), declarative `adapter.toml`, SQLite FTS5 search, and scoped stdio MCP server.
 - [ ] **V0.2 · Encrypted Vault + Daemon + Magpie-Style Web & Desktop App** — L0 encrypted vault (Keychain + XChaCha20-Poly1305 + encrypted binary blobs), local loopback daemon, shared Rust Web UI, Tauri v2 Desktop/Menu Bar app, and real-time JIT approval dialogs with audit logs.
 - [ ] **V0.3 · Cross-Harness Session Distiller + Review Inbox** — Incremental harvesters (JSONL & zstd-JSONL), deterministic secret scrubber, typed LLM distillation (Memory / Methodology / Skill / Vault Hint), auto scene tagging, and visual Review Inbox.
 - [ ] **V0.4 · Ecosystem & Extensibility** — Declarative `adapter.toml` registry, hybrid semantic + FTS retrieval, external vault bridges (1Password / Bitwarden), and optional end-to-end encrypted multi-device sync.
 
 ## Status
 
-🚧 **Early Architecture & Active Development** — RFC and specifications are live; V0.1 Rust implementation is up next. Contributions, ideas, and harness adapter proposals are welcome!
+🚧 **Active Development** — V0.1 (Rust Core, 4-Harness Surgical Adapters, Declarative `adapter.toml`, SQLite FTS5 Search & Scoped MCP) is live. V0.2 (Encrypted L0 Vault, Local Daemon, and Magpie-style Rust Web + Tauri v2 Desktop App) is up next. Contributions and harness adapter proposals are welcome!
 
 ## License
 

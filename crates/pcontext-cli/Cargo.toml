@@ -1,0 +1,18 @@
+[package]
+name = "pcontext-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "pcontext"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pcontext-adapters.workspace = true
+pcontext-core.workspace = true
+pcontext-mcp.workspace = true
+serde_json.workspace = true
