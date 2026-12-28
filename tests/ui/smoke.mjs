@@ -905,6 +905,7 @@ async function toolDemo({page,button,nav,shot,start,put,text,home,env}) {
     assert.equal((await post(feature)).status(),403,feature);
   }
   assert.equal((await post('distill/preview',{text:'not sent'})).status(),403);
+  await page.locator('.pc-tool-shelf').waitFor();
   assert.equal(await page.locator('.pc-tool-shelf .harness-card').count(),3);
   await shot('57-tool-demo',1280,880);
   await shot('57b-tool-demo-mobile',390,844);
@@ -1035,7 +1036,14 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
   await selected('claude-code').click();
   put('mode','billing');
   await send();
-  await page.locator('.passage [role=alert]').filter({hasText:'403'}).waitFor();
+  const error=page.locator('.passage [role=alert]').filter({hasText:'403'});
+  await error.waitFor();
+  assert.match(await error.innerText(),/计费/);
+  assert.doesNotMatch(await error.innerText(),/distillation error|billing/);
+  await button('EN').click();
+  await error.filter({hasText:'Claude Code · Provider billing'}).waitFor();
+  assert.doesNotMatch(await error.innerText(),/计费/);
+  await button('中').click();
   assert(!(await page.locator('body').innerText()).includes('NEVER_LOG'));
   assert.equal(calls().at(-1).tool,'claude');
   assert.equal((await api('inbox')).candidates.length,1);
@@ -1117,6 +1125,32 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
   await nav('经验与调用');
   await page.getByText(/仅收藏 · 编辑以指定项目/).waitFor();
   pass('saving without a directory never projects a project-specific rule globally');
+
+  // A reload tears down the page without running the Leptos cleanup handler.
+  // The daemon should still stop the native call and unlock the next request.
+  const beforeReload=(await api('inbox')).candidates.length;
+  for(const session of [false,true]){
+    await nav('工具与挂载');
+    await button('用它提炼',card).click();
+    put('mode',session?'wait-extract':'wait-verify');
+    if(session){
+      put('.codex/sessions/newest.jsonl',JSON.stringify({role:'user',content:'每次上线都要准备回退步骤。'}));
+      await button('返回会话提炼').click();
+      await button('模型提炼').click();
+    }
+    const route=session?'/api/sync':'/api/distill/preview';
+    const [sent]=await Promise.all([page.waitForRequest(r=>r.url().endsWith(route)),session?button('确认发送并提炼').click():send()]);
+    const job_id=sent.postDataJSON().job_id;
+    await page.locator('.pc-call-progress').filter({hasText:session?'正在提炼':'正在复核原话'}).filter({hasText:/[1-9]\d* 秒/}).waitFor();
+    const pid=calls().at(-1).pid;
+    process.kill(pid,0);
+    await page.reload({waitUntil:'domcontentloaded'});
+    await card.waitFor();
+    for(let i=0;i<40 && (await api('distill/status',{job_id})).phase;i++)await page.waitForTimeout(75);
+    assert.throws(()=>process.kill(pid,0),e=>e.code==='ESRCH');
+    assert.equal((await api('inbox')).candidates.length,beforeReload);
+  }
+  pass('reloading stops both native review and session extraction without saving either in-flight result');
 }
 
 try {

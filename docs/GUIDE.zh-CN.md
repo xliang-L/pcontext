@@ -142,7 +142,7 @@ PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model 
 | [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` | `pcontext distill --via claude-code --test` |
 | [Antigravity](https://antigravity.google/docs/cli/headless/) | `agy` 或 T3 当前安装版本 | `pcontext distill --via antigravity --test` |
 
-**长期使用。** 在设置里选择工具，勾选「跟随工具挂载」，保存为默认。可用场景包括挂载的场景及其继承的场景。切换接收方后请重新决定是否启用定时扫描。断开工具会中止对应的挂载提炼，失效的预览需要重新生成。取消不会撤回已发出的内容，之前完成的会话仍可能已有待审建议。Antigravity 可能保留任务记录。
+**长期使用。** 在设置里选择工具，勾选「跟随工具挂载」，保存为默认。可用场景包括挂载的场景及其继承的场景。切换接收方后请重新决定是否启用定时扫描。调用时可看到已用时间和当前步骤。点「停止提炼」、切换出收件箱或刷新页面，都会请求终止本次工具调用。断开工具会中止对应的挂载提炼，失效的预览需要重新生成。取消不会撤回已发出的内容，之前完成的会话仍可能已有待审建议。Antigravity 可能保留任务记录。
 
 **命令行。** `--via` 要求已挂载，`--provider` 则独立使用命令，不继承挂载的场景限制。两者都只影响本次运行。以下第一条只发示例，第二条把最近一个有变动的 Codex 会话交给已接入的 Claude Code。请先确认愿意跨工具发送。跟随挂载时仅选择一个会话来源，默认是工具自身。
 

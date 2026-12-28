@@ -80,6 +80,30 @@ pub fn keyboard(search: impl Fn() + 'static) {
     });
 }
 
+/// CLI diagnostics include both languages. Keep the client name, code and
+/// action, and leave other error strings (especially URLs) as delivered.
+pub fn model_problem(message: &str, lang: Lang) -> String {
+    let raw = message
+        .strip_prefix("distillation error: ")
+        .unwrap_or(message);
+    if let Some((left, right)) = raw.split_once(" / ") {
+        let chinese = |s: &str| s.chars().any(|c| ('一'..='龥').contains(&c));
+        if chinese(left) && !chinese(right) {
+            if lang == Lang::Zh {
+                return left.to_owned();
+            }
+            if let Some((tool, _)) = left.split_once(" · ").filter(|(s, _)| s.is_ascii()) {
+                return format!("{tool} · {right}");
+            }
+            return right.to_owned();
+        }
+        if !chinese(left) && chinese(right) {
+            return lang.t(right, left).to_owned();
+        }
+    }
+    raw.to_owned()
+}
+
 pub async fn read_response(result: Result<Response, gloo_net::Error>) -> Result<Value, String> {
     let response =
         result.map_err(|_| "无法连接本地服务 · Local service unavailable".to_string())?;

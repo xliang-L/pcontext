@@ -1562,6 +1562,7 @@ async fn trigger_sync(
     let home = state.home_dir.clone();
     let bin = state.pcontext_bin.clone();
     let calls = state.calls.clone();
+    let _request = req.delivery.guard();
     let mut opts = SyncOptions {
         harnesses: req.harnesses,
         offline_only: req.offline_only,

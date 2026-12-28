@@ -1360,6 +1360,7 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 .pc-tool-shelf .dispatch-shortcut{justify-content:center;min-height:36px;margin-top:auto}
 .pc-tool-shelf .dispatch-shortcut:not(:disabled){background:var(--accent-soft);color:var(--accent-fg);border:1px solid var(--accent-border)}
 .pc-tool-shelf .dispatch-shortcut:hover:not(:disabled){background:var(--accent);color:#fff}
+.pc-trial-help{margin:14px 0 0;line-height:1.6}
 .pc-trial-sample{margin:24px 0 0;padding:22px 24px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg)}
 .pc-trial-sample blockquote{font-size:16px;line-height:1.85;border-left:3px solid var(--accent-border);padding-left:15px;margin:16px 0}
 .pc-trial-sample p{font-size:13px;line-height:1.7;color:var(--text-secondary);margin:0}

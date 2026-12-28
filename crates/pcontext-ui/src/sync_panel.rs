@@ -66,6 +66,11 @@ pub fn ToolTrial(
                     }
                 }).collect_view()}
             </div>
+            <Show when=move||installed.with(|all|all.values().any(|found| !found))>
+                <p class="subtle pc-trial-help">
+                    {move||t("缺少命令时，请先安装并登录对应的命令行客户端，再点「重新检测」。Antigravity 也可使用 T3 管理的版本。","Install and sign in to the missing command-line client, then choose Refresh. Antigravity can also use T3’s installation.")}
+                </p>
+            </Show>
             <div class="pc-trial-sample">
                 <div class="eyebrow">{move||t("试试这段话","Try this example")}</div>
                 <blockquote>{move||release_example(lang.get())}</blockquote>
@@ -160,11 +165,14 @@ pub fn SyncPanel(
     };
     let pending = RwSignal::new(None::<String>);
     let phase = RwSignal::new(String::new());
+    let elapsed = RwSignal::new(0_u32);
     let stopping = RwSignal::new(false);
     Effect::new(move |_| {
         let Some(id) = pending.get() else { return };
+        let started = js_sys::Date::now();
         if let Ok(timer) = set_interval_with_handle(
             move || {
+                elapsed.try_set(((js_sys::Date::now() - started) / 1_000.) as u32);
                 let id = id.clone();
                 spawn_local(async move {
                     if let Ok(result) = ux::post("/api/distill/status", json!({"job_id":id})).await
@@ -220,6 +228,7 @@ pub fn SyncPanel(
         } else {
             None
         };
+        elapsed.set(0);
         phase.set(String::new());
         stopping.set(false);
         pending.set(job_id.clone());
@@ -590,7 +599,7 @@ pub fn SyncPanel(
                                 trial.set(false);note.set(None);just_queued.set(false);
                             }>{move||t("去审核","Review now")}</button></Show>
                         </div>}.into_any(),
-                        Err(e)=>view!{<p role="alert" class="feedback error">{e}</p>}.into_any()
+                        Err(e)=>view!{<p role="alert" class="feedback error">{ux::model_problem(&e,lang.get())}</p>}.into_any()
                     })}
                 </div>
             </Show>
@@ -620,7 +629,7 @@ pub fn SyncPanel(
                                 "verifying"=>t("正在复核原话…","Verifying evidence…"),
                                 _=>t("正在启动工具…","Starting the tool…"),
                             }};
-                            format!("{} · {step}",provider.get().display())
+                            format!("{} · {step}  {} {}",provider.get().display(),elapsed.get(),t("秒","s"))
                         }else{t("正在处理，请稍候…","Working…").to_string()}}</span>
                         <Show when=move||pending.get().is_some()>
                             <button class="btn ghost sm" disabled=move||stopping.get()||phase.get().is_empty() on:click=move |_|cancel()>{move||t("停止提炼","Stop")}</button>
@@ -628,7 +637,7 @@ pub fn SyncPanel(
                     </div>
                 </Show>
                 {move||result.get().map(|outcome|match outcome{
-                    Err(e)=>view!{<div class="sync-report sync-error">{e}</div>}.into_any(),
+                    Err(e)=>view!{<div class="sync-report sync-error">{ux::model_problem(&e,lang.get())}</div>}.into_any(),
                     Ok(rep)=>{
                         let count=rep.sessions_scanned;
                         let summary=if count==0 && rep.workflows_processed==0 {

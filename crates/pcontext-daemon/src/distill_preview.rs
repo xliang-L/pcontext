@@ -58,10 +58,26 @@ pub(crate) struct Delivery {
     expected_review: bool,
     via: Option<String>,
     job_id: Option<String>,
+    #[serde(skip)]
+    progress: Arc<Progress>,
     expected_binding_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+// A blocking task outlives a disconnected HTTP handler. Keep this guard in
+// the async handler so closing the connection also stops the client process.
+pub(crate) struct RequestGuard(Arc<Progress>);
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 impl Delivery {
+    pub(crate) fn guard(&self) -> RequestGuard {
+        RequestGuard(self.progress.clone())
+    }
+
     pub(crate) fn explicit(&self) -> bool {
         self.expected_endpoint.is_some() || self.via.is_some()
     }
@@ -104,13 +120,16 @@ impl Delivery {
                 ));
             }
         }
+        if target.provider != pcontext_core::ModelSource::Api {
+            self.progress.check()?;
+            target.progress = Some(self.progress.clone());
+        }
         if let Some(id) = &self.job_id {
             let id = uuid::Uuid::parse_str(id)
                 .map_err(|_| DistillError::Distill("Invalid request ID".into()))?;
             if target.provider == pcontext_core::ModelSource::Api {
                 return Err(DistillError::Distill("Expected a native tool".into()));
             }
-            let job = Arc::new(Progress::default());
             let mut registry = calls
                 .lock()
                 .map_err(|_| DistillError::Distill("Progress unavailable".into()))?;
@@ -120,8 +139,7 @@ impl Delivery {
                     "已有工具正在提炼，请等待或先停止 / Another tool request is running.".into(),
                 ));
             }
-            registry.insert(id, Arc::downgrade(&job));
-            target.progress = Some(job);
+            registry.insert(id, Arc::downgrade(&self.progress));
         }
         Ok(target)
     }
@@ -147,6 +165,7 @@ pub async fn preview(State(state): State<AppState>, Json(input): Json<Passage>) 
     }
     let store = state.store.clone();
     let calls = state.calls.clone();
+    let _request = input.delivery.guard();
     let (result, mount) = tokio::task::spawn_blocking(move || {
         let model = input
             .delivery

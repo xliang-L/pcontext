@@ -2595,7 +2595,7 @@ fn App() -> impl IntoView {
                                             connection_result.set(None);
                                             testing.set(true);
                                             spawn_local(async move {
-                                                let result=ux::post("/api/settings/test-llm",request).await.map(|v| {
+                                                let result=ux::post("/api/settings/test-llm",request).await.map_err(|e|ux::model_problem(&e,if is_zh{Lang::Zh}else{Lang::En})).map(|v| {
                                                     let reply=v["reply"].as_str().unwrap_or("OK");
                                                     if is_zh {format!("LLM 连通成功 · {reply}")}else{format!("LLM OK · {reply}")}
                                                 });

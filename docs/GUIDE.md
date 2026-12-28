@@ -142,7 +142,7 @@ PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model 
 | [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` | `pcontext distill --via claude-code --test` |
 | [Antigravity](https://antigravity.google/docs/cli/headless/) | `agy` or T3’s active installation | `pcontext distill --via antigravity --test` |
 
-**Set a default.** Select the tool and **Use this connection** in Settings. Available scenes include inherited ones. Review scheduling after changing the destination. Disconnecting stops work through that connection and invalidates its pending preview. Stopping cannot retract material already sent or remove suggestions from earlier completed sessions. Antigravity may retain a task history.
+**Set a default.** Select the tool and **Use this connection** in Settings. Available scenes include inherited ones. Review scheduling after changing the destination. You can see elapsed time and the current step. Choose **Stop**, leave the inbox or reload the page to cancel a running tool request. Disconnecting stops work through that connection and invalidates its pending preview. Stopping cannot retract material already sent or remove suggestions from earlier completed sessions. Antigravity may retain a task history.
 
 **From a terminal.** `--via` requires an active connection. `--provider` runs a standalone client independently of connection scope. Both affect only the current command. The first example sends sample text. The second sends the most recent changed Codex session to a connected Claude Code client. Check the destination before sending real material. A connected tool accepts one source at a time, defaulting to its own sessions.
 

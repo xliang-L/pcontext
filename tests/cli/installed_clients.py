@@ -304,6 +304,15 @@ with (
             "coding",
         )
 
+        result = pc("distill", "--via", name, data=quote)
+        [candidate] = result["candidates"]
+        assert candidate["source_model"] == name
+        assert candidate["source_quote"] == quote
+        assert candidate["guidance"]["reviewed"] and candidate["guidance"]["project"]
+        assert candidate["scenes"] == ["coding"]
+        assert pc("inbox", "list") == []
+        print("PASSED connected extraction and review on loopback", name, flush=True)
+
     appserver = subprocess.Popen(
         ["codex", "app-server"],
         env=env,
