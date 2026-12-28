@@ -2,6 +2,19 @@
 
 An adapter describes where a tool reads instructions, skills and MCP settings. Use `pcontext scan` to discover files and `pcontext attach <id> --scenes coding --dry-run` to preview destinations before making changes. Detection checks paths only. The host must load its own configuration, and may require a reload or restart.
 
+## Optional task events
+
+Only `codex` and `claude-code` support this integration. It is disabled by default. The host starts the CLI or desktop executable with its absolute path and the attached library. The handler reads one JSON event from stdin, returns at most one `additionalContext` result and never grants permission or rewrites tool input.
+
+| Host | Standard user file | Before the task | Additional events with workflow consent |
+| --- | --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/hooks/) | `~/.codex/hooks.json` | `UserPromptSubmit` and `PreToolUse` for Bash and apply_patch | Bash `PostToolUse` and `Stop` |
+| [Claude Code](https://code.claude.com/docs/en/hooks) | `~/.claude/settings.json` | `UserPromptSubmit` and `PreToolUse` for Bash, Edit, Write and NotebookEdit | Bash `PostToolUse`, `PostToolUseFailure` and `Stop` |
+
+Both use `SessionStart` with the `compact` matcher to reset delivery history. After saving, restart the client and review user hooks in Codex with `/hooks`. New, moved and modified handlers can require fresh trust. A custom CLI home can read a different file. The adapter targets the paths above. Review the dry run before applying it.
+
+Hook settings must be valid JSON. The adapter owns only an exact handler for the recorded executable and library. It preserves other handlers, refuses malformed settings and reports hand-edited managed groups. The dry run lists file updates. Turning off recall also disables workflow collection. See [task-aware recall](GUIDE.md#task-aware-recall) for usage, scope and retention.
+
 ## Built-in paths
 
 Paths beginning with `~/` use the OS user's home, even when the PContext store is redirected using `--home` or `PCONTEXT_HOME`. The two roots are independent.

@@ -51,6 +51,8 @@ pub struct SyncReport {
     pub llm_succeeded_sessions: usize,
     pub llm_failed_sessions: usize,
     pub rejected: usize,
+    pub filtered: usize,
+    pub workflows_processed: usize,
     pub skipped_sessions: usize,
     pub warnings: Vec<String>,
     pub candidates: Vec<InboxCandidate>,
@@ -75,7 +77,10 @@ pub fn run_sync(
                     .into(),
             )
         })?;
-    if opts.offline_only && !LlmDistillConfig::validate_url(&llm_cfg.base_url)? {
+    if opts.offline_only
+        && (llm_cfg.provider != pcontext_core::ModelSource::Api
+            || !LlmDistillConfig::validate_url(&llm_cfg.base_url)?)
+    {
         return Err(DistillError::Distill(
             "--offline requires a local model at 127.0.0.1, localhost or [::1]".into(),
         ));
@@ -103,6 +108,8 @@ pub fn run_sync(
         llm_failed_sessions: 0,
         warnings: Vec::new(),
         rejected: 0,
+        filtered: 0,
+        workflows_processed: 0,
         skipped_sessions: 0,
         candidates: Vec::new(),
     };
@@ -124,12 +131,35 @@ pub fn run_sync(
                 continue;
             }
         }
+        let learn = workflows_allowed(store, harness_id);
+        let mut processed = std::collections::HashSet::new();
+        if learn {
+            let journal = pcontext_core::learning::Journal::open(store)?;
+            for workflow in journal.pending(harness_id, opts.max_sessions_per_harness.min(8))? {
+                if !workflows_allowed(store, harness_id) {
+                    break;
+                }
+                processed.insert(crate::workflow::identity(&workflow));
+                let completed = handle_workflow(
+                    store,
+                    &workflow,
+                    &llm_cfg,
+                    opts.dry_run,
+                    &mut seen,
+                    &mut report,
+                )?;
+                if completed && !opts.dry_run {
+                    journal.consume(workflow.id)?;
+                }
+            }
+        }
         let sessions = harvest_with_warnings(
             spec,
             home_dir,
             &cursors,
             opts.max_sessions_per_harness,
             opts.rescan,
+            learn,
             &mut report.warnings,
         )?;
 
@@ -160,6 +190,7 @@ pub fn run_sync(
                     session.harness, outcome.omitted
                 ));
             }
+            report.filtered += outcome.filtered;
             if outcome.rejected > 0 {
                 report.rejected += outcome.rejected;
                 report.llm_failed_sessions += 1;
@@ -179,10 +210,37 @@ pub fn run_sync(
                 report.candidates.push(cand);
             }
 
+            let mut finished = true;
+            if let Some(project) = session.project.as_ref() {
+                for steps in session.completed {
+                    if !workflows_allowed(store, harness_id) {
+                        break;
+                    }
+                    let flow = pcontext_core::learning::Workflow {
+                        id: 0,
+                        harness: harness_id.clone(),
+                        session: pcontext_core::guidance::fingerprint(
+                            session.session_id.as_bytes(),
+                        ),
+                        project: project.clone(),
+                        steps,
+                    };
+                    if processed.insert(crate::workflow::identity(&flow)) {
+                        finished &= handle_workflow(
+                            store,
+                            &flow,
+                            &llm_cfg,
+                            opts.dry_run,
+                            &mut seen,
+                            &mut report,
+                        )?;
+                    }
+                }
+            }
             // The input window is deliberately bounded. A successful scan is complete
             // even if some older turns did not fit. Otherwise every automatic sync
             // would resend the same text and incur another model charge.
-            if !opts.dry_run && outcome.rejected == 0 {
+            if !opts.dry_run && finished && outcome.rejected == 0 {
                 cursors.upsert_precise(
                     &session.source_path,
                     &session.harness,
@@ -195,4 +253,62 @@ pub fn run_sync(
     }
 
     Ok(report)
+}
+
+fn workflows_allowed(store: &PContextStore, host: &str) -> bool {
+    matches!(host, "codex" | "claude-code")
+        && store.get_binding(host).is_ok_and(|b| {
+            b.enabled
+                && b.recall
+                && b.learn_workflows
+                && b.harvest.enabled
+                && b.write_policy == pcontext_core::WritePolicy::Propose
+                && pcontext_core::hooks::resolve_coding(store, &b)
+        })
+}
+
+fn handle_workflow(
+    store: &PContextStore,
+    flow: &pcontext_core::learning::Workflow,
+    model: &LlmDistillConfig,
+    preview: bool,
+    seen: &mut pcontext_core::review::Seen,
+    report: &mut SyncReport,
+) -> Result<bool> {
+    let id = crate::workflow::identity(flow);
+    if store.inbox_dir().join(format!("{id}.toml")).is_file() {
+        return Ok(true);
+    }
+    report.workflows_processed += 1;
+    match crate::workflow::learn(flow, model) {
+        Ok(candidate) => {
+            report.used_llm = true;
+            if let Some(mut row) = candidate {
+                if !workflows_allowed(store, &flow.harness) {
+                    return Ok(false);
+                }
+                if seen.reserve(&mut row) {
+                    if !preview {
+                        store.add_inbox_candidate(&row)?;
+                    }
+                    report.candidates_queued += 1;
+                    report.candidates.push(row);
+                } else {
+                    report.duplicates_skipped += 1;
+                }
+            } else {
+                report.filtered += 1;
+            }
+            Ok(true)
+        }
+        Err(e) => {
+            report.llm_failed_sessions += 1;
+            if report.warnings.len() < 5 {
+                report
+                    .warnings
+                    .push(format!("Workflow review will retry / 流程复核将重试 · {e}"));
+            }
+            Ok(false)
+        }
+    }
 }

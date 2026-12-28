@@ -92,7 +92,7 @@ The default `coding` and `life-admin` scenes inherit `core`. Only put shared inf
 
 ### Try a single passage
 
-1. Run `pcontext web` outside the demo. In **Settings**, pick MLX, Ollama or another compatible service. Enter the running server's base URL and model name. Test the connection, enable distillation and save. The connection test sends a short test message. Actual extraction also requires JSON output.
+1. Run `pcontext web` outside the demo. In **Settings**, choose Codex CLI, Claude Code, MLX, Ollama or another compatible service. Enter the base URL and model name for an API. For a CLI, the model name is optional. Test the connection, enable distillation and save. The test sends one short message. Actual extraction also requires JSON output.
 2. To store a preference privately, unlock **Vault** first. Go to **Review Inbox → Try a passage**. Check the model, endpoint and input before selecting **Send and preview**. The model receives only your text and the scene catalog for this trial. Keep secrets out.
 3. Compare each suggestion with the original quote. **Save privately** encrypts a memory's title and body in the vault, with tool access denied by default. It bypasses the inbox. Uncheck suggestions you do not want.
 4. **Queue for review** writes checked suggestions and quotes to the local plaintext inbox. Review, edit, approve or dismiss each suggestion. The server keeps a single preview in memory for up to ten minutes. Generating another preview replaces it.
@@ -121,6 +121,59 @@ PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model 
 `--use-env` reads the provider environment for this invocation. `--offline` requires a loopback URL. Redirects are disabled. Check that the local service itself does not forward data elsewhere. Use `Ctrl+C` to stop the model server.
 
 </details>
+
+### Use an installed CLI
+
+Select the source independently of the distiller. These commands only change the current invocation. The first two send synthetic text. The last sends recent Codex messages to Claude Code. Check the provider before using real data.
+
+```bash
+pcontext distill --provider codex --test
+printf '%s\n' 'For project reports, always lead with the result and then give the evidence.' | pcontext distill --provider codex
+pcontext sync --from codex --provider claude-code --review true --dry-run
+```
+
+- The CLI receives material on stdin in a temporary directory. PContext does not read or copy the CLI’s login files. The client uses its own authentication environment or login, may send content to its provider and may consume quota. Codex ignores user configuration during extraction. Claude Code uses safe mode. Test custom aliases and provider routing before use. `--offline` accepts a loopback model endpoint only.
+- Independent review starts enabled when selecting a CLI. Upgrading an existing API profile does not enable additional requests. Toggle this in Settings or pass `--review true`. When a call produces suggestions, a second request gives the same model the original filtered material and proposed entries to check against each other. If the verdicts are incomplete, nothing from that response is saved. Verify the source, scope, exceptions and any changed commands before approving.
+- A failed call never falls back to another provider. Check the CLI version, login, model name and quota. `--dry-run` still invokes the provider. It leaves the inbox and scan progress alone.
+
+## Task-aware recall
+
+Run `pcontext demo`, open **Experience** and preview the prefilled production release request. It matches the sample release checklist. The demo uses temporary tools and a disposable profile.
+
+[See the matching release checklist in the Chinese demo](media/recall-demo-zh.png).
+
+1. In your regular library open **Workspace → Configure** for Codex or Claude Code, select the scenes, enable **Task-aware recall**, save and restart the host. In Codex, inspect new or modified handlers with `/hooks` and trust the ones you intend to run. PContext does not approve hooks. Configured hooks still need to be loaded by the host.
+2. Check new entries in **Review Inbox**. Coding lessons from known repositories default to that project. Assign a local absolute directory when a repository has moved, is unavailable, or the conversation spans multiple repositories. Explicitly remove the project restriction to share a lesson in the selected scenes.
+3. In **Experience**, pick a connected tool and project, then preview a real task. Check the match reason and the text that would be delivered. A preview stays local and does not affect counters. Adjust the trigger, exceptions and up to six alternative phrases. Reapply to refresh files and skill links. Open sessions may retain previously provided context.
+4. At prompt submission and before supported actions, the host can receive up to three relevant entries within about 900 tokens. A long entry is a reference. Use the indicated `--detail` command in the original project to read the current revision. Scope, permissions and version are checked again. Session records expire after a day and reset on context compaction. High-priority shared constraints still use the static budget. Project-only content stays out of global instructions, mounted skill links and global MCP search.
+
+```bash
+pcontext attach codex --scenes coding --recall true --dry-run
+pcontext attach codex --scenes coding --recall true
+pcontext learning list
+pcontext learning tune methodology:release-check --project-dir "$PWD" --trigger 'Before release' --except 'local demo only' --cue 'go live'
+pcontext recall --binding codex --cwd "$PWD" 'Can we go live?'
+pcontext reapply
+```
+
+Replace `methodology:release-check` with the key from your list. The project key uses the resolved local repository directory. Linked Git worktrees share an identity. Separate repositories with the same basename have distinct identities. Reassign after a move or migration. Scope controls delivery. The same OS account can access ordinary files directly.
+
+### Learn from completed work
+
+Enable this separately for each tool. The binding needs a coding scene, session harvesting and permission to propose changes. Enabling recall alone does not start collecting commands.
+
+- The workflow journal accepts allowlisted command labels with confirmed outcomes. If `npm test` failed and `pnpm test` succeeded, the review shows both events and the suggested action uses only the successful step. Raw output, arbitrary arguments, environment variables and command paths stay out of the workflow record. Unknown outcomes are skipped. Completed Codex session events can supply missing exit statuses during sync.
+- The next manual or scheduled distillation sends these labels and outcomes to the selected provider. A process exit code cannot establish user satisfaction. These suggestions are marked **From activity** and require approval. PContext never replays the commands. When two projects have approved the same rule or procedure with identical scenes, conditions and exceptions, the user can propose sharing it. That proposal has its own inbox decision.
+- **Shown** counts returned hints. Judge usefulness from actual results. Feedback affects the ranking of that exact revision with a 60-day half-life. Negative feedback or 90 days of inactivity after delivery can flag a lesson for review. Pause, resume, edit or reset it at any time. Knowledge is never deleted automatically.
+- `runtime/learning.sqlite` stores local usage and up to 100 queued sequences. Only sequences from the last seven days are processed. Unfinished steps expire after an hour. Cleanup runs during later writes. Disabling workflow learning drops that binding’s queued steps. `pcontext learning clear --confirm` clears usage, feedback and queued steps, preserving the library, inbox and host-owned transcripts.
+
+```bash
+pcontext attach claude-code --scenes coding --recall true --learn-workflows true
+pcontext attach claude-code --scenes coding --learn-workflows false
+pcontext attach claude-code --scenes coding --recall false
+```
+
+The last command removes the managed handlers while keeping the tool attached. Run `pcontext detach claude-code` to disconnect it. Other handlers are preserved.
 
 ## Privacy and the vault
 

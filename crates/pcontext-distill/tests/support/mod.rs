@@ -13,6 +13,8 @@ pub fn provider(
 ) -> (LlmDistillConfig, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let cfg = LlmDistillConfig {
+        provider: pcontext_core::ModelSource::Api,
+        semantic_review: false,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         api_key: String::new(),
         model: "test-model".into(),

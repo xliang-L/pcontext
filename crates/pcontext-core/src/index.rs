@@ -80,7 +80,10 @@ impl SearchIndex {
             let mut substr_stmt = tx
                 .prepare("INSERT INTO context_substring(rowid, title, body) VALUES (?1, ?2, ?3)")?;
             for item in items {
-                if item.status != ItemStatus::Active {
+                if item.status != ItemStatus::Active
+                    || item.guidance.paused
+                    || item.guidance.project.is_some()
+                {
                     continue;
                 }
                 let scenes_csv = item.scenes.join(",");
@@ -305,5 +308,5 @@ fn compute_items_dir_fingerprint(store: &PContextStore) -> String {
         hash ^= 0xff;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("cjk-1:{hash:016x}")
+    format!("scoped-3:{hash:016x}")
 }

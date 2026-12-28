@@ -226,7 +226,15 @@ fn compile_snapshot(
     let mut memories = Vec::new();
 
     for item in &snapshot.items {
-        if item.status != ItemStatus::Active {
+        // A project-scoped lesson must never appear in a global file, nor in a
+        // different project's tracked instructions. It is delivered only at runtime.
+        if item.guidance.paused
+            || item.guidance.project.is_some()
+            || (binding.recall
+                && !item.guidance.trigger.is_empty()
+                && item.priority > crate::Priority::High)
+            || item.status != ItemStatus::Active
+        {
             continue;
         }
         if !item.scenes.iter().any(|s| scene_set.contains(s.as_str())) {
@@ -242,7 +250,9 @@ fn compile_snapshot(
         .skills
         .iter()
         .filter(|s| {
-            (binding.projection.skills || binding.projection.mcp)
+            !s.guidance.paused
+                && s.guidance.project.is_none()
+                && (binding.projection.skills || binding.projection.mcp)
                 && s.scenes.iter().any(|sc| scene_set.contains(sc.as_str()))
         })
         .cloned()
@@ -293,7 +303,7 @@ fn compile_snapshot(
                 "- **{}** _{}_: {}\n",
                 item.title,
                 item.scenes.join(", "),
-                condense_line(&item.body, 280)
+                format_rule(item, 280)
             );
             let etok = estimate_tokens(&entry);
             if body_tokens + sec_tokens + etok <= budget_for_body_tokens
@@ -325,7 +335,7 @@ fn compile_snapshot(
                 "- **{}** _{}_: {}\n",
                 item.title,
                 item.scenes.join(", "),
-                condense_line(&item.body, 220)
+                format_rule(item, 220)
             );
             let etok = estimate_tokens(&entry);
             if body_tokens + sec_tokens + etok <= budget_for_body_tokens
@@ -395,6 +405,18 @@ fn compile_snapshot(
         omitted_items,
         content_fingerprint,
     })
+}
+
+fn format_rule(item: &ContextItem, max: usize) -> String {
+    let mut line = String::new();
+    if !item.guidance.trigger.is_empty() {
+        line.push_str(&format!("[{}] ", item.guidance.trigger));
+    }
+    if !item.guidance.except.is_empty() {
+        line.push_str(&format!("(except: {}) ", item.guidance.except));
+    }
+    line.push_str(&condense_line(&item.body, max));
+    line
 }
 
 fn condense_line(s: &str, max_chars: usize) -> String {

@@ -424,7 +424,11 @@ impl McpServer {
                     .list_skills()
                     .map_err(|e| format!("failed to list skills: {e}"))?
                     .into_iter()
-                    .filter(|s| s.scenes.iter().any(|sc| allowed_set.contains(sc.as_str())))
+                    .filter(|s| {
+                        !s.guidance.paused
+                            && s.guidance.project.is_none()
+                            && s.scenes.iter().any(|sc| allowed_set.contains(sc.as_str()))
+                    })
                     .map(|s| {
                         json!({
                             "name": s.name,
@@ -444,10 +448,12 @@ impl McpServer {
                     .store
                     .load_skill_body(skill_name)
                     .map_err(|e| format!("{e}"))?;
-                if !meta
-                    .scenes
-                    .iter()
-                    .any(|sc| allowed_set.contains(sc.as_str()))
+                if meta.guidance.paused
+                    || meta.guidance.project.is_some()
+                    || !meta
+                        .scenes
+                        .iter()
+                        .any(|sc| allowed_set.contains(sc.as_str()))
                 {
                     return Err(format!(
                         "skill '{skill_name}' is outside mounted scenes for binding '{}'",
@@ -504,6 +510,7 @@ impl McpServer {
                     return Err("Proposed scenes must be mounted for this binding".into());
                 }
                 let mut candidate = InboxCandidate {
+                    guidance: Default::default(),
                     id: pcontext_core::review::candidate_id("prop", title),
                     kind,
                     title: title.to_string(),

@@ -109,6 +109,14 @@ enum Commands {
 
     /// Harvest & distill recent sessions across harnesses into Review Inbox (scrubs secrets first)
     Sync(SyncArgs),
+    /// Distill a single passage from stdin without scanning files, writing, or advancing cursors.
+    Distill {
+        #[command(flatten)]
+        inference: InferenceArgs,
+        /// Send only a connectivity check instead of reading stdin
+        #[arg(long)]
+        test: bool,
+    },
 
     /// Review candidate memories/methodologies queued from harnesses
     Inbox {
@@ -134,6 +142,29 @@ enum Commands {
     /// Re-compile and re-project all currently bound harnesses so they match latest context & skills
     Reapply,
 
+    /// Read a single Claude Code or Codex lifecycle event from stdin.
+    #[command(hide = true)]
+    Hook {
+        #[arg(long)]
+        binding: String,
+    },
+    /// Preview approved context for a task. Does not write usage or call a model.
+    Recall {
+        #[arg(long)]
+        binding: String,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Read one approved revision in the current directory with scope checks.
+        #[arg(long, conflicts_with_all=["cwd","task"])]
+        detail: Option<String>,
+        #[arg(required_unless_present = "detail")]
+        task: Option<String>,
+    },
+    /// View usage, mark feedback and propose shared rules.
+    Learning {
+        #[command(subcommand)]
+        action: LearningAction,
+    },
     /// Run scoped stdio MCP server for a specific harness binding
     Mcp {
         /// Harness binding id
@@ -461,8 +492,61 @@ enum VaultAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum NativeProvider {
+    Codex,
+    ClaudeCode,
+}
+#[derive(Debug, Args)]
+struct InferenceArgs {
+    /// Use the selected installed CLI with its own login, for this invocation only.
+    #[arg(long, value_enum)]
+    provider: Option<NativeProvider>,
+    /// Optional CLI model ID. By default the CLI chooses.
+    #[arg(long, requires = "provider")]
+    model: Option<String>,
+    /// Independently review every candidate against the original source (extra call).
+    #[arg(long)]
+    review: Option<bool>,
+}
+impl InferenceArgs {
+    fn config(
+        &self,
+        store: &PContextStore,
+        use_env: bool,
+    ) -> Result<Option<pcontext_distill::LlmDistillConfig>> {
+        use pcontext_distill::LlmDistillConfig as Model;
+        let mut cfg = if let Some(p) = self.provider {
+            if use_env {
+                bail!("Choose --provider or --use-env")
+            }
+            Model::cli(
+                match p {
+                    NativeProvider::Codex => pcontext_core::ModelSource::Codex,
+                    NativeProvider::ClaudeCode => pcontext_core::ModelSource::ClaudeCode,
+                },
+                self.model.as_deref().unwrap_or_default(),
+            )
+        } else if use_env {
+            Model::from_env().context("No provider environment configured")?
+        } else if self.review.is_some() {
+            Model::from_hub_or_env(&store.load_config()?.distill)
+                .context("Configure a model first")?
+        } else {
+            return Ok(None);
+        };
+        if let Some(enabled) = self.review {
+            cfg.semantic_review = enabled;
+        }
+        Ok(Some(cfg))
+    }
+}
+
 #[derive(Debug, Args)]
 struct SyncArgs {
+    #[command(flatten)]
+    inference: InferenceArgs,
+
     /// Include unchanged recent sessions in this run. Existing inbox decisions are retained.
     #[arg(long)]
     rescan: bool,
@@ -484,6 +568,49 @@ struct SyncArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum LearningAction {
+    List,
+    Feedback {
+        version: String,
+        #[arg(value_parser=["helpful","harmful","reset"])]
+        vote: String,
+    },
+    Propose {
+        version: String,
+    },
+    /// Change when an approved item is used. Does not overwrite the body.
+    Tune {
+        /// Example: methodology:release-check
+        key: String,
+        /// Reject edits if the item has changed since learning list.
+        #[arg(long)]
+        if_version: Option<String>,
+        #[arg(long)]
+        trigger: Option<String>,
+        #[arg(long)]
+        except: Option<String>,
+        #[arg(long)]
+        rationale: Option<String>,
+        /// Replace the phrase list. Repeat up to six times.
+        #[arg(long = "cue", conflicts_with = "clear_cues")]
+        cues: Vec<String>,
+        #[arg(long)]
+        clear_cues: bool,
+        #[arg(long)]
+        paused: Option<bool>,
+        #[arg(long, conflicts_with = "share_across_projects")]
+        project_dir: Option<PathBuf>,
+        #[arg(long)]
+        share_across_projects: bool,
+    },
+    /// Delete local usage records and pending command traces, keeping the library intact
+    Clear {
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum InboxAction {
     List {
         #[arg(long)]
@@ -491,6 +618,18 @@ enum InboxAction {
     },
     Approve {
         id: String,
+        /// Explicitly approve this candidate for every project in its scenes.
+        #[arg(long)]
+        share_across_projects: bool,
+        /// Restrict this entry to the given repository (resolved locally).
+        #[arg(long, conflicts_with = "share_across_projects")]
+        project_dir: Option<PathBuf>,
+        #[arg(long)]
+        trigger: Option<String>,
+        #[arg(long)]
+        rationale: Option<String>,
+        #[arg(long)]
+        except: Option<String>,
         /// Replace this active item's contents and retain its ID
         #[arg(long, conflicts_with = "supersede")]
         update: Option<String>,
@@ -521,6 +660,12 @@ struct AttachArgs {
     /// Enable/disable the managed instruction file (for example, disable shared GEMINI.md)
     #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
     instructions: Option<bool>,
+    /// Install or remove task-aware hooks (Codex and Claude Code only).
+    #[arg(long, value_name="true|false",action=clap::ArgAction::Set)]
+    recall: Option<bool>,
+    /// Separately opt in to learning from allowlisted, successful command sequences.
+    #[arg(long, value_name="true|false",action=clap::ArgAction::Set)]
+    learn_workflows: Option<bool>,
     /// Show exact planned mutations without modifying any files
     #[arg(long)]
     dry_run: bool,
@@ -1732,6 +1877,135 @@ fn main() -> Result<()> {
             }
         },
 
+        Commands::Hook { binding } => pcontext_core::hooks::run(&store, &binding),
+        Commands::Recall {
+            binding,
+            cwd,
+            task,
+            detail,
+        } => {
+            let b = store.get_binding(&binding)?;
+            if let Some(version) = detail {
+                let text =
+                    pcontext_core::recall::detail(&store, &b, &std::env::current_dir()?, &version)?;
+                if cli.json {
+                    println!("{}", serde_json::json!({"text":text}));
+                } else {
+                    println!("{text}");
+                }
+                return Ok(());
+            }
+            let dir = cwd.unwrap_or(std::env::current_dir()?).canonicalize()?;
+            let hits = pcontext_core::recall::select(
+                &store,
+                &b,
+                Some(&dir),
+                &task.context("Provide a task")?,
+                None,
+            )?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&hits)?)
+            } else {
+                if hits.is_empty() {
+                    println!("No relevant approved context.")
+                }
+                for hit in hits {
+                    println!("{} ({})", hit.text, hit.reason);
+                }
+            }
+        }
+        Commands::Learning { action } => {
+            use pcontext_core::{learning::Journal, recall};
+            let result = match action {
+                LearningAction::List => {
+                    let rows = recall::library(&store)?;
+                    serde_json::json!({"shared":recall::shared_ideas(&store,&rows)?,"lessons":rows})
+                }
+                LearningAction::Feedback { version, vote } => {
+                    recall::rate(
+                        &store,
+                        &version,
+                        serde_json::from_value(serde_json::json!(vote))?,
+                    )?;
+                    serde_json::json!({"ok":true})
+                }
+                LearningAction::Propose { version } => {
+                    serde_json::json!({"queued":recall::propose_shared(&store,&version)?})
+                }
+                LearningAction::Tune {
+                    key,
+                    if_version,
+                    trigger,
+                    except,
+                    rationale,
+                    cues,
+                    clear_cues,
+                    paused,
+                    project_dir,
+                    share_across_projects,
+                } => {
+                    let version = match if_version {
+                        Some(v) => v,
+                        None => {
+                            recall::library(&store)?
+                                .into_iter()
+                                .find(|r| r.key == key)
+                                .context("Unknown lesson. Run pcontext learning list.")?
+                                .version
+                        }
+                    };
+                    let cues = (clear_cues || !cues.is_empty()).then_some(cues);
+                    let project_dir = project_dir.map(std::fs::canonicalize).transpose()?;
+                    recall::tune(
+                        &store,
+                        recall::Tune {
+                            key,
+                            version,
+                            trigger,
+                            except,
+                            rationale,
+                            cues,
+                            paused,
+                            project_dir,
+                            share_across_projects,
+                        },
+                    )?;
+                    SearchIndex::open_for_store(&store)?.rebuild(&store)?;
+                    serde_json::json!({"ok":true,"next":"pcontext reapply"})
+                }
+                LearningAction::Clear { confirm } => {
+                    if !confirm {
+                        bail!("Add --confirm to clear feedback and workflow history")
+                    }
+                    Journal::open(&store)?.clear()?;
+                    serde_json::json!({"cleared":true})
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Commands::Distill { inference, test } => {
+            use std::io::Read;
+            store.ensure_initialized()?;
+            let cfg = match inference.config(&store, false)? {
+                Some(c) => c,
+                None => pcontext_distill::LlmDistillConfig::from_hub_or_env(
+                    &store.load_config()?.distill,
+                )
+                .context("Choose --provider or configure a model first")?,
+            };
+            let output = if test {
+                serde_json::json!({"reply":pcontext_distill::test_llm_connection(&cfg)?,"model":cfg.label()})
+            } else {
+                let mut input = String::new();
+                io::stdin().lock().take(14_001).read_to_string(&mut input)?;
+                serde_json::to_value(pcontext_distill::distill_text(
+                    &input,
+                    &store.list_scenes()?,
+                    &cfg,
+                )?)?
+            };
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
         Commands::Sync(args) => {
             store.ensure_initialized()?;
             let home_dir = resolve_home_dir()?;
@@ -1742,14 +2016,7 @@ fn main() -> Result<()> {
                 dry_run: args.dry_run,
                 max_sessions_per_harness: args.max_sessions,
                 rescan: args.rescan,
-                llm_config: if args.use_env {
-                    Some(
-                        pcontext_distill::LlmDistillConfig::from_env()
-                            .context("No provider environment configured")?,
-                    )
-                } else {
-                    None
-                },
+                llm_config: args.inference.config(&store, args.use_env)?,
             };
             let report = run_sync(&store, &registry, &home_dir, &opts)?;
             if cli.json {
@@ -1780,6 +2047,10 @@ fn main() -> Result<()> {
                     println!("  Candidates queued:  {}", report.candidates_queued);
                 }
                 println!("  Duplicates skipped: {}", report.duplicates_skipped);
+                if report.workflows_processed > 0 || report.filtered > 0 {
+                    println!("  Workflows checked:  {}", report.workflows_processed);
+                    println!("  Filtered by model:  {}", report.filtered);
+                }
                 for w in &report.warnings {
                     println!("  [WARN] {w}");
                 }
@@ -1793,7 +2064,37 @@ fn main() -> Result<()> {
                         }
                     );
                     for c in &report.candidates {
-                        println!("  - [{}] ({}) {}", c.kind, c.scenes.join(","), c.title);
+                        let scope = c
+                            .guidance
+                            .project
+                            .as_ref()
+                            .map(|p| {
+                                format!(
+                                    " · {} ({})",
+                                    p.name,
+                                    p.id.chars().take(6).collect::<String>()
+                                )
+                            })
+                            .unwrap_or_default();
+                        let evidence = if c.guidance.origin == "workflow" {
+                            " · inferred from activity"
+                        } else if c.guidance.reviewed {
+                            " · reviewed by model"
+                        } else {
+                            ""
+                        };
+                        println!(
+                            "  - [{}] ({}) {}{}{}",
+                            if c.skill_name.is_some() {
+                                "skill".to_owned()
+                            } else {
+                                c.kind.to_string()
+                            },
+                            c.scenes.join(","),
+                            c.title,
+                            scope,
+                            evidence
+                        );
                     }
                     if !args.dry_run {
                         println!(
@@ -1832,6 +2133,11 @@ fn main() -> Result<()> {
             }
             InboxAction::Approve {
                 id,
+                share_across_projects,
+                project_dir,
+                trigger,
+                rationale,
+                except,
                 scenes,
                 update,
                 supersede,
@@ -1848,6 +2154,11 @@ fn main() -> Result<()> {
                     &id,
                     ReviewEdit {
                         action,
+                        share_across_projects,
+                        project_dir,
+                        trigger,
+                        rationale,
+                        except,
                         scenes,
                         target_id: update.or(supersede),
                         ..Default::default()
@@ -1949,6 +2260,15 @@ fn main() -> Result<()> {
                 HarnessBinding::new(args.harness.clone(), args.scenes.clone(), args.vault.into())
             });
             binding.scenes = args.scenes;
+            if let Some(v) = args.recall {
+                binding.recall = v;
+            }
+            if let Some(v) = args.learn_workflows {
+                if v && !binding.recall {
+                    bail!("--learn-workflows true requires --recall true")
+                }
+                binding.learn_workflows = v;
+            }
             binding.vault.policy = args.vault.into();
             if binding.vault.policy == VaultAccess::Deny {
                 binding.vault.allowed_scenes.clear();
@@ -1984,6 +2304,14 @@ fn main() -> Result<()> {
                     );
                     for act in &plan.actions {
                         match act {
+                            PlannedAction::UpdateHooks {
+                                path,
+                                recall,
+                                learn_workflows,
+                            } => println!(
+                                "  - Hooks {} (recall={recall}, learn_workflows={learn_workflows})",
+                                path.display()
+                            ),
                             PlannedAction::UpdateInstructions {
                                 path,
                                 mode,

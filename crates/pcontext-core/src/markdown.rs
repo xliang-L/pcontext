@@ -51,6 +51,8 @@ pub fn render_context_item(item: &ContextItem) -> Result<String> {
 #[derive(Debug, Deserialize)]
 struct SkillFrontmatter {
     #[serde(default)]
+    pcontext: crate::Guidance,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     description: Option<String>,
@@ -82,7 +84,9 @@ pub fn parse_skill_md(raw: &str, dir: &Path, skill_md_path: &Path) -> Result<Ski
             .or_else(|| fm.metadata.and_then(|m| m.scenes))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| vec!["core".to_string()]);
+        fm.pcontext.validate()?;
         Ok(SkillMeta {
+            guidance: fm.pcontext,
             name: fm
                 .name
                 .filter(|s| !s.trim().is_empty())
@@ -94,6 +98,7 @@ pub fn parse_skill_md(raw: &str, dir: &Path, skill_md_path: &Path) -> Result<Ski
         })
     } else {
         Ok(SkillMeta {
+            guidance: Default::default(),
             name: fallback_name,
             description: String::new(),
             scenes: vec!["core".to_string()],
@@ -120,4 +125,17 @@ pub fn render_skill_md(
     fields.insert("scenes".into(), serde_yaml::to_value(scenes)?);
     let yaml = serde_yaml::to_string(&fields)?;
     Ok(format!("---\n{}---\n\n{}\n", yaml, body.trim()))
+}
+
+pub(crate) fn with_guidance(raw: &str, path: &Path, guidance: &crate::Guidance) -> Result<String> {
+    let (mut fields, body) = match split_frontmatter(raw, path) {
+        Ok((header, body)) => (serde_yaml::from_str::<serde_yaml::Mapping>(header)?, body),
+        Err(_) => (serde_yaml::Mapping::new(), raw),
+    };
+    fields.insert("pcontext".into(), serde_yaml::to_value(guidance)?);
+    Ok(format!(
+        "---\n{}---\n\n{}\n",
+        serde_yaml::to_string(&fields)?,
+        body.trim()
+    ))
 }

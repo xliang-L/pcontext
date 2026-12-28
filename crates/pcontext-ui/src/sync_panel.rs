@@ -14,6 +14,8 @@ struct Preview {
     preview_id: String,
     candidates: Vec<InboxCandidateDto>,
     rejected: usize,
+    #[serde(default)]
+    filtered: usize,
 }
 
 #[component]
@@ -52,7 +54,7 @@ pub fn SyncPanel(
         }
         let cfg = provider.get_untracked();
         let data = json!({"rescan":rescan.get_untracked(),"harnesses":ids,
-            "expected_endpoint":cfg.base_url,"expected_model":cfg.model});
+            "expected_endpoint":cfg.endpoint(),"expected_model":cfg.active_model(),"expected_review":cfg.semantic_review});
         confirm.set(false);
         busy.set(true);
         result.set(None);
@@ -78,7 +80,7 @@ pub fn SyncPanel(
         if busy.get_untracked() || input.get_untracked().trim().is_empty() {
             return;
         }
-        let data = json!({"expected_endpoint":cfg.base_url,"expected_model":cfg.model,"text":input.get_untracked()});
+        let data = json!({"expected_endpoint":cfg.endpoint(),"expected_model":cfg.active_model(),"expected_review":cfg.semantic_review,"text":input.get_untracked()});
         busy.set(true);
         note.set(None);
         preview.set(None);
@@ -186,7 +188,7 @@ pub fn SyncPanel(
             } else if !provider.get().enabled {
                 view!{<div class="card distill-intro">
                     <div><strong>{t("选一个模型，先试一段文字","Choose a model and try a passage")}</strong>
-                    <p class="muted">{t("支持本机模型或兼容的 API。未配置时不会扫描会话或自动生成建议。","Use a local model or a compatible API. No scans or suggestions until a model is configured.")}</p></div>
+                    <p class="muted">{t("可以直接用已登录的 Codex 或 Claude Code，也可以选择本地模型或兼容 API。","Use a signed-in Codex or Claude Code CLI, a local model, or a compatible API.")}</p></div>
                     <button class="btn sm" on:click=move |_|on_settings.run(())>{t("配置提炼模型","Configure model")}</button>
                 </div>}.into_any()
             }else{
@@ -197,7 +199,7 @@ pub fn SyncPanel(
                                 trial.update(|v| *v = !*v);confirm.set(false);result.set(None);
                                 if input.get_untracked().is_empty(){input.set(sample());}
                             }>{icon_sparkles()}{move||if trial.get(){t("返回会话提炼","Back to sessions")}else{t("试提炼","Try a passage")}}</button>
-                            <button class="btn ghost sm" disabled=move||busy.get() on:click=move |_|on_settings.run(())>{provider.get().model}</button>
+                            <button class="btn ghost sm" disabled=move||busy.get() on:click=move |_|on_settings.run(())>{provider.get().display()}</button>
                         </div>
                         <Show when=move||!trial.get()>
                             <div class="sync-controls">
@@ -220,7 +222,7 @@ pub fn SyncPanel(
                     <label class="field-label" for="passage-input">{move||t("只发送下方文字和场景说明，不读取历史会话。请勿填写秘密。","Only this passage and scene descriptions will be sent. No session history. Keep secrets out.")}</label>
                     <textarea id="passage-input" rows="3" disabled=move||busy.get() prop:value=move||input.get() on:input=move|ev|{input.set(event_target_value(&ev));preview.set(None);note.set(None);} />
                     <div class="row">
-                        <span class="subtle mono">{move||format!("{}  ·  {}",provider.get().model,provider.get().base_url)}</span>
+                        <span class="subtle mono">{move||provider.get().display()}</span>
                         <div class="row-start">
                             <button class="btn ghost sm" disabled=move||busy.get() on:click=move |_|{input.set(sample());preview.set(None);note.set(None);}>{move||t("换回示例","Use example")}</button>
                             <button class="btn sm" disabled=move||busy.get()||input.get().trim().is_empty() on:click=move |_|try_text()>{move||if busy.get(){t("处理中…","Working…")}else{t("发送并预览","Send and preview")}}</button>
@@ -230,6 +232,7 @@ pub fn SyncPanel(
                         let count=p.candidates.len();
                         view!{
                             <div class="passage-results">
+                                {(p.filtered>0).then(||view!{<div class="muted">{t("范围校验或复核未通过","Filtered by validation or review")} " · " {p.filtered}</div>})}
                                 {(p.rejected>0).then(||view!{<p class="feedback error">{t("缺少原文或格式不符的建议已过滤。","Suggestions without evidence or in the wrong format were filtered.")}</p>})}
                                 {(count==0).then(||view!{<div class="muted">{t("没有可长期保留的建议。未写入任何内容。","No lasting preferences or rules found. Nothing was saved.")}</div>})}
                                 {p.candidates.into_iter().enumerate().map(|(index,c)|view!{
@@ -241,6 +244,10 @@ pub fn SyncPanel(
                                             <span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("记忆","Memory")}}</span>
                                             <strong>{c.title}</strong><span class="pill">{c.scenes.join(", ")}</span></label>
                                         <p>{c.body}</p>
+                                        {c.guidance.reviewed.then(||view!{<span class="pill ok">{t("模型已复核","Model reviewed")}</span>})}
+                                        {c.guidance.project.as_ref().map(|_|view!{<span class="pill accent">{t("项目专属 · 审核时指定目录","Project only · choose a directory in review")}</span>})}
+                                        {(!c.guidance.trigger.is_empty()).then(||view!{<div class="subtle">{t("适用于","Use when")} " · " {c.guidance.trigger}</div>})}
+                                        {(!c.guidance.except.is_empty()).then(||view!{<div class="subtle">{t("例外","Except")} " · " {c.guidance.except}</div>})}
                                         <blockquote><span>{t("原话","Evidence")}</span>{c.source_quote}</blockquote>
                                         {(c.kind=="memory" && c.skill_name.is_none()).then(||view!{
                                             {move||if vault_unlocked.get() {
@@ -267,8 +274,8 @@ pub fn SyncPanel(
             <Show when=move||confirm.get()>
                 <div class="sync-report">
                     <strong>{move||t("确认发送用户消息","Confirm sending user messages")}</strong>
-                    <div>{move||chosen().into_iter().map(|(_,n)|n).collect::<Vec<_>>().join(" · ")} " → " {move||format!("{} · {}",provider.get().model,provider.get().base_url)}</div>
-                    <p>{move||t("每个来源最多 20 个会话。仅发送近期用户原话和场景说明，跳过助手回复与检测到的密钥。过滤仍可能遗漏隐私。建议和引用的原话将以明文存入本地收件箱。","Up to 20 sessions per source. Only recent user messages and scene descriptions are sent. Assistant replies and detected secrets are skipped. Filtering may miss private details. Suggestions and quotes are saved locally as plaintext.")}</p>
+                    <div>{move||chosen().into_iter().map(|(_,n)|n).collect::<Vec<_>>().join(" · ")} " → " {move||provider.get().display()}</div>
+                    <p>{move||t("每个来源最多 20 个会话。发送近期用户原话和场景说明。若开启流程学习，还会发送允许的命令步骤和状态。跳过助手回复及检测到的密钥，仍请留意隐私和模型用量。建议和引用的原话将以明文存入本地收件箱。","Up to 20 sessions per source. Sends recent user messages and scene descriptions, plus approved command labels and outcomes if workflow learning is on. Assistant replies and detected secrets are skipped. Check privacy and model usage. Suggestions and quotes are saved locally as plaintext.")}</p>
                     <div class="row-start">
                         <button class="btn sm" on:click=move |_|run()>{move||t("确认发送并提炼","Send and distill")}</button>
                         <button class="btn ghost sm" data-dismiss="" on:click=move |_|confirm.set(false)>{move||t("取消","Cancel")}</button>
@@ -281,7 +288,7 @@ pub fn SyncPanel(
                     Err(e)=>view!{<div class="sync-report sync-error">{e}</div>}.into_any(),
                     Ok(rep)=>{
                         let count=rep.sessions_scanned;
-                        let summary=if count==0 {
+                        let summary=if count==0 && rep.workflows_processed==0 {
                             t("没有新的有效会话。如需重试，请勾选「包含已扫描的会话」。","No new readable sessions. Select “Include previously scanned” to retry.").to_owned()
                         } else if lang.get()==Lang::Zh{
                             format!("模型完成 {} / {count} 个会话 · 脱敏 {} 处 · 跳过 {} 条重复 · 过滤 {} 条 · 新增 {} 条待审",rep.llm_succeeded_sessions,rep.secrets_scrubbed,rep.duplicates_skipped,rep.rejected,rep.candidates_queued)
@@ -289,6 +296,7 @@ pub fn SyncPanel(
                             format!("Model completed {} / {count} sessions · {} redactions · {} duplicates · {} rejected · {} new",rep.llm_succeeded_sessions,rep.secrets_scrubbed,rep.duplicates_skipped,rep.rejected,rep.candidates_queued)
                         };
                         view!{<div class="sync-report">{summary}
+                            {(rep.workflows_processed>0||rep.filtered>0).then(||view!{<div>{t("操作流程","Workflows")} " " {rep.workflows_processed} " · " {t("未采纳","Filtered")} " " {rep.filtered}</div>})}
                             {(rep.llm_failed_sessions>0).then(||view!{<div class="feedback error">{t("部分会话提炼失败，进度已保留，请重试。","Some sessions failed. Retry to process them.")}</div>})}
                             {(!rep.warnings.is_empty()).then(|| view!{
                                 <details><summary>{t("查看采集提示","View scan warnings")} " (" {rep.warnings.len()} ")"</summary>

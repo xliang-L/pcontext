@@ -39,6 +39,8 @@ fn disabled_is_local_and_only_a_real_provider_reply_passes() {
             write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         });
         let cfg = LlmDistillConfig {
+            provider: pcontext_core::ModelSource::Api,
+            semantic_review: false,
             base_url,
             model: "fixture".into(),
             api_key: "sample".into(),
@@ -232,4 +234,49 @@ fn a_bounded_successful_scan_does_not_repeat_or_skip_back_over_a_correction() {
     assert!(first.warnings.iter().any(|w| w.contains("2 messages")));
     worker.join().unwrap();
     assert_eq!(run().sessions_scanned, 0);
+}
+
+#[test]
+fn exact_quotes_do_not_authorize_turning_optional_conditions_into_bans() {
+    use pcontext_core::PContextStore;
+    use pcontext_distill::distill_text;
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(home.path().join("hub"));
+    store.init().unwrap();
+    let scenes = store.list_scenes().unwrap();
+    let source = "酒店不必带早餐，订房必须能免费取消。";
+    let english = "A hotel breakfast is optional. Free cancellation is required.";
+    let (mut cfg, worker) = support::provider(6, |index, turns| {
+        let body = match index {
+            0 => "酒店不得包含早餐，且必须能免费取消。",
+            1 => "Breakfast must not be included.",
+            2 => "酒店必须支持免费取消，早餐可选。",
+            4 => "住宿不提供早餐，且必须能免费取消。",
+            5 => "订房必须能免费取消。",
+            _ => "订房不强求早餐，但禁止选不可取消的房型。",
+        };
+        (
+            200,
+            json!({"candidates":[{"title":"Hotel","kind":"memory","body":body,"scenes":["life-admin"],"evidence":turns[0]}]}),
+        )
+    });
+    for (i, input) in [
+        source,
+        english,
+        source,
+        "订房不强求早餐，但禁止选不可取消的房型。",
+        source,
+        source,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cfg.semantic_review = i == 1;
+        let result = distill_text(input, &scenes, &cfg).unwrap();
+        assert_eq!(result.filtered, usize::from(i < 2 || i == 4));
+        assert_eq!(result.candidates.len(), usize::from(i >= 2 && i != 4));
+        assert_eq!(result.rejected, 0);
+    }
+    worker.join().unwrap();
 }

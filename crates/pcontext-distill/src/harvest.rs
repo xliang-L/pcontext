@@ -25,6 +25,10 @@ pub struct SessionTurn {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarvestedSession {
+    #[serde(default)]
+    pub project: Option<pcontext_core::ProjectScope>,
+    #[serde(skip)]
+    pub completed: Vec<Vec<String>>,
     pub harness: String,
     pub session_id: String,
     pub source_path: PathBuf,
@@ -45,8 +49,15 @@ pub fn harvest_adapter_sessions(
     max_sessions: usize,
 ) -> Result<Vec<HarvestedSession>> {
     let mut warnings = Vec::new();
-    let sessions =
-        harvest_with_warnings(spec, home_dir, cursors, max_sessions, false, &mut warnings)?;
+    let sessions = harvest_with_warnings(
+        spec,
+        home_dir,
+        cursors,
+        max_sessions,
+        false,
+        false,
+        &mut warnings,
+    )?;
     if sessions.is_empty() && !warnings.is_empty() {
         return Err(DistillError::Distill(warnings.join(" · ")));
     }
@@ -59,6 +70,7 @@ pub(crate) fn harvest_with_warnings(
     cursors: &CursorStore,
     max_sessions: usize,
     rescan: bool,
+    learn: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<HarvestedSession>> {
     let Some(harvest) = &spec.harvest else {
@@ -128,10 +140,18 @@ pub(crate) fn harvest_with_warnings(
         if sessions.len() >= max_sessions.max(1) {
             break;
         }
-        match read_turns(&path, dialect, warnings) {
-            Ok((turns, redactions)) if !turns.is_empty() => {
+        let mut project = None;
+        let mut observations =
+            (learn && dialect == "codex").then(crate::workflow::Completed::default);
+        match read_turns(&path, dialect, warnings, &mut project, &mut observations) {
+            Ok((turns, redactions))
+                if !turns.is_empty()
+                    || observations.as_ref().is_some_and(|x| !x.batches.is_empty()) =>
+            {
                 let session_id = transcripts::session_id(dialect, &path).to_owned();
                 sessions.push(HarvestedSession {
+                    project,
+                    completed: observations.map(|o| o.batches).unwrap_or_default(),
                     harness: spec.id.clone(),
                     session_id,
                     source_path: path,
@@ -161,6 +181,8 @@ fn read_turns(
     path: &Path,
     dialect: &str,
     warnings: &mut Vec<String>,
+    project: &mut Option<pcontext_core::ProjectScope>,
+    observations: &mut Option<crate::workflow::Completed>,
 ) -> Result<(Vec<SessionTurn>, Vec<RedactionRecord>)> {
     const MAX_LINE: u64 = 8 * 1024 * 1024;
     const MAX_TEXT: usize = 4 * 1024 * 1024;
@@ -172,6 +194,7 @@ fn read_turns(
         Box::new(input)
     };
     let mut reader = BufReader::new(stream);
+    let mut project_paths = std::collections::BTreeSet::new();
     let mut turns = VecDeque::new();
     let mut redactions = Vec::new();
     let mut raw = Vec::new();
@@ -225,6 +248,20 @@ fn read_turns(
                 invalid += 1;
                 continue;
             };
+            if let Some(obs) = observations {
+                obs.push(&v);
+            }
+            let cwd = match (dialect, v["type"].as_str()) {
+                ("claude-code", Some("user" | "assistant")) => v["cwd"].as_str(),
+                ("codex", Some("session_meta" | "turn_context")) => v["payload"]["cwd"].as_str(),
+                _ => None,
+            };
+            if let Some(cwd) = cwd.filter(|dir| !dir.is_empty()) {
+                // Avoid resolving the same working directory on every turn.
+                if project_paths.len() < 32 {
+                    project_paths.insert(cwd.to_owned());
+                }
+            }
             if let Some(turn) = parser.push(&v, line, n)? {
                 append(turn);
             }
@@ -256,6 +293,26 @@ fn read_turns(
                 path.display()
             ),
         );
+    }
+    // A missing repository or multiple unrelated roots must never make a
+    // project-specific instruction portable by accident.
+    for cwd in &project_paths {
+        let resolved = pcontext_core::ProjectScope::at(Path::new(cwd));
+        if resolved.is_none()
+            || project_paths.len() >= 32
+            || (project.is_some() && *project != resolved)
+        {
+            *project = Some(pcontext_core::ProjectScope {
+                id: pcontext_core::guidance::fingerprint(
+                    format!("unresolved:{}", path.display()).as_bytes(),
+                ),
+                name: pcontext_core::guidance::UNASSIGNED.into(),
+            });
+            *observations = None;
+            warn(warnings, "项目无法唯一确定，开发经验请手动指定目录 / Assign a project before using coding suggestions".into());
+            break;
+        }
+        *project = resolved;
     }
     Ok((turns.into(), redactions))
 }

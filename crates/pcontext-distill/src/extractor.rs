@@ -1,14 +1,18 @@
+use crate::native;
 use chrono::Utc;
 use pcontext_core::{slugify, CandidateStatus, ContextKind, InboxCandidate, Priority, Scene};
+use pcontext_core::{Guidance, ModelSource, ProjectScope};
 use reqwest::blocking::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::{DistillError, Result};
 use crate::harvest::{HarvestedSession, SessionTurn};
 
 #[derive(Clone)]
 pub struct LlmDistillConfig {
+    pub provider: ModelSource,
+    pub semantic_review: bool,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
@@ -24,6 +28,26 @@ impl Drop for LlmDistillConfig {
 }
 
 impl LlmDistillConfig {
+    pub fn cli(provider: ModelSource, model: &str) -> Self {
+        Self {
+            provider,
+            semantic_review: true,
+            model: model.trim().to_owned(),
+            base_url: String::new(),
+            api_key: String::new(),
+        }
+    }
+    pub fn label(&self) -> String {
+        if self.provider == ModelSource::Api {
+            return self.model.clone();
+        }
+        if self.model.is_empty() {
+            self.provider.id().to_owned()
+        } else {
+            format!("{}/{}", self.provider.id(), self.model)
+        }
+    }
+
     pub fn account(id: &str, base: &str) -> String {
         format!("{}@{}", id, base.trim().trim_end_matches('/'))
     }
@@ -47,7 +71,15 @@ impl LlmDistillConfig {
 
     /// The disabled state is an explicit local-only choice, even if another app set a key.
     pub fn from_hub_or_env(settings: &pcontext_core::DistillSettings) -> Option<Self> {
-        if !settings.enabled || settings.model.trim().is_empty() {
+        if !settings.enabled {
+            return None;
+        }
+        if settings.provider != ModelSource::Api {
+            let mut native = Self::cli(settings.provider, &settings.cli_model);
+            native.semantic_review = settings.semantic_review;
+            return Some(native);
+        }
+        if settings.model.trim().is_empty() {
             return None;
         }
         let local = Self::validate_url(&settings.base_url).ok()?;
@@ -64,6 +96,8 @@ impl LlmDistillConfig {
             return None;
         }
         Some(Self {
+            provider: ModelSource::Api,
+            semantic_review: settings.semantic_review,
             base_url: settings.base_url.trim().into(),
             api_key,
             model: settings.model.clone(),
@@ -85,6 +119,8 @@ impl LlmDistillConfig {
                 return None;
             }
             return Some(Self {
+                provider: ModelSource::Api,
+                semantic_review: false,
                 base_url,
                 api_key,
                 model,
@@ -93,6 +129,8 @@ impl LlmDistillConfig {
         if let Ok(key) = std::env::var("DEEPSEEK_API_KEY") {
             if !key.trim().is_empty() {
                 return Some(Self {
+                    provider: ModelSource::Api,
+                    semantic_review: false,
                     base_url: "https://api.deepseek.com/v1".into(),
                     api_key: key,
                     model: "deepseek-chat".into(),
@@ -102,6 +140,8 @@ impl LlmDistillConfig {
         if let Ok(key) = std::env::var("OPENAI_API_KEY") {
             if !key.trim().is_empty() {
                 return Some(Self {
+                    provider: ModelSource::Api,
+                    semantic_review: false,
                     base_url: "https://api.openai.com/v1".into(),
                     api_key: key,
                     model: "gpt-4o-mini".into(),
@@ -120,6 +160,16 @@ struct LlmCandidateDto {
     scenes: Vec<String>,
     evidence: String,
     #[serde(default)]
+    trigger: String,
+    #[serde(default)]
+    rationale: String,
+    #[serde(default)]
+    except: String,
+    #[serde(default)]
+    cues: Vec<String>,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
     priority: Option<String>,
     #[serde(default)]
     skill_name: Option<String>,
@@ -127,6 +177,21 @@ struct LlmCandidateDto {
 
 /// Quick connectivity & credential verification for configured OpenAI-compatible distiller endpoint.
 pub fn test_llm_connection(cfg: &LlmDistillConfig) -> Result<String> {
+    if cfg.provider != ModelSource::Api {
+        let check = native::request(
+            cfg,
+            "Reply with an object containing reply set to OK.",
+            &json!({}),
+            &native::object(json!({"reply":{"type":"string","enum":["OK"]}})),
+            45,
+        )?;
+        return if check["reply"] == "OK" {
+            Ok("OK".into())
+        } else {
+            Err(DistillError::Distill("Unexpected CLI test reply".into()))
+        };
+    }
+
     LlmDistillConfig::validate_url(&cfg.base_url)?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let client = model_client(cfg, 30)?;
@@ -176,11 +241,104 @@ fn model_client(cfg: &LlmDistillConfig, seconds: u64) -> Result<Client> {
 pub struct Extraction {
     pub candidates: Vec<InboxCandidate>,
     pub rejected: usize,
+    pub filtered: usize,
     pub omitted: usize,
     pub sent: usize,
 }
 
 const MAX_TEXT: usize = 14_000;
+
+// A narrow postcondition, never an extractor. The model must still select
+// the evidence, kind, action and scope. Do not turn a waived requirement
+// into a new ban even when the quote is exact and the verifier would agree.
+fn has_optional_terms(text: &str) -> bool {
+    let text = text.to_ascii_lowercase().replace('’', "'");
+    [
+        "不必",
+        "无需",
+        "无须",
+        "不要求",
+        "可选",
+        "可以不",
+        "不强求",
+        "可有可无",
+        "有无均可",
+        "有无皆可",
+        "不作要求",
+        "非必需",
+        "不是必须",
+        "非强制",
+        "不限",
+        "不需要",
+        "不用特意",
+        "optional",
+        "not required",
+        "not necessary",
+        "not mandatory",
+        "not a requirement",
+        "isn't required",
+        "no need to",
+        "don't need",
+        "do not need",
+        "need not",
+        "needn't",
+        "don't have to",
+        "do not have to",
+        "doesn't have to",
+        "does not have to",
+    ]
+    .iter()
+    .any(|t| text.contains(t))
+}
+
+fn changes_optional_condition(c: &InboxCandidate) -> bool {
+    fn prohibits(s: &str) -> bool {
+        let s = s
+            .to_ascii_lowercase()
+            .replace('’', "'")
+            .replace("不得不", "")
+            .replace("不能不", "");
+        [
+            "禁止",
+            "不得",
+            "不许",
+            "不准",
+            "不允许",
+            "严禁",
+            "切勿",
+            "一律不",
+            "绝不能",
+            "必须避免",
+            "must not",
+            "mustn't",
+            "not allowed",
+            "prohibited",
+            "forbidden",
+            "never ",
+            "cannot ",
+            "can't ",
+        ]
+        .iter()
+        .any(|w| s.contains(w))
+    }
+    c.source_quote.as_deref().is_some_and(|quote| {
+        if !has_optional_terms(quote) {
+            return false;
+        }
+        let introduces_ban = !prohibits(quote)
+            && [&c.title, &c.body, &c.guidance.trigger, &c.guidance.except]
+                .iter()
+                .any(|part| prohibits(part));
+        // A changed assertion of fact can also reverse a waiver without an
+        // explicit ban. Retain optionality or an entire, separately quoted clause.
+        let exact_clause = quote
+            .split(['，', '。', '；', '！', '？', ',', ';', '\n'])
+            .any(|clause| {
+                clause.trim().trim_end_matches('.') == c.body.trim().trim_end_matches(['。', '.'])
+            });
+        introduces_ban || !(has_optional_terms(&c.body) || exact_clause)
+    })
+}
 
 /// Preview a supplied passage without reading sessions, the vault or the inbox.
 pub fn distill_text(text: &str, scenes: &[Scene], cfg: &LlmDistillConfig) -> Result<Extraction> {
@@ -194,7 +352,7 @@ pub fn distill_text(text: &str, scenes: &[Scene], cfg: &LlmDistillConfig) -> Res
         role: "user".into(),
         text: text.trim().into(),
     };
-    extract_messages(&[turn], "preview", scenes, cfg)
+    extract_messages(&[turn], "preview", scenes, cfg, None)
 }
 
 pub fn extract_via_llm(
@@ -202,7 +360,17 @@ pub fn extract_via_llm(
     scenes: &[Scene],
     cfg: &LlmDistillConfig,
 ) -> Result<Extraction> {
-    extract_messages(&session.turns, &session.harness, scenes, cfg)
+    let mut extracted = extract_messages(
+        &session.turns,
+        &session.harness,
+        scenes,
+        cfg,
+        session.project.as_ref(),
+    )?;
+    for c in &mut extracted.candidates {
+        c.guidance.session = pcontext_core::guidance::fingerprint(session.session_id.as_bytes());
+    }
+    Ok(extracted)
 }
 
 fn extract_messages(
@@ -210,6 +378,7 @@ fn extract_messages(
     harness: &str,
     scenes: &[Scene],
     cfg: &LlmDistillConfig,
+    project: Option<&ProjectScope>,
 ) -> Result<Extraction> {
     let mut result = Extraction::default();
     let mut messages = Vec::new();
@@ -218,6 +387,7 @@ fn extract_messages(
     for turn in turns.iter().rev().filter(|t| t.role == "user") {
         let text = turn.text.trim();
         if text.is_empty()
+            || text.starts_with("PCONTEXT_INTERNAL_DISTILL_V1")
             || text.contains("<REDACTED:")
             || pcontext_core::scrubber::validate_plaintext(&[text]).is_err()
         {
@@ -247,7 +417,80 @@ fn extract_messages(
             })
         })
         .collect::<Vec<_>>();
-    let input = json!({"available_scenes":catalog,"user_messages":messages});
+    let mut input = json!({"available_scenes":catalog,"user_messages":messages});
+    // Keep the lightweight API prompt focused on evidence. Small local models
+    // follow it more reliably when annotation is a separate (opt-in) step.
+    let mut system = String::from(include_str!("distill-prompt.txt"));
+    if project.is_some() {
+        system.push_str(include_str!("project-prompt.txt"));
+    }
+    if messages.len() > 1 && (cfg.semantic_review || project.is_some()) {
+        system.push_str(include_str!("changes-prompt.txt"));
+    }
+    if cfg.provider != ModelSource::Api {
+        input["has_project"] = json!(project.is_some());
+        system.push_str(include_str!("native-fields.txt"));
+    }
+    if messages.iter().any(|m| has_optional_terms(m)) {
+        system.push_str("\n可选条件容易误读。对于包含“不必”、“无需”、“可以不”、“可选”、optional 等词的稳定偏好，务必在 body 中原样保留同样的情态词。可选不是拒绝，也不是事实描述。最安全的做法是将表达该条件的完整证据原句复制到 body，包括并列的硬性条件，原话中不相关的临时请求要排除。示例：用户说‘寄件不必加急，必须能追踪。’，body 直接写‘寄件不必加急，必须能追踪。’。Preserve the original modality, including the exact word optional in English.\n");
+    }
+    let parsed = call_model(cfg, &system, &input, &candidate_schema())?;
+    let rows = parsed["candidates"]
+        .as_array()
+        .filter(|rows| rows.len() <= 6)
+        .ok_or_else(|| DistillError::Distill("Expected up to six candidates".into()))?;
+    for row in rows {
+        if let Some(candidate) = validated_candidate(row, &messages, harness, scenes, cfg, project)
+        {
+            if changes_optional_condition(&candidate) {
+                result.filtered += 1;
+                continue;
+            }
+            result.candidates.push(candidate);
+        } else {
+            result.rejected += 1;
+        }
+    }
+    if cfg.semantic_review && !result.candidates.is_empty() {
+        input["has_project"] = json!(project.is_some());
+        let keep = verify_proposals(cfg, &input, &mut result.candidates, project)?;
+        result.filtered += keep.iter().filter(|ok| !**ok).count();
+        result.candidates = result
+            .candidates
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(mut c, pass)| {
+                c.guidance.reviewed = pass;
+                pass.then_some(c)
+            })
+            .collect();
+    }
+    Ok(result)
+}
+
+pub(crate) fn candidate_schema() -> Value {
+    let item = native::object(json!({
+        "kind":{"type":"string","enum":["memory","methodology","skill"]},
+        "title":{"type":"string"},"body":{"type":"string"},"evidence":{"type":"string"},
+        "scenes":{"type":"array","items":{"type":"string"}},
+        "priority":{"type":"string","enum":["normal","low","high"]},
+        "skill_name":{"type":"string"},"trigger":{"type":"string"},"except":{"type":"string"},
+        "rationale":{"type":"string"},"cues":{"type":"array","items":{"type":"string"}},
+        "scope":{"type":"string","enum":["project","scene"]}
+    }));
+    native::object(json!({"candidates":{"type":"array","items":item}}))
+}
+
+pub(crate) fn call_model(
+    cfg: &LlmDistillConfig,
+    system: &str,
+    input: &Value,
+    schema: &Value,
+) -> Result<Value> {
+    if cfg.provider != ModelSource::Api {
+        return native::request(cfg, system, input, schema, 100);
+    }
+    LlmDistillConfig::validate_url(&cfg.base_url)?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let client = model_client(cfg, 90)?;
     let mut request = client.post(&url).json(&json!({
@@ -256,7 +499,7 @@ fn extract_messages(
         "max_tokens":1800,
         "response_format":{"type":"json_object"},
         "messages":[
-           {"role":"system","content":include_str!("distill-prompt.txt")},
+           {"role":"system","content":system},
            {"role":"user","content":input.to_string()}
         ]
     }));
@@ -286,24 +529,149 @@ fn extract_messages(
         .or_else(|| content.strip_prefix("```"))
         .and_then(|s| s.strip_suffix("```"))
         .unwrap_or(content);
-    let parsed: serde_json::Value = serde_json::from_str(json)
+    let parsed: Value = serde_json::from_str(json)
         .map_err(|_| DistillError::Distill("模型没有返回有效 JSON / Invalid model JSON".into()))?;
-    let rows = parsed["candidates"]
-        .as_array()
-        .ok_or_else(|| DistillError::Distill("Missing candidates array".into()))?;
-    if rows.len() > 6 {
-        return Err(DistillError::Distill(
-            "Too many suggestions in the model response".into(),
-        ));
+    Ok(parsed)
+}
+
+/// Independent, all-or-nothing mapping. A malformed or incomplete review is retryable.
+/// A negative semantic verdict is a valid omission, never promoted to durable memory.
+pub(crate) fn verify_proposals(
+    cfg: &LlmDistillConfig,
+    input: &Value,
+    candidates: &mut [InboxCandidate],
+    project: Option<&ProjectScope>,
+) -> Result<Vec<bool>> {
+    let proposals: Vec<_> = candidates.iter().enumerate().map(|(index,c)| {
+        // Put later user turns next to the claim as well as preserving the full
+        // source. A short quote may have been rescinded in the next message.
+        let mut proposal = json!({
+            "index":index, "kind":if c.skill_name.is_some(){"skill".into()}else{c.kind.to_string()},
+            "title":c.title, "body":c.body, "evidence":c.source_quote, "scenes":c.scenes,
+            "project_only":c.guidance.project.is_some(), "trigger":c.guidance.trigger,
+            "exceptions":c.guidance.except, "rationale":c.guidance.rationale, "cues":c.guidance.cues
+        });
+        if let (Some(messages),Some(quote)) = (input["user_messages"].as_array(), c.source_quote.as_deref()) {
+            if let Some(i) = messages.iter().rposition(|m| m.as_str().is_some_and(|s|s.contains(quote))) {
+                if i + 1 < messages.len() {
+                    let later: Vec<_> = messages[i+1..].iter().rev().take(4)
+                        .rev().filter_map(Value::as_str)
+                        .map(|s|s.chars().take(240).collect::<String>()).collect();
+                    proposal["later_user_messages"] = json!(later);
+                }
+            }
+        }
+        proposal
+    }).collect();
+    let row = native::object(json!({
+        "index":{"type":"integer"},"supported":{"type":"boolean"},
+        "classification":{"type":"string","enum":["temporary","withdrawn","unsupported","durable","observed"]},
+        "trigger":{"type":"string"},"except":{"type":"string"},"rationale":{"type":"string"},
+        "cues":{"type":"array","items":{"type":"string"}},"project_only":{"type":"boolean"}
+    }));
+    let schema = native::object(json!({"verdicts":{"type":"array","items":row}}));
+    let body = json!({"source":input,"proposals":proposals});
+    let mut system = include_str!("review-prompt.txt").to_owned();
+    if proposals.len() > 1 {
+        let required: Vec<_> = (0..proposals.len()).collect();
+        system.push_str(&format!("本轮只有 {} 个待审提案，verdicts 的 index 必须恰好是 {required:?}。不要为原始消息、示例或后续说明另行生成裁决。",proposals.len()));
     }
-    for row in rows {
-        if let Some(candidate) = validated_candidate(row, &messages, harness, scenes, cfg) {
-            result.candidates.push(candidate);
-        } else {
-            result.rejected += 1;
+    let response = call_model(cfg, &system, &body, &schema)?;
+    let invalid =
+        || DistillError::Distill("Incomplete model review / 模型复核不完整，未保存，可重试".into());
+    let verdicts = response["verdicts"]
+        .as_array()
+        .filter(|a| a.len() == candidates.len())
+        .ok_or_else(invalid)?;
+    let mut verified = vec![None; proposals.len()];
+    for v in verdicts {
+        let index = v["index"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(invalid)?;
+        let slot = verified
+            .get_mut(index)
+            .filter(|s| s.is_none())
+            .ok_or_else(invalid)?;
+        let supported = v["supported"].as_bool().ok_or_else(invalid)?;
+        let pass = match v["classification"].as_str() {
+            Some("observed") => supported && candidates[index].guidance.origin == "workflow",
+            Some("durable") => supported && candidates[index].guidance.origin == "user",
+            Some("temporary" | "withdrawn" | "unsupported") => false,
+            _ => return Err(invalid()),
+        };
+        *slot = Some(pass);
+        // A reviewer cannot rewrite a candidate. Hints for searching can be new
+        // phrasings. Any new visible condition must be copied from the source.
+        let candidate = &mut candidates[index];
+        if pass && candidate.guidance.origin == "user" {
+            annotate(candidate, v, cfg, project);
         }
     }
-    Ok(result)
+    verified
+        .into_iter()
+        .map(|x| x.ok_or_else(invalid))
+        .collect()
+}
+
+fn unassigned_project(evidence: &str) -> ProjectScope {
+    ProjectScope {
+        id: pcontext_core::guidance::fingerprint(format!("unresolved:{evidence}").as_bytes()),
+        name: pcontext_core::guidance::UNASSIGNED.into(),
+    }
+}
+
+fn annotate(
+    candidate: &mut InboxCandidate,
+    hints: &Value,
+    cfg: &LlmDistillConfig,
+    project: Option<&ProjectScope>,
+) {
+    let source = candidate.source_quote.as_deref().unwrap_or_default();
+    let mut g = candidate.guidance.clone();
+    if hints["project_only"] == true && g.project.is_none() {
+        // Never widen scope on the basis of a model answer.
+        g.project = Some(
+            project
+                .cloned()
+                .unwrap_or_else(|| unassigned_project(source)),
+        );
+        candidate.guidance.project.clone_from(&g.project);
+    }
+    for (key, field) in [
+        ("trigger", &mut g.trigger),
+        ("except", &mut g.except),
+        ("rationale", &mut g.rationale),
+    ] {
+        if let Some(span) = hints[key].as_str().map(str::trim).filter(|s| {
+            field.is_empty()
+                && !s.is_empty()
+                && source.contains(s)
+                && s.chars().count() <= 72
+                && *s != source
+        }) {
+            *field = span.to_owned();
+        }
+    }
+    if g.trigger.is_empty() {
+        g.except.clear();
+    }
+    if let Some(cues) = hints["cues"].as_array() {
+        for cue in cues.iter().filter_map(Value::as_str).map(str::trim).take(6) {
+            if (2..=64).contains(&cue.chars().count())
+                && g.cues.len() < 6
+                && !g.cues.iter().any(|s| s == cue)
+            {
+                g.cues.push(cue.into());
+            }
+        }
+    }
+    if g.validate().is_ok()
+        && (cfg.api_key.is_empty()
+            || serde_json::to_string(&g).is_ok_and(|v| !v.contains(&cfg.api_key)))
+    {
+        candidate.guidance = g;
+    }
 }
 
 fn validated_candidate(
@@ -312,6 +680,7 @@ fn validated_candidate(
     harness: &str,
     scenes: &[Scene],
     cfg: &LlmDistillConfig,
+    project: Option<&ProjectScope>,
 ) -> Option<InboxCandidate> {
     let dto: LlmCandidateDto = serde_json::from_value(row.clone()).ok()?;
     let title = dto.title.trim();
@@ -357,7 +726,39 @@ fn validated_candidate(
         Some("low") => Priority::Low,
         _ => Priority::Normal,
     };
+    if !matches!(dto.scope.as_str(), "" | "project" | "scene") {
+        return None;
+    }
+    // Treat inferred engineering experience conservatively even if a model proposed global use.
+    let scoped = dto.scope == "project" || (project.is_some() && dto.scenes[0] == "coding");
+    let guidance = Guidance {
+        trigger: dto.trigger.trim().into(),
+        rationale: dto.rationale.trim().into(),
+        except: dto.except.trim().into(),
+        cues: dto.cues,
+        origin: "user".into(),
+        project: if scoped {
+            Some(
+                project
+                    .cloned()
+                    .unwrap_or_else(|| unassigned_project(evidence)),
+            )
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+    if guidance.validate().is_err()
+        || (!guidance.except.is_empty() && guidance.trigger.is_empty())
+        || (!cfg.api_key.is_empty()
+            && serde_json::to_string(&guidance)
+                .ok()?
+                .contains(&cfg.api_key))
+    {
+        return None;
+    }
     Some(InboxCandidate {
+        guidance,
         id: pcontext_core::review::candidate_id("dist", title),
         kind,
         title: title.to_owned(),
@@ -370,6 +771,6 @@ fn validated_candidate(
         skill_name,
         is_vault_hint: false,
         source_quote: Some(evidence.into()),
-        source_model: Some(cfg.model.clone()),
+        source_model: Some(cfg.label()),
     })
 }

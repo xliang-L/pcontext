@@ -92,11 +92,23 @@ def verify(package, home, shared, helper, output):
                 return json.load(response)
 
         assert request('overview')['home'] == str(store)
-        report = request('harnesses/codex/attach', {'scenes': ['coding'], 'vault': 'deny'})['report']
+        run('methodology', 'add', '--title', 'Packaging audit', '--body', 'Confirm the desktop fixture marker.')
+        report = request('harnesses/codex/attach', {'scenes': ['coding'], 'vault': 'deny', 'recall': True})['report']
         target = home / '.codex/config.toml'
         assert report['mcp_config_path'] == str(target)
         expected = cli if shared else desktop
         assert str(expected) in target.read_text()
+        events = json.loads((home / '.codex/hooks.json').read_text())['hooks']
+        command = events['UserPromptSubmit'][0]['hooks'][0]['command']
+        assert str(expected) in command and str(store) in command
+        payload = json.dumps(dict(hook_event_name='UserPromptSubmit', prompt='Packaging audit',
+                                  session_id='desktop-fixture', cwd=str(home)))
+        def hook():
+            return subprocess.run(['/bin/sh', '-c', command], env=env, cwd=home, input=payload,
+                                  text=True, capture_output=True, timeout=4, check=True).stdout
+        hint = json.loads(hook())['hookSpecificOutput']['additionalContext']
+        assert 'desktop fixture marker' in hint and not hook().strip()
+        assert request('learning')['lessons'][0]['stats']['shown'] == 1
         check = json.loads(run('--json', 'mcp', 'test', '--binding', 'codex'))
         assert check['ok'] and check['scope']['daemon_url'] == base
         assert check['configured_executable'] == str(expected)
@@ -115,7 +127,7 @@ def verify(package, home, shared, helper, output):
         else:
             conn.close()
             raise AssertionError('Another service received a request')
-        print('OK', label, 'app profile, authenticated console, correct executable and',
+        print('OK', label, 'app profile, authenticated console, hook delivery, deduplication and',
               len(tools), 'MCP tools', flush=True)
 
 

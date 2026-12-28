@@ -114,6 +114,11 @@ pub struct HarnessDetection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum PlannedAction {
+    UpdateHooks {
+        path: PathBuf,
+        recall: bool,
+        learn_workflows: bool,
+    },
     UpdateInstructions {
         path: PathBuf,
         mode: InstructionMode,

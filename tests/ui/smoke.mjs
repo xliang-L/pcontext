@@ -437,6 +437,16 @@ async function demo({page,button,nav,shot,start,home,put,text}) {
   assert(!(await button('添加其他工具').isVisible()));
   await shot('21-demo');
   await shot('22-demo-narrow',860,580);
+  await page.setViewportSize({width:1160,height:760});
+  await nav('经验与调用');
+  assert((await page.locator('#learning-task').inputValue()).includes('上线'));
+  await button('预览匹配').click();
+  await page.locator('.pc-matches').getByText('发布检查',{exact:true}).waitFor();
+  assert.equal((await api('learning')).lessons.find(r=>r.key==='methodology:release-check').stats.shown,0);
+  assert.equal(await page.getByPlaceholder('/path/to/project').count(),0);
+  await shot('43-demo-recall');
+  await nav('工具与挂载');
+  pass('demo prefilled recall uses only sample data and does not change usage');
   for(const feature of ['settings','vault/init','adapters','settings/test-llm','backup','backup/send','backup/inspect','backup/receive','distill/preview','distill/queue','distill/private','sync']){
     const blocked=await page.context().request.post(base+'/api/'+feature,{data:{}});
     assert.equal(blocked.status(),403);
@@ -464,6 +474,12 @@ async function demo({page,button,nav,shot,start,home,put,text}) {
   }
   assert.equal(text('.codex/AGENTS.md'),'reserved user fixture');
   pass('sample profile protects the normal home and scopes a reviewed change across two tools');
+  await nav('经验与调用');
+  const updatedLesson=page.locator('.pc-lesson').filter({hasText:'发布前增加复核人'});
+  await updatedLesson.locator('.pc-original summary').click();
+  await updatedLesson.locator('.pc-original code').filter({hasText:'安排一名复核人'}).waitFor();
+  assert((await updatedLesson.locator('.pc-original').innerText()).includes('release-check'));
+  pass('approved lesson keeps its evidence and the updated item reference in the dashboard');
   await button('结束体验').click();
   await button('取消',page.locator('.demo-note')).click();
   assert(fs.existsSync(state.home));
@@ -777,8 +793,84 @@ async function transfer({page,nav,button,shot,start,cmd,home,put}){
 }
 
 
+async function learning({page,button,nav,shot,start,cmd,put,text,home,env}){
+  cmd('init');
+  cmd('methodology','add','--id','release-phone','--title','真机验收','--body','发布游戏前在手机上确认画面与触控，记录设备型号。','--scenes','coding');
+  cmd('memory','add','--id','train','--title','出行偏好','--body','出差时优先乘坐直达列车。','--scenes','life-admin');
+  cmd('attach','codex','--scenes','coding');
+  const {api,base}=await start();
+  const card=page.locator('.harness-card').filter({hasText:'Codex'});
+  await button('配置',card).click();
+  await page.locator('#pc-recall').check();
+  await page.locator('#pc-workflows').check();
+  await shot('40-hook');
+  await button('取消',page.locator('.modal-panel')).click();
+  assert(!fs.existsSync(path.join(home,'.codex/hooks.json')));
+  await button('配置',card).click();
+  assert.equal(await page.locator('#pc-recall').isChecked(),false);
+  await page.locator('#pc-recall').check();
+  await page.locator('#pc-workflows').check();
+  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/harnesses/codex/attach')&&r.ok()),button('保存并同步').click()]);
+  await page.locator('.modal-backdrop').waitFor({state:'hidden'});
+  assert(JSON.parse(text('.codex/hooks.json')).hooks.UserPromptSubmit.length===1);
+  pass('recall and workflow consent is per host and survives only Save');
+  await nav('设置');
+  await page.locator('[data-provider=codex]').click();
+  assert.equal(await page.locator('#provider-key').isVisible(),false);
+  assert(await page.locator('#pc-semantic-review').isChecked());
+  await page.locator('#pc-cli-model').fill('mock-host-model');
+  await shot('41-native');
+  await shot('41b-native',390,844);
+  await page.setViewportSize({width:1160,height:760});
+  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/settings')&&r.request().method()==='POST'&&r.ok()),button('保存更改').click()]);
+  const saved=(await api('settings')).config.distill;
+  assert.equal(saved.provider,'codex');assert.equal(saved.cli_model,'mock-host-model');
+  assert(saved.semantic_review && saved.enabled && saved.base_url.includes('deepseek.com'));
+  await nav('提炼收件箱');
+  await page.getByText(/Codex CLI · mock-host-model/).first().waitFor();
+  const stale=await page.context().request.post(base+'/api/distill/preview',{data:{text:'本次仅测试。',expected_endpoint:'cli://codex',expected_model:'mock-host-model',expected_review:false}});
+  assert.equal(stale.status(),409);
+  const staleEndpoint=await page.context().request.post(base+'/api/sync',{data:{harnesses:['codex'],expected_endpoint:'cli://claude-code',expected_model:'mock-host-model',expected_review:true}});
+  assert.equal(staleEndpoint.status(),400);
+  await nav('设置');
+  await page.locator('[data-provider=claude-code]').click();
+  assert.equal(await page.locator('#pc-cli-model').inputValue(),'');
+  await page.locator('[data-provider=api]').click();
+  assert((await page.locator('input[placeholder="https://api.deepseek.com/v1"]').inputValue()).includes('deepseek'));
+  pass('native CLI settings and original API profile remain separate, consent shows provider');
+  await nav('经验与调用');
+  const lesson=page.locator('.pc-lesson').filter({hasText:'真机验收'});
+  await lesson.locator('summary').click();
+  await lesson.getByLabel('适用条件').fill('手游上线');
+  await lesson.getByLabel(/同义说法/).fill('手机实测，真机测试，手游上架');
+  await lesson.getByLabel('例外条件').fill('仅做预览');
+  await lesson.getByLabel('原因').fill('浏览器不能代替真机');
+  await button('保存匹配设置',lesson).click();
+  await lesson.getByText('适用 · 手游上线').waitFor();
+  const task=page.locator('#learning-task');
+  await task.fill('手机实测');await task.press('Enter');
+  await page.locator('.pc-matches').getByText('真机验收',{exact:true}).waitFor();
+  assert.equal((await api('learning')).lessons.find(r=>r.key==='methodology:release-phone').stats.shown,0);
+  await page.locator('.page-title').first().scrollIntoViewIfNeeded();
+  await shot('42-learning');
+  await shot('42b-learning',390,844);
+  await page.setViewportSize({width:1160,height:760});
+  await task.fill('出行偏好');await button('预览匹配').click();
+  await page.locator('.pc-preview .pc-empty').waitFor();
+  await task.fill('手机实测，仅做预览');await button('预览匹配').click();
+  await page.locator('.pc-preview .pc-empty').waitFor();
+  await button('不合适',lesson).click();await lesson.getByText('建议复查').waitFor();
+  await button('暂停使用',lesson).click();await button('恢复使用',lesson).waitFor();
+  assert.equal((await api('learning/preview',{binding:'codex',query:'手机实测'})).matches.length,0);
+  await button('恢复使用',lesson).click();await button('暂停使用',lesson).waitFor();
+  assert.equal((await api('learning/preview',{binding:'codex',query:'手机实测'})).matches.length,1);
+  await button('清空记录').click();await button('确认清空记录').click();
+  await lesson.getByText('建议复查').waitFor({state:'hidden'});
+  pass('interactive scope preview, aliases, exceptions, negative feedback, pause, restore and clear');
+}
+
 try {
-  for(const [name,run] of Object.entries({empty,experienced,model,demo,catalog,transfer})){
+  for(const [name,run] of Object.entries({empty,experienced,model,demo,catalog,transfer,learning})){
     if(!process.env.PCONTEXT_TEST_CASE || process.env.PCONTEXT_TEST_CASE===name)await trial(name,run);
   }
   assert(results.length>0,'No matching test case');

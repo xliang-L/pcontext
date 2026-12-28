@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 fn proposal(id: &str, text: &str) -> InboxCandidate {
     InboxCandidate {
+        guidance: Default::default(),
         id: id.into(),
         title: "数据库变更".into(),
         body: text.into(),

@@ -56,6 +56,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/overview", get(overview))
         .route("/demo/finish", post(finish_demo))
         .route("/settings", get(get_settings).post(save_settings))
+        .route("/learning", get(crate::learning::overview))
+        .route("/learning/preview", post(crate::learning::preview))
+        .route("/learning/feedback", post(crate::learning::feedback))
+        .route("/learning/tune", post(crate::learning::tune))
+        .route("/learning/propose", post(crate::learning::propose))
+        .route("/learning/clear", post(crate::learning::clear))
         .route("/settings/test-llm", post(test_llm_settings))
         .route("/backup", post(crate::migration::run))
         .route("/backup/send", post(crate::transfer::send))
@@ -559,13 +565,18 @@ async fn get_settings(
         .store
         .load_config()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let env_key_present = !cfg.distill.api_key_env.trim().is_empty()
+    let env_key_present = cfg.distill.provider == pcontext_core::ModelSource::Api
+        && !cfg.distill.api_key_env.trim().is_empty()
         && std::env::var(&cfg.distill.api_key_env)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
     Ok(Json(json!({
         "config": cfg,
         "env_key_present": env_key_present,
+        "installed_cli":{
+            "codex":pcontext_distill::native::cli_path(pcontext_core::ModelSource::Codex).is_some(),
+            "claude-code":pcontext_distill::native::cli_path(pcontext_core::ModelSource::ClaudeCode).is_some()
+        },
         "keychain_configured":cfg.distill.keychain_id.is_some(),
     })))
 }
@@ -602,7 +613,18 @@ async fn save_settings(
         d.model = d.model.trim().to_string();
         d.base_url = d.base_url.trim().trim_end_matches('/').to_string();
         d.api_key_env = d.api_key_env.trim().into();
-        if d.enabled || req.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
+        d.cli_model = d.cli_model.trim().into();
+        if d.provider != pcontext_core::ModelSource::Api {
+            if d.cli_model.starts_with('-')
+                || d.cli_model.len() > 160
+                || d.cli_model.chars().any(char::is_control)
+            {
+                return Err(api_err(StatusCode::BAD_REQUEST, "Invalid CLI model name"));
+            }
+            d.model = saved.model.clone();
+            d.base_url = saved.base_url.clone();
+            d.api_key_env = saved.api_key_env.clone();
+        } else if d.enabled || req.api_key.as_ref().is_some_and(|key| !key.is_empty()) {
             LlmDistillConfig::validate_url(&d.base_url)
                 .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
             if d.model.is_empty() {
@@ -657,6 +679,14 @@ async fn save_settings(
         .api_key
         .map(zeroize::Zeroizing::new)
         .filter(|s| !s.trim().is_empty());
+    if cfg.distill.provider != pcontext_core::ModelSource::Api
+        && (req.clear_key || replacement.is_some())
+    {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "CLI mode does not change API keys / CLI 模式不修改 API 密钥",
+        ));
+    }
     if req.clear_key && replacement.is_some() {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -749,13 +779,19 @@ async fn test_llm_settings(
     } else {
         None
     };
-    LlmDistillConfig::validate_url(&settings.base_url)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    if settings.model.trim().is_empty() {
+    if settings.provider == pcontext_core::ModelSource::Api {
+        LlmDistillConfig::validate_url(&settings.base_url)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    }
+    if settings.provider == pcontext_core::ModelSource::Api && settings.model.trim().is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "Model name required"));
     }
-    let llm_cfg = if let Some(api_key) = req.api_key.filter(|s| !s.trim().is_empty()) {
+    let llm_cfg = if settings.provider != pcontext_core::ModelSource::Api {
+        LlmDistillConfig::cli(settings.provider, &settings.cli_model)
+    } else if let Some(api_key) = req.api_key.filter(|s| !s.trim().is_empty()) {
         LlmDistillConfig {
+            provider: pcontext_core::ModelSource::Api,
+            semantic_review: false,
             api_key,
             base_url: settings.base_url,
             model: settings.model,
@@ -1190,6 +1226,8 @@ async fn reproject_all_harnesses(
 
 #[derive(Deserialize)]
 pub(crate) struct AttachReq {
+    recall: Option<bool>,
+    learn_workflows: Option<bool>,
     #[serde(default)]
     static_instructions: Option<bool>,
     scenes: Vec<String>,
@@ -1216,6 +1254,12 @@ pub(crate) fn build_merged_binding(
         .get_binding(id)
         .unwrap_or_else(|_| HarnessBinding::new(id.to_string(), req.scenes.clone(), req.vault));
     binding.scenes = req.scenes.clone();
+    if let Some(value) = req.recall {
+        binding.recall = value;
+    }
+    if let Some(value) = req.learn_workflows {
+        binding.learn_workflows = value;
+    }
     if let Some(enabled) = req.static_instructions {
         binding.projection.static_instructions = enabled;
     }
@@ -1473,6 +1517,8 @@ async fn delete_custom_adapter(
 
 #[derive(Deserialize, Default)]
 struct SyncReq {
+    #[serde(default)]
+    expected_review: bool,
     expected_endpoint: Option<String>,
     expected_model: Option<String>,
     #[serde(default)]
@@ -1504,7 +1550,7 @@ async fn trigger_sync(
         let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
         if !opts.offline_only || req.expected_endpoint.is_some() {
             let cfg = store.load_config()?.distill;
-            if req.expected_endpoint.as_deref() != Some(&cfg.base_url) || req.expected_model.as_deref() != Some(&cfg.model) || !cfg.enabled {
+            if req.expected_endpoint.as_deref() != Some(cfg.destination().0) || req.expected_model.as_deref() != Some(cfg.destination().1) || req.expected_review!=cfg.semantic_review || !cfg.enabled {
                 return Err(pcontext_distill::DistillError::Distill("模型设置已变更，请刷新后重试。 / Model settings changed. Reload and try again.".into()));
             }
             opts.llm_config = Some(LlmDistillConfig::from_hub_or_env(&cfg).ok_or_else(||pcontext_distill::DistillError::Distill(
@@ -1553,6 +1599,12 @@ async fn approve_inbox(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<pcontext_core::ReviewEdit>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if req.project_dir.is_some() && state.demo_end.is_some() {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Project paths unavailable in demo",
+        ));
+    }
     let outcome = state
         .store
         .review(&id, req)

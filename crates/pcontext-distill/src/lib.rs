@@ -2,7 +2,9 @@ pub mod cursor;
 pub mod error;
 pub mod extractor;
 pub mod harvest;
+pub mod native;
 pub mod pipeline;
+mod workflow;
 
 pub use error::{DistillError, Result};
 pub use extractor::{distill_text, test_llm_connection, Extraction, LlmDistillConfig, LLM_SERVICE};

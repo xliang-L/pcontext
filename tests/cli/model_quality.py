@@ -56,6 +56,7 @@ def main():
     p.add_argument("binary", type=Path)
     p.add_argument("--endpoint", required=True)
     p.add_argument("--model", required=True)
+    p.add_argument("--review", action="store_true", help="Also check independent review and task cues.")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
     url = urlparse(args.endpoint)
@@ -81,13 +82,15 @@ def main():
             turns = [dict(role="user", content=text) for text in messages]
             turns += [dict(role="assistant", content="这个助手一贯建议加班。")]
             (folders / "example.jsonl").write_text("\n".join(map(json.dumps,turns)))
-            proc=cli("sync", "--from", "codex", "--dry-run", "--offline")
+            proc=cli("sync", "--from", "codex", "--dry-run", "--offline", "--review", str(args.review).lower())
             if not proc.stdout: raise RuntimeError(proc.stderr[:360])
             report=json.loads(proc.stdout)
             actual=[]
             for row in report["candidates"]:
                 assert any(row["source_quote"] in text for text in messages)
                 assert row["source_model"] == args.model
+                if args.review:
+                    assert row["guidance"]["reviewed"]
                 actual.append(("skill" if row.get("skill_name") else row["kind"])+":"+",".join(row["scenes"]))
             ok = proc.returncode == 0 and sorted(expected)==sorted(actual)
             results.append(dict(case=name, messages=messages, expected=expected, actual=actual, matches=ok, report=report))

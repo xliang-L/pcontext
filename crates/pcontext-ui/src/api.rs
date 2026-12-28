@@ -52,6 +52,10 @@ fn default_ttl() -> u64 {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BindingDto {
+    #[serde(default)]
+    pub recall: bool,
+    #[serde(default)]
+    pub learn_workflows: bool,
     pub harness: String,
     pub scenes: Vec<String>,
     #[serde(default = "default_write_policy")]
@@ -121,6 +125,8 @@ pub struct PendingApprovalDto {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboxCandidateDto {
+    #[serde(default)]
+    pub guidance: GuidanceDto,
     pub id: String,
     pub kind: String,
     pub title: String,
@@ -252,6 +258,12 @@ pub struct CompiledPreviewDto {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DistillSettingsDto {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub cli_model: String,
+    #[serde(default)]
+    pub semantic_review: bool,
     pub enabled: bool,
     pub base_url: String,
     pub model: String,
@@ -355,6 +367,10 @@ pub struct RouteCheckResultDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SyncReportDto {
     #[serde(default)]
+    pub filtered: usize,
+    #[serde(default)]
+    pub workflows_processed: usize,
+    #[serde(default)]
     pub sessions_scanned: usize,
     #[serde(default)]
     pub duplicates_skipped: usize,
@@ -374,3 +390,65 @@ pub struct SyncReportDto {
 
 #[derive(Debug, Serialize)]
 pub struct EmptyJson {}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct GuidanceDto {
+    pub project: Option<ProjectDto>,
+    pub trigger: String,
+    pub except: String,
+    pub rationale: String,
+    pub cues: Vec<String>,
+    pub reviewed: bool,
+    pub replaces: String,
+    pub origin: String,
+    pub paused: bool,
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProjectDto {
+    pub id: String,
+    pub name: String,
+}
+impl ProjectDto {
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {}",
+            self.name,
+            self.id.chars().take(6).collect::<String>()
+        )
+    }
+}
+impl DistillSettingsDto {
+    pub fn cli(&self) -> bool {
+        matches!(self.provider.as_str(), "codex" | "claude-code")
+    }
+    pub fn endpoint(&self) -> &str {
+        match self.provider.as_str() {
+            "codex" => "cli://codex",
+            "claude-code" => "cli://claude-code",
+            _ => &self.base_url,
+        }
+    }
+    pub fn active_model(&self) -> &str {
+        if self.cli() {
+            &self.cli_model
+        } else {
+            &self.model
+        }
+    }
+    pub fn display(&self) -> String {
+        if !self.cli() {
+            return format!("{} · {}", self.model, self.base_url);
+        }
+        let name = if self.provider == "codex" {
+            "Codex CLI"
+        } else {
+            "Claude Code CLI"
+        };
+        if self.cli_model.is_empty() {
+            name.to_string()
+        } else {
+            format!("{} · {}", name, self.cli_model)
+        }
+    }
+}

@@ -54,7 +54,17 @@ Here is what a local Qwen3 4B model returned for this passage. It kept the conne
 - **Queue for review** saves the selected release rule and its quote as local plaintext. Check the evidence, edit or dismiss the suggestion, then sync approved changes.
 - Add passwords and private images directly in **Personal vault**. Keep them out of model prompts.
 
-Model calls and background scans are off by default. To generate suggestions, configure a local model or a compatible API. A remote provider receives selected user messages and scene descriptions. Local filtering can miss private details. [Try a single passage first](docs/GUIDE.md#distill-with-a-model).
+Choose a signed-in **Codex CLI or Claude Code**, a local model, or a compatible API. Model calls and scheduled scans start disabled. A signed-in CLI may send selected material to its provider and use your quota. [Try one passage first](docs/GUIDE.md#distill-with-a-model).
+
+## When a similar task comes up
+
+Open **Experience** and preview “Check the production release.” See which notes fit the selected tool and project, why they matched, and what the assistant would receive. This preview runs locally without a model.
+
+- **Keep a rule in its repository.** Select the project during review. A separate repository with the same folder name stays separate.
+- **Recall when needed.** Codex and Claude Code can check for relevant notes before a prompt or tool call. They receive up to three at a time, with repeats suppressed in the session.
+- **Refine the results.** Rate a suggestion, adjust its trigger and exceptions, or pause it. When two projects approve the same practice, you can propose sharing it for separate review.
+
+[Try task-aware recall and workflow learning](docs/GUIDE.md#task-aware-recall)
 
 ## Tools and permissions
 

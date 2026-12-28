@@ -4,6 +4,7 @@ pub mod discovery;
 mod dsh;
 mod editor_clients;
 pub mod error;
+mod hooks;
 mod json_config;
 mod mcp_config;
 pub mod projects;

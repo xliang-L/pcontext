@@ -631,6 +631,7 @@ pub fn absorb_agent_file(
 
     for (title, body) in sections {
         let mut cand = InboxCandidate {
+            guidance: Default::default(),
             id: pcontext_core::review::candidate_id("abs", &title),
             kind: ContextKind::Methodology,
             title,

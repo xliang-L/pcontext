@@ -17,6 +17,13 @@ fn main() -> AppResult<()> {
     // The .app is its own absolute-path MCP executable, independent of a GUI client's PATH.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [home, path, cmd, flag, binding] = args.as_slice() {
+        if home == "--home" && cmd == "hook" && flag == "--binding" {
+            pcontext_core::hooks::run(
+                &PContextStore::new(path.into()),
+                binding.to_str().unwrap_or_default(),
+            );
+            return Ok(());
+        }
         if home == "--home" && cmd == "mcp" && flag == "--binding" {
             let store = PContextStore::new(path.into());
             let mut mcp =

@@ -2,7 +2,14 @@ pub mod compiler;
 pub mod endpoint;
 pub mod error;
 pub mod files;
+pub mod guidance;
+pub mod hooks;
 pub mod index;
+pub mod learning;
+pub mod recall;
+mod recall_terms;
+pub use guidance::{Guidance, ProjectScope};
+pub use model::ModelSource;
 pub mod markdown;
 pub mod model;
 pub mod review;
@@ -295,6 +302,7 @@ mod tests {
 
         store
             .add_inbox_candidate(&InboxCandidate {
+                guidance: Default::default(),
                 id: "prefer-surgical-diffs".into(),
                 kind: ContextKind::Methodology,
                 title: "Keep diffs surgical".into(),

@@ -70,6 +70,21 @@ def exercise(exe, home):
         assert get('overview')['counts']['out_of_sync'] == 4
         run('reapply')
         assert get('overview')['counts']['out_of_sync'] == 0
+        if 'recall' in run('--help'):
+            # A cold process for each event, including scope checks and parsing
+            # the library. Inspect the delivered context, not just elapsed time.
+            run('attach', 'codex', '--scenes', 'coding', '--recall', 'true')
+            events = []
+            for i in range(12):
+                start = time.perf_counter()
+                payload = json.dumps({'session_id': str(i), 'hook_event_name': 'UserPromptSubmit',
+                                      'cwd': str(home), 'prompt': '核对配额'})
+                response = subprocess.run([exe, 'hook', '--binding', 'codex'], input=payload, env=env,
+                                          cwd=home, timeout=5, text=True, capture_output=True, check=True)
+                events.append(round((time.perf_counter() - start) * 1000, 1))
+                text = json.loads(response.stdout)['hookSpecificOutput']['additionalContext']
+                assert '核对配额' in text and '私人购物车' not in text
+            times['cold_hook'] = events
         return times
     finally:
         proc.terminate()

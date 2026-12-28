@@ -58,8 +58,35 @@ pub fn slugify(input: &str) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelSource {
+    #[default]
+    Api,
+    Codex,
+    ClaudeCode,
+}
+
+impl ModelSource {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillSettings {
+    #[serde(default)]
+    pub provider: ModelSource,
+    /// Keep the API endpoint / key and the CLI model choice independent.
+    #[serde(default)]
+    pub cli_model: String,
+    /// Existing API profiles must not start incurring extra calls on upgrade.
+    #[serde(default)]
+    pub semantic_review: bool,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_distill_base_url")]
@@ -87,10 +114,23 @@ fn default_distill_api_key_env() -> String {
     "DEEPSEEK_API_KEY".to_string()
 }
 
+impl DistillSettings {
+    pub fn destination(&self) -> (&str, &str) {
+        match self.provider {
+            ModelSource::Api => (&self.base_url, &self.model),
+            ModelSource::Codex => ("cli://codex", &self.cli_model),
+            ModelSource::ClaudeCode => ("cli://claude-code", &self.cli_model),
+        }
+    }
+}
+
 impl Default for DistillSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: ModelSource::Api,
+            cli_model: String::new(),
+            semantic_review: false,
             base_url: default_distill_base_url(),
             model: default_distill_model(),
             api_key_env: default_distill_api_key_env(),
@@ -251,6 +291,8 @@ pub struct ItemSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextItem {
+    #[serde(default, skip_serializing_if = "crate::Guidance::is_empty")]
+    pub guidance: crate::Guidance,
     pub id: String,
     pub kind: ContextKind,
     pub title: String,
@@ -275,6 +317,8 @@ fn default_confidence() -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillMeta {
+    #[serde(default, skip_serializing_if = "crate::Guidance::is_empty")]
+    pub guidance: crate::Guidance,
     pub name: String,
     pub description: String,
     pub scenes: Vec<String>,
@@ -356,6 +400,16 @@ impl Default for HarvestConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarnessBinding {
+    /// Event hooks are opt-in per host. Learning can never be enabled by an upgrade.
+    #[serde(default)]
+    pub recall: bool,
+    #[serde(default)]
+    pub learn_workflows: bool,
+    #[serde(default)]
+    pub hooks_created: bool,
+    /// Preserve pre-existing empty JSON containers when the last handler is removed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_empty: Vec<String>,
     pub harness: String,
     #[serde(default = "default_profile")]
     pub profile: String,
@@ -396,6 +450,10 @@ impl HarnessBinding {
             VaultAccess::MetadataOnly | VaultAccess::AskEachTime => scenes.clone(),
         };
         Self {
+            recall: false,
+            learn_workflows: false,
+            hooks_created: false,
+            hooks_empty: Vec::new(),
             harness: harness.into(),
             profile: default_profile(),
             enabled: true,
@@ -427,6 +485,8 @@ pub enum CandidateStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboxCandidate {
+    #[serde(default, skip_serializing_if = "crate::Guidance::is_empty")]
+    pub guidance: crate::Guidance,
     pub id: String,
     pub kind: ContextKind,
     pub title: String,

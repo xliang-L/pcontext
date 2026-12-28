@@ -15,12 +15,15 @@ pub(crate) struct Preview {
     created: Instant,
     suggestions: Vec<InboxCandidate>,
     rejected: usize,
+    filtered: usize,
 }
 
 #[derive(Deserialize)]
 pub struct Passage {
     text: String,
     expected_model: String,
+    #[serde(default)]
+    expected_review: bool,
     expected_endpoint: String,
 }
 
@@ -34,8 +37,12 @@ pub async fn preview(State(state): State<AppState>, Json(input): Json<Passage>) 
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
             .distill;
         if !cfg.enabled
-            || cfg.model != input.expected_model
-            || cfg.base_url != input.expected_endpoint
+            || cfg.destination()
+                != (
+                    input.expected_endpoint.as_str(),
+                    input.expected_model.as_str(),
+                )
+            || cfg.semantic_review != input.expected_review
         {
             return Err(api_err(
                 StatusCode::CONFLICT,
@@ -57,8 +64,7 @@ pub async fn preview(State(state): State<AppState>, Json(input): Json<Passage>) 
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     let id = uuid::Uuid::new_v4().to_string();
-    let response =
-        json!({"preview_id":id,"candidates":result.candidates,"rejected":result.rejected});
+    let response = json!({"preview_id":id,"candidates":result.candidates,"rejected":result.rejected,"filtered":result.filtered});
     // A new preview supersedes the old one. Drop even an abandoned preview from
     // memory; a timer for an old preview must never discard a newer response.
     let created = Instant::now();
@@ -67,6 +73,7 @@ pub async fn preview(State(state): State<AppState>, Json(input): Json<Passage>) 
         created,
         suggestions: result.candidates,
         rejected: result.rejected,
+        filtered: result.filtered,
     });
     let weak = std::sync::Arc::downgrade(&state.distill_preview);
     tokio::spawn(async move {
@@ -135,7 +142,7 @@ pub async fn save_private(State(state): State<AppState>, Json(input): Json<Priva
     preview.suggestions.remove(input.index);
     // Rotate so stale queue/save requests cannot act on a shifted list.
     preview.id = uuid::Uuid::new_v4().to_string();
-    let response = json!({"preview_id":preview.id, "candidates":preview.suggestions, "rejected":preview.rejected, "label":label});
+    let response = json!({"preview_id":preview.id, "candidates":preview.suggestions, "rejected":preview.rejected, "filtered":preview.filtered, "label":label});
     if preview.suggestions.is_empty() {
         *slot = None;
     }

@@ -74,14 +74,25 @@ fn seed(home: &Path) -> Result<AppState> {
             "优先考虑直达列车，行程之间至少预留四十分钟。",
         ),
     ] {
-        store.create_context_item(&new_context_item(
+        let mut example = new_context_item(
             id.into(),
             kind,
             title.into(),
             vec![scene.into()],
             Priority::High,
             body.into(),
-        ))?;
+        );
+        if id == "release-check" {
+            example.guidance.trigger = "准备发布服务".into();
+            example.guidance.cues = vec![
+                "准备上线".into(),
+                "上线前".into(),
+                "部署到生产".into(),
+                "production release".into(),
+            ];
+            example.guidance.except = "仅做本地演示".into();
+        }
+        store.create_context_item(&example)?;
     }
     store.create_skill(
         "release-review",
@@ -114,6 +125,7 @@ fn seed(home: &Path) -> Result<AppState> {
         ),
     ] {
         store.add_inbox_candidate(&InboxCandidate {
+            guidance: Default::default(),
             id: id.into(),
             kind,
             title: title.into(),

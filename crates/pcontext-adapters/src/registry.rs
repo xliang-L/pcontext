@@ -144,6 +144,9 @@ impl AdapterRegistry {
     /// Align the compiled footer and persisted permissions with the host's actual capabilities.
     pub fn constrain_binding(&self, binding: &mut HarnessBinding) -> Result<()> {
         let spec = self.get(&binding.harness)?;
+        if !binding.recall {
+            binding.learn_workflows = false;
+        }
         binding.projection.static_instructions &= spec.instructions.is_some();
         binding.projection.skills &= spec.skills.is_some();
         binding.projection.mcp &= spec.mcp.is_some();
@@ -306,6 +309,16 @@ impl AdapterRegistry {
         // A preview must surface the same conflicts and parse errors as a real attach.
         let changes = self.changes(store, spec, Some((binding, compiled)))?;
         let mut actions = Vec::new();
+        for change in changes
+            .iter()
+            .filter(|c| c.bucket.starts_with("event-hooks-"))
+        {
+            actions.push(PlannedAction::UpdateHooks {
+                path: change.path.clone(),
+                recall: binding.recall,
+                learn_workflows: binding.learn_workflows,
+            });
+        }
 
         if binding.projection.static_instructions {
             if let Some(ref instr) = spec.instructions {
@@ -392,6 +405,48 @@ impl AdapterRegistry {
         projection: Option<(&HarnessBinding, &CompiledContext)>,
     ) -> Result<Vec<FileChange>> {
         let mut changes = Vec::new();
+        let incoming = projection.map(|(b, _)| b);
+        let previous = match store.get_binding(&spec.id) {
+            Ok(b) => Some(b),
+            Err(pcontext_core::CoreError::BindingNotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if incoming.is_some_and(|b| {
+            b.learn_workflows
+                && (!b.recall
+                    || b.write_policy != pcontext_core::WritePolicy::Propose
+                    || !b.harvest.enabled
+                    || !pcontext_core::hooks::resolve_coding(store, b))
+        }) {
+            return Err(AdapterError::InvalidConfig(spec.id.clone(),"Workflow learning needs a coding scene, recall and proposal permission / 流程学习需要开发场景、动态调用和建议权限".into()));
+        }
+        if previous.as_ref().is_some_and(|b| b.recall) || incoming.is_some_and(|b| b.recall) {
+            let path = crate::hooks::path(&self.home_dir, &spec.id).ok_or_else(|| {
+                AdapterError::InvalidConfig(
+                    spec.id.clone(),
+                    "Dynamic recall supports Codex and Claude Code / 仅支持 Codex 和 Claude Code"
+                        .into(),
+                )
+            })?;
+            let before = read_optional(&path)?;
+            let after = crate::hooks::render(
+                before.as_deref(),
+                store,
+                &self.pcontext_bin,
+                &spec.id,
+                previous.as_ref(),
+                incoming,
+            )?;
+            if before != after {
+                changes.push(FileChange {
+                    path,
+                    before,
+                    after,
+                    bucket: format!("event-hooks-{}", spec.id),
+                    instructions: false,
+                });
+            }
+        }
         // A client may already use a symlinked or shared rules file. A new
         // MCP-only attachment must not touch it, even when detaching later.
         let manage_rules = projection.is_some_and(|(b, _)| b.projection.static_instructions)
@@ -473,6 +528,12 @@ impl AdapterRegistry {
                 ));
             }
             if after != before {
+                if changes.iter().any(|c| c.path == path) {
+                    return Err(AdapterError::InvalidConfig(
+                        spec.id.clone(),
+                        "Overlapping settings paths".into(),
+                    ));
+                }
                 changes.push(FileChange {
                     bucket: backup_bucket_key(&path),
                     path,
@@ -498,7 +559,9 @@ impl AdapterRegistry {
             }) {
                 // Another PContext home may also own the site's instruction fence.
                 if projection.is_none() {
-                    return Ok(vec![]);
+                    // Hook ownership is independent of MCP and includes our exact home.
+                    changes.retain(|c| c.bucket.starts_with("event-hooks-"));
+                    return Ok(changes);
                 }
                 if !enabled {
                     return Ok(changes);
@@ -675,7 +738,21 @@ impl AdapterRegistry {
     ) -> Result<AttachReport> {
         let _guard = store.lock("projection")?;
         let _skills = store.lock("skills")?;
+        let prior = store.get_binding(&binding.harness).ok();
         let mut next = binding.clone();
+        next.hooks_created = binding.recall
+            && (prior.as_ref().is_some_and(|b| b.hooks_created)
+                || crate::hooks::path(&self.home_dir, &binding.harness)
+                    .is_some_and(|p| !p.exists()));
+        next.hooks_empty = if !binding.recall {
+            Vec::new()
+        } else if let Some(old) = prior.as_ref().filter(|b| b.recall) {
+            old.hooks_empty.clone()
+        } else if let Some(path) = crate::hooks::path(&self.home_dir, &binding.harness) {
+            crate::hooks::empty_containers(read_optional(&path)?.as_deref())
+        } else {
+            Vec::new()
+        };
         let mcp_enabled = binding.projection.mcp && self.get(&binding.harness)?.mcp.is_some();
         let report = self.apply(store, binding, compiled, |outcome| {
             next.last_projected_fingerprint = outcome
@@ -683,7 +760,8 @@ impl AdapterRegistry {
                 .is_empty()
                 .then(|| compiled.content_fingerprint.clone());
             next.last_projected_at = Some(chrono::Utc::now());
-            next.last_projected_command = mcp_enabled.then(|| self.pcontext_bin.clone());
+            next.last_projected_command =
+                (mcp_enabled || binding.recall).then(|| self.pcontext_bin.clone());
             next.last_projected_mcp_path = self
                 .get(&binding.harness)?
                 .mcp
@@ -694,6 +772,9 @@ impl AdapterRegistry {
                         && !crate::builtins::mcp_candidates(&binding.harness).is_empty()
                 })
                 .map(|m| m.path.clone());
+            if !next.learn_workflows && prior.as_ref().is_some_and(|b| b.learn_workflows) {
+                pcontext_core::learning::Journal::open(store)?.discard_workflows(&next.harness)?;
+            }
             store.save_binding(&next)?;
             Ok(())
         })?;
@@ -777,6 +858,13 @@ impl AdapterRegistry {
         let (backups_created, skills_removed) = apply_changes(store, &changes, || {
             let changes =
                 sync_skill_links(skills_dir.as_deref(), &[], &store.skills_dir(), |_| {
+                    if store
+                        .get_binding(harness_id)
+                        .is_ok_and(|b| b.learn_workflows)
+                    {
+                        pcontext_core::learning::Journal::open(store)?
+                            .discard_workflows(harness_id)?;
+                    }
                     if forget {
                         store.delete_binding(harness_id)?;
                     }
@@ -797,7 +885,9 @@ impl AdapterRegistry {
             backups_created,
             instructions_cleaned: changes.iter().any(|c| c.instructions),
             skills_removed,
-            mcp_removed: changes.iter().any(|c| !c.instructions),
+            mcp_removed: changes
+                .iter()
+                .any(|c| !c.instructions && !c.bucket.starts_with("event-hooks-")),
         })
     }
 }

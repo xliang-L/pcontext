@@ -2950,6 +2950,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.27",
  "toml 0.8.23",
@@ -3004,6 +3005,7 @@ version = "0.6.0-rc.1"
 dependencies = [
  "chrono",
  "glob",
+ "libc",
  "pcontext-adapters",
  "pcontext-core",
  "pcontext-vault",
@@ -3011,6 +3013,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.27",
  "zeroize",
  "zstd",

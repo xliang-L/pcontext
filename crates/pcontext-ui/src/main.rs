@@ -6,6 +6,7 @@ mod api;
 mod assets_view;
 mod i18n;
 mod icons;
+mod learning_view;
 mod sync_panel;
 mod ux;
 mod vault_view;
@@ -30,6 +31,7 @@ use web_sys::{EventSource, MessageEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
+    Learning,
     Inbox,
     Assets,
     AgentFiles,
@@ -40,6 +42,8 @@ enum Tab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HarnessDraft {
+    recall: bool,
+    learn_workflows: bool,
     static_instructions: bool,
     scenes: Vec<String>,
     vault_policy: String,
@@ -52,6 +56,8 @@ struct HarnessDraft {
 impl From<&BindingDto> for HarnessDraft {
     fn from(b: &BindingDto) -> Self {
         Self {
+            recall: b.recall,
+            learn_workflows: b.learn_workflows,
             static_instructions: b.projection.static_instructions,
             scenes: b.scenes.clone(),
             vault_policy: b.vault.policy.clone(),
@@ -70,7 +76,7 @@ impl HarnessDraft {
             .iter()
             .filter(|s| self.scenes.contains(s))
             .collect();
-        json!({"static_instructions":self.static_instructions,"scenes":self.scenes,"vault":self.vault_policy,"max_tokens":self.max_tokens,
+        json!({"recall":self.recall,"learn_workflows":self.learn_workflows,"static_instructions":self.static_instructions,"scenes":self.scenes,"vault":self.vault_policy,"max_tokens":self.max_tokens,
           "write_policy":self.write_policy,"ephemeral_ttl_seconds":self.ephemeral_ttl_seconds,"allowed_scenes":allowed})
     }
 }
@@ -78,6 +84,8 @@ impl HarnessDraft {
 impl Default for HarnessDraft {
     fn default() -> Self {
         Self {
+            recall: false,
+            learn_workflows: false,
             static_instructions: true,
             scenes: vec!["core".into(), "coding".into()],
             vault_policy: "deny".into(),
@@ -91,12 +99,24 @@ impl Default for HarnessDraft {
 
 #[derive(Debug, Clone)]
 struct InboxEditDraft {
+    trigger: String,
+    rationale: String,
+    except: String,
+    share_across_projects: bool,
+    project_dir: String,
     title: String,
     body: String,
     scenes_csv: String,
     kind: String,
     priority: String,
     skill_slug: String,
+}
+
+impl InboxEditDraft {
+    fn assigned_project(&self) -> Option<&str> {
+        let dir = self.project_dir.trim();
+        (!self.share_across_projects && !dir.is_empty()).then_some(dir)
+    }
 }
 
 fn harness_avatar_meta(id: &str) -> (&'static str, &'static str) {
@@ -247,6 +267,7 @@ fn App() -> impl IntoView {
     let (ad_harvest, set_ad_harvest) = signal(String::new());
 
     // Settings state
+    let native_status = RwSignal::new((false, false));
     let (distill_cfg, set_distill_cfg) = signal(DistillSettingsDto::default());
     let (keychain_ready, set_keychain_ready) = signal(false);
     let (new_key, set_new_key) = signal(String::new());
@@ -569,6 +590,10 @@ fn App() -> impl IntoView {
                     if let Ok(ds) =
                         serde_json::from_value::<DistillSettingsDto>(v["config"]["distill"].clone())
                     {
+                        native_status.set((
+                            v["installed_cli"]["codex"] == true,
+                            v["installed_cli"]["claude-code"] == true,
+                        ));
                         set_distill_cfg.set(ds);
                     }
                     if let Some(m) = v["config"]["vault_auto_lock_minutes"].as_u64() {
@@ -588,7 +613,7 @@ fn App() -> impl IntoView {
         fetch_approvals();
         fetch_scenes();
         match active_tab.get_untracked() {
-            Tab::Overview => {}
+            Tab::Overview | Tab::Learning => {}
             Tab::Inbox => {
                 fetch_inbox();
                 fetch_settings();
@@ -684,7 +709,7 @@ fn App() -> impl IntoView {
             return;
         }
         match tab {
-            Tab::Overview => fetch_overview(),
+            Tab::Overview | Tab::Learning => fetch_overview(),
             Tab::Inbox => {
                 fetch_inbox();
                 fetch_settings();
@@ -1060,6 +1085,10 @@ fn App() -> impl IntoView {
                             <span class="pill">{move || counts.get().memories + counts.get().methodologies + counts.get().skills}</span>
                         </button>
 
+                        <button class=move||if active_tab.get()==Tab::Learning{"nav-btn active"}else{"nav-btn"}
+                            on:click=move |_|set_active_tab.set(Tab::Learning)>
+                            <span class="nav-btn-left">{icon_sparkles()}<span>{move||t("经验与调用","Experience")}</span></span>
+                        </button>
                         <div class="nav-section">{move || t("安全与系统", "Security")}</div>
 
                         <button
@@ -1895,6 +1924,8 @@ fn App() -> impl IntoView {
                                             let is_hint = c.is_vault_hint || c.proposed_by.starts_with("scrubber:");
                                             let cid = c.id.clone();
                                             let init_draft = InboxEditDraft {
+                                                trigger:c.guidance.trigger.clone(),rationale:c.guidance.rationale.clone(),except:c.guidance.except.clone(),
+                                                share_across_projects:false,project_dir:String::new(),
                                                 title: c.title.clone(),
                                                 body: c.body.clone(),
                                                 scenes_csv: c.scenes.join(","),
@@ -1917,6 +1948,9 @@ fn App() -> impl IntoView {
                                             let d_replace=init_draft.clone();
                                             let cid_dis = cid.clone();
                                             let cid_hint = cid.clone(); let body_hint = c.body.clone();
+                                            let is_project=c.guidance.project.is_some();
+                                            let is_flow=c.guidance.origin=="workflow";
+                                            let is_shared=c.guidance.origin=="cross-project";
 
                                             view! {
                                                 <div class=if is_hint { "list-row vault-hint-row" } else { "list-row" } style="flex-direction:column; gap:10px;">
@@ -1955,8 +1989,17 @@ fn App() -> impl IntoView {
                                                                 <div class="subtle mono" style="margin-top:5px;">
                                                                     {format!("{} · {}{}", c.scenes.join(", "), if c.proposed_by=="distill:preview" {t("试提炼","Passage")} else {c.proposed_by.trim_start_matches("distill:")}, c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
                                                                 </div>
+                                                                <div class="pc-evidence">
+                                                                    {c.guidance.project.as_ref().map(|project|view!{<span class="pill accent">{t("仅项目","Project only")} " · " {project.label()}</span>})}
+                                                                    {c.guidance.reviewed.then(||view!{<span class="pill ok">{t("模型已复核","Model reviewed")}</span>})}
+                                                                    {is_flow.then(||view!{<span class="pill warn">{t("根据操作推断","From activity")}</span>})}
+                                                                    {is_shared.then(||view!{<span class="pill warn">{t("跨项目共享建议","Proposed across projects")}</span>})}
+                                                                </div>
+                                                                {(!c.guidance.trigger.is_empty()).then(||view!{<div class="muted">{t("适用于","Use when")} " · " {c.guidance.trigger.clone()}</div>})}
+                                                                {(!c.guidance.except.is_empty()).then(||view!{<div class="muted">{t("例外","Except")} " · " {c.guidance.except.clone()}</div>})}
+                                                                {(!c.guidance.rationale.is_empty()).then(||view!{<div class="muted">{t("依据","Reason")} " · " {c.guidance.rationale.clone()}</div>})}
                                                                 <div>{c.source_quote.clone().map(|quote|view!{
-                                                                    <details class="source-quote"><summary>{t("核对原话","View evidence")}</summary><blockquote>{quote}</blockquote></details>
+                                                                    <details class="source-quote"><summary>{if is_flow{t("核对操作记录","Review steps")}else{t("核对原话","View evidence")}}</summary><blockquote>{quote}</blockquote></details>
                                                                 })}
                                                                 </div>
                                                             </div>
@@ -1987,7 +2030,7 @@ fn App() -> impl IntoView {
                                                                                 let msg = if ed.skill_slug.is_empty(){t("已批准入库","Approved")}else{t("已保存为 Skill","Saved as Skill")}.to_string();
                                                                                 spawn_local(async move {
                                                                                     if let Err(e)=crate::ux::read_response(Request::post(&format!("/api/inbox/{id}/approve"))
-                                                                                        .json(&json!({"title": ed.title, "body": ed.body, "scenes": scs, "kind": ed.kind, "priority": ed.priority,"promote_as_skill":ed.skill_slug}))
+                                                                                        .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": scs, "kind": ed.kind, "priority": ed.priority,"promote_as_skill":ed.skill_slug}))
                                                                                         .unwrap()
                                                                                         .send()
                                                                                         .await).await{set_toast.set(Some(e));return;}
@@ -2010,12 +2053,12 @@ fn App() -> impl IntoView {
                                                                             <button class="btn ghost xs" on:click=move |_| {
                                                                                 let ed = get_ed(&cs, &ds);
                                                                                 let scs: Vec<String> = ed.scenes_csv.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                                                                                let slug = if ed.skill_slug.trim().is_empty() { ed.title.clone() } else { ed.skill_slug };
+                                                                                let slug = if ed.skill_slug.trim().is_empty() { ed.title.clone() } else { ed.skill_slug.clone() };
                                                                                 let id = cs.clone();
                                                                                 let msg = t("已沉淀为 Skill", "Saved as Skill").to_string();
                                                                                 spawn_local(async move {
                                                                                     if let Err(e)=crate::ux::read_response(Request::post(&format!("/api/inbox/{id}/approve"))
-                                                                                        .json(&json!({"title": ed.title, "body": ed.body, "scenes": scs, "promote_as_skill": slug}))
+                                                                                        .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": scs, "promote_as_skill": slug}))
                                                                                         .unwrap()
                                                                                         .send()
                                                                                         .await).await{set_toast.set(Some(e));return;}
@@ -2049,8 +2092,8 @@ fn App() -> impl IntoView {
                                                         let review=move|action:&str|{
                                                             let edit=get_ed(&target,&draft);
                                                             let scenes=edit.scenes_csv.split(',').map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>();
-                                                            let data=json!({"target_id":old_id,"expected_updated_at":when,"action":action,
-                                                                "title":edit.title,"kind":edit.kind,"priority":edit.priority,"body":edit.body,"scenes":scenes});
+                                                            let data=json!({"target_id":old_id,"expected_updated_at":when,"action":action,"project_dir":edit.assigned_project(),"share_across_projects":edit.share_across_projects,
+                                                                "trigger":edit.trigger,"except":edit.except,"rationale":edit.rationale,"title":edit.title,"kind":edit.kind,"priority":edit.priority,"body":edit.body,"scenes":scenes});
                                                             let id=target.clone();
                                                             let ok=t("已更新，旧版已保留","Updated. Previous version retained.").to_string();
                                                             spawn_local(async move{
@@ -2086,6 +2129,9 @@ fn App() -> impl IntoView {
                                                             let id_t2 = id_t.clone(); let fb_t2 = fb_t.clone();
                                                             let id_s2 = id_s.clone(); let fb_s2 = fb_s.clone();
                                                             let id_b2 = id_b.clone(); let fb_b2 = fb_b.clone();
+                                                            let edit_key=StoredValue::new(cid.clone());
+                                                            let fallback=StoredValue::new(init_draft.clone());
+                                                            let draft=move || get_ed(&edit_key.get_value(),&fallback.get_value());
                                                             let selected_kind=Signal::derive(move||get_ed(&id_k,&fb_k).kind);
                                                             let selected_priority=Signal::derive(move||get_ed(&id_p,&fb_p).priority);
                                                             view! {
@@ -2140,6 +2186,27 @@ fn App() -> impl IntoView {
                                                                             set_inbox_edits.update(|m| { m.entry(id_b2.clone()).or_insert_with(|| fb_b2.clone()).body = v; });
                                                                         }
                                                                     ></textarea>
+                                                                    <div class="form-grid pc-edit-meta">
+                                                                    <label class="field-group">{move||t("适用条件","Use when")}
+                                                                     <input type="text" prop:value=move||draft().trigger on:input=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).trigger=event_target_value(&ev))/>
+                                                                     </label>
+                                                                    <label class="field-group">{move||t("例外条件","Exceptions")}
+                                                                     <input type="text" prop:value=move||draft().except on:input=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).except=event_target_value(&ev))/>
+                                                                     </label>
+                                                                    <label class="field-group">{move||t("原因","Rationale")}
+                                                                     <input type="text" prop:value=move||draft().rationale on:input=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).rationale=event_target_value(&ev))/>
+                                                                     </label>
+                                                                    </div>
+                                                                    <Show when=move||!demo.get()>
+                                                                        <label class="field-group">{move||t("指定项目目录 · 留空保留现状","Project path · blank keeps current scope")}
+                                                                            <input type="text" placeholder="/path/to/project" prop:value=move||draft().project_dir disabled=move||draft().share_across_projects
+                                                                                on:input=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).project_dir=event_target_value(&ev))/>
+                                                                        </label>
+                                                                    </Show>
+                                                                    {is_project.then(||view!{<label class="row-start">
+                                                                        <input type="checkbox" prop:checked=move||draft().share_across_projects on:change=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).share_across_projects=event_target_checked(&ev))/>
+                                                                        {move||t("解除项目限制，批准后对所选场景的所有项目生效","On approval, share this across every project in the selected scenes")}
+                                                                    </label>})}
                                                                 </div>
                                                             }
                                                         }
@@ -2152,6 +2219,12 @@ fn App() -> impl IntoView {
                             </Show>
 
                             // =================================================
+                            <Show when=move||active_tab.get()==Tab::Learning>
+                                <learning_view::LearningView lang=lang demo=demo
+                                    changed=Callback::new(move |_|fetch_overview())
+                                    on_tools=Callback::new(move |_|set_active_tab.set(Tab::Overview))
+                                    on_inbox=Callback::new(move |_|set_active_tab.set(Tab::Inbox))/>
+                            </Show>
                             // TAB 3: CONTEXT & SKILLS ASSETS
                             // =================================================
                             <Show when=move || active_tab.get() == Tab::Assets>
@@ -2237,9 +2310,9 @@ fn App() -> impl IntoView {
                                     <div class="row" style="margin-bottom:14px;">
                                         <div>
                                             <h3 style="margin:0;">{move || t("AI 提炼模型", "LLM Distiller Provider")}</h3>
-                                            <div class="subtle">{move || t("关闭时只在本机处理。启用后，经过本地过滤的会话片段将发送到所选地址。", "When enabled, filtered conversation excerpts are sent to the selected endpoint.")}</div>
+                                            <div class="subtle">{move || t("选择用于整理经验的模型。只有批准后的建议才会用于后续任务。", "Choose how to distill experience. Only approved suggestions are used in future tasks.")}</div>
                                         </div>
-                                        <div class="row-start" style="gap:5px;">
+                                        <div class="row-start" style="gap:5px;" class:pc-hidden=move||distill_cfg.get().cli()>
                                             <button class="chip" on:click=move |_| {
                                                 set_settings_dirty.set(true);set_distill_cfg.update(|c| {
                                                     c.enabled = true;
@@ -2275,7 +2348,33 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
 
-                                    <div class="form-grid provider-config">
+                                    <div class="model-modes" role="group" aria-label=move||t("提炼方式","Distillation method")>
+                                        {["api","codex","claude-code"].into_iter().map(|id|{
+                                            view!{<button type="button" data-provider=id class="model-mode" class:selected=move||distill_cfg.get().provider==id
+                                                aria-pressed=move||if distill_cfg.get().provider==id{"true"}else{"false"}
+                                                on:click=move |_|{
+                                                    set_settings_dirty.set(true);
+                                                    set_new_key.set(String::new());set_remove_key.set(false);
+                                                    set_distill_cfg.update(|c|{
+                                                        if c.provider!=id && id!="api"{c.cli_model.clear();c.semantic_review=true;c.enabled=true;}
+                                                        c.provider=id.into();
+                                                    })
+                                                }>
+                                                <strong>{move||match id{"codex"=>"Codex CLI","claude-code"=>"Claude Code",_=>t("模型 API","Model API")}}</strong>
+                                                <span class="subtle">{move||if id=="api"{t("本地或远程服务","Local or remote")}else if (id=="codex"&&native_status.get().0)||(id=="claude-code"&&native_status.get().1){t("已检测到命令","CLI detected")}else{t("未检测到命令","CLI not found")}}</span>
+                                            </button>}
+                                        }).collect_view()}
+                                    </div>
+                                    <Show when=move||distill_cfg.get().cli()>
+                                        <div class="field-group pc-model-name">
+                                            <label for="pc-cli-model" class="field-label">{move||t("模型 ID · 可选","Model ID · optional")}</label>
+                                            <input id="pc-cli-model" type="text" prop:value=move||distill_cfg.get().cli_model
+                                                placeholder=move||t("留空使用 CLI 默认模型","Use the CLI default")
+                                                on:input=move|ev|{set_settings_dirty.set(true);set_distill_cfg.update(|c|c.cli_model=event_target_value(&ev));}/>
+                                            <p class="subtle">{move||t("使用本机命令的登录状态，无需另填密钥。测试和提炼可能消耗额度，内容会交给所选模型服务。仅检测到命令不代表已登录。","Uses your CLI sign-in. Tests and extraction may use your model quota and send data to the provider. Detection does not confirm login.")}</p>
+                                        </div>
+                                    </Show>
+                                    <div class="form-grid provider-config" class:use-cli=move||distill_cfg.get().cli()>
                                         <div class="field-group">
                                             <label class="field-label">{move||t("服务地址","Base URL")}</label>
                                             <input
@@ -2342,6 +2441,14 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
 
+                                    <label class="pc-review-opt">
+                                        <input type="checkbox" id="pc-semantic-review" prop:checked=move||distill_cfg.get().semantic_review on:change=move|ev|{
+                                            set_settings_dirty.set(true);set_distill_cfg.update(|c|c.semantic_review=event_target_checked(&ev));
+                                        }/>
+                                        <span><strong>{move||t("复核建议与原话","Verify suggestions against the source")}</strong>
+                                            <small>{move||t("有候选时再请求一次模型，检查范围、改口、时效和例外。","Makes one additional model call when there are suggestions, to check scope, reversals, time limits and exceptions.")}</small>
+                                        </span>
+                                    </label>
                                     <div class="row" style="padding-top:8px; border-top:1px solid var(--border-subtle);">
                                         <div class="row-start">
                                             <label class="row-start" style="cursor:pointer;">
@@ -2354,7 +2461,7 @@ fn App() -> impl IntoView {
                                                 <span>{move || t("启用 LLM 智能提炼", "Enable LLM distillation")}</span>
                                             </label>
                                             <span class=move || if env_key_present.get() { "pill ok" } else { "pill" }>
-                                                {move || if keychain_ready.get() && !remove_key.get(){t("已存入钥匙串","In keychain")}else if env_key_present.get() { t("环境变量可用", "Env key ready") } else { t("本地服务可免密钥","Optional for local servers") }}
+                                                {move || if distill_cfg.get().cli(){t("使用 CLI 登录","CLI login")}else if keychain_ready.get() && !remove_key.get(){t("已存入钥匙串","In keychain")}else if env_key_present.get() { t("环境变量可用", "Env key ready") } else { t("本地服务可免密钥","Optional for local servers") }}
                                             </span>
                                         </div>
                                         <button class="btn secondary sm" on:click=move |_| {
@@ -2434,6 +2541,9 @@ fn App() -> impl IntoView {
                         let caps = harnesses.with(|hs| hs.iter().find(|h| h.id == hid).map(|h| h.capabilities.clone()).unwrap_or_default());
                         let has_rules = caps.iter().any(|c| matches!(c.as_str(), "instructions" | "bundle"));
                         let has_mcp = caps.iter().any(|c| c == "mcp");
+                        let has_events=matches!(hid.as_str(),"codex"|"claude-code")&&!demo.get_untracked();
+                        let hook_id=StoredValue::new(hid.clone());
+                        let hook_draft=move||get_draft(&hook_id.get_value());
                         let h_file = hid.clone();
                         let h_toggle = hid.clone();
                         let h_sc = hid.clone();
@@ -2457,7 +2567,7 @@ fn App() -> impl IntoView {
                                 <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                                     <div class="modal-header">
                                         <h3>{format!("{} · {dname}", t("挂载配置", "Configure Harness"))}</h3>
-                                        <button class="btn ghost sm" on:click=move |_| cancel_config()>"×"</button>
+                                        <button class="btn ghost sm" on:click=move |ev|{ev.stop_propagation();cancel_config()}>"×"</button>
                                     </div>
 
                                     <div class="field-group" style="margin-bottom:14px;">
@@ -2493,6 +2603,30 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
 
+                                    {has_events.then(||view!{
+                                        <div class="pc-hook-options">
+                                            <label class="pc-review-opt">
+                                                <input id="pc-recall" type="checkbox" prop:checked=move||hook_draft().recall
+                                                    on:change=move|ev|set_harness_drafts.update(|m|{
+                                                        let d=m.entry(hook_id.get_value()).or_default();
+                                                        d.recall=event_target_checked(&ev);
+                                                        if !d.recall{d.learn_workflows=false;}
+                                                    })/>
+                                                <span><strong>{move||t("按任务调用经验","Task-aware recall")}</strong>
+                                                    <small>{move||t("提问或操作前在本机匹配，最多提示 3 条。保存后重开工具，Codex 请在 /hooks 检查并信任新增事件。","Match up to three approved notes locally before a prompt or operation. Restart the host and review new Codex hooks in /hooks.")}</small>
+                                                </span>
+                                            </label>
+                                            <Show when=move||hook_draft().recall>
+                                                <label class="pc-review-opt">
+                                                    <input id="pc-workflows" type="checkbox" prop:checked=move||hook_draft().learn_workflows
+                                                        on:change=move|ev|set_harness_drafts.update(|m|m.entry(hook_id.get_value()).or_default().learn_workflows=event_target_checked(&ev))/>
+                                                    <span><strong>{move||t("从成功操作中学习","Learn from completed work")}</strong>
+                                                        <small>{move||t("仅限开发场景。记录允许的命令步骤及成败，随下一次提炼发给模型。建议需人工批准。关闭后清除待处理步骤。","Coding only. Allowlisted steps and outcomes go to the model on the next sync. Suggestions need approval. Turning off removes queued steps.")}</small>
+                                                    </span>
+                                                </label>
+                                            </Show>
+                                        </div>
+                                    })}
                                     {has_rules.then(||view!{
                                         <label class="row-start muted" style="margin-bottom:14px;">
                                             <input type="checkbox" prop:checked=move||get_draft(&h_file).static_instructions
@@ -2585,7 +2719,7 @@ fn App() -> impl IntoView {
                                             {move || t("预览编译结果", "Preview Compiled Output")}
                                         </button>
                                         <div class="row-start">
-                                            <button class="btn ghost sm" on:click=move |_| cancel_config()>
+                                            <button class="btn ghost sm" on:click=move |ev|{ev.stop_propagation();cancel_config()}>
                                                 {move || t("取消", "Cancel")}
                                             </button>
                                             <button class="btn sm" on:click=move |_| {
@@ -2609,7 +2743,7 @@ fn App() -> impl IntoView {
                             <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
                                 <div class="modal-header">
                                     <h3>{format!("{} · {}", t("接入预览", "Preview"), pv.harness)}</h3>
-                                    <button class="btn ghost sm" on:click=move |_| set_preview_modal.set(None)>"×"</button>
+                                    <button class="btn ghost sm" on:click=move |ev|{ev.stop_propagation();set_preview_modal.set(None)}>"×"</button>
                                 </div>
                                 <div class="row-start" style="margin-bottom:12px;">
                                     <span class="pill accent">{format!("{} · {}", t("场景","Scenes"),pv.resolved_scenes.join(" → "))}</span>
@@ -2622,6 +2756,7 @@ fn App() -> impl IntoView {
                                     {move||preview_paths.get().into_iter().map(|a|{
                                         let key=a["kind"].as_str().unwrap_or_default();
                                         let (label,warning)=match key{
+                                            "update-hooks"=>if a["recall"]==true{(t("动态调用事件","Recall hooks"),false)}else{(t("移除调用事件","Remove hooks"),true)},
                                             "update-instructions"=>(t("指令文件","Instructions"),false),
                                             "upsert-mcp-config"=>(t("MCP 配置","MCP config"),false),
                                             "remove-legacy-instructions"=>(t("移除托管指令","Remove managed rules"),true),
@@ -2647,7 +2782,7 @@ fn App() -> impl IntoView {
                                 <div class="modal-footer">
                                     <span class="subtle">{move||t("尚未写入。更新已有文件前会自动备份。","Nothing written yet. Existing files are backed up.")}</span>
                                     <div class="row-start">
-                                      <button class="btn ghost sm" on:click=move |_|set_preview_modal.set(None)>{move||t("返回","Back")}</button>
+                                      <button class="btn ghost sm" on:click=move |ev|{ev.stop_propagation();set_preview_modal.set(None)}>{move||t("返回","Back")}</button>
                                       <button class="btn sm" disabled=move||pending_harness.get().is_some() on:click=move |_|run_attach_harness(pv.harness.clone())>{move||t("确认应用","Apply now")}</button>
                                     </div>
                                 </div>

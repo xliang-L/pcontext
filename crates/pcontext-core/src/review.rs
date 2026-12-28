@@ -15,6 +15,12 @@ pub enum ReviewAction {
 
 #[derive(Default, Debug, Deserialize)]
 pub struct ReviewEdit {
+    pub trigger: Option<String>,
+    pub rationale: Option<String>,
+    pub except: Option<String>,
+    #[serde(default)]
+    pub share_across_projects: bool,
+    pub project_dir: Option<std::path::PathBuf>,
     pub title: Option<String>,
     pub body: Option<String>,
     pub scenes: Option<Vec<String>>,
@@ -80,7 +86,9 @@ pub fn suggestions<'a>(
         let best = active
             .iter()
             .filter(|(e, _)| {
-                e.kind == cand.kind && e.scenes.iter().any(|s| cand.scenes.contains(s))
+                e.guidance.scope() == cand.guidance.scope()
+                    && e.kind == cand.kind
+                    && e.scenes.iter().any(|s| cand.scenes.contains(s))
             })
             .filter_map(|(e, other)| {
                 let overlap = parts.intersection(other).count();
@@ -136,30 +144,52 @@ pub fn disambiguate_id(original: &str, body: &str) -> String {
 /// paraphrase or a changed instruction stays available for review, even under the same title.
 pub struct Seen {
     ids: HashSet<String>,
+    skills: HashSet<String>,
     contents: HashSet<String>,
 }
 impl Seen {
     pub fn load(store: &crate::PContextStore) -> crate::Result<Self> {
         let mut seen = Self {
             ids: HashSet::new(),
+            skills: store.list_skills()?.into_iter().map(|s| s.name).collect(),
             contents: HashSet::new(),
         };
         for item in store.list_context_items(None)? {
             seen.ids.insert(item.id);
-            seen.contents
-                .insert(content_key(item.kind, &item.body, &item.scenes));
+            seen.contents.insert(Self::scoped_key(
+                &item.guidance,
+                content_key(item.kind, &item.body, &item.scenes),
+            ));
         }
         for candidate in store.list_inbox(false)? {
             seen.contents.insert(Self::key(&candidate));
+            if candidate.status == CandidateStatus::Pending {
+                if let Some(slug) = candidate.skill_name {
+                    seen.skills.insert(slug);
+                }
+            }
             seen.ids.insert(candidate.id);
         }
         Ok(seen)
+    }
+    fn scoped_key(g: &crate::Guidance, key: String) -> String {
+        // Identical actions can have different exceptions or apply to different tasks.
+        format!(
+            "{}\0{}\0{}\0{}",
+            g.scope(),
+            g.trigger.trim(),
+            g.except.trim(),
+            key
+        )
     }
     fn key(candidate: &InboxCandidate) -> String {
         if candidate.is_vault_hint {
             return format!("hint:{}", candidate.id);
         }
-        let key = content_key(candidate.kind, &candidate.body, &candidate.scenes);
+        let key = Self::scoped_key(
+            &candidate.guidance,
+            content_key(candidate.kind, &candidate.body, &candidate.scenes),
+        );
         if candidate.skill_name.is_some() {
             format!("skill:{key}")
         } else {
@@ -173,6 +203,14 @@ impl Seen {
         }
         if self.ids.contains(&candidate.id) {
             candidate.id = disambiguate_id(&candidate.id, &key);
+        }
+        if let Some(slug) = &mut candidate.skill_name {
+            if self.skills.contains(slug) {
+                *slug = disambiguate_id(slug, &key);
+            }
+            if !self.skills.insert(slug.clone()) {
+                return false;
+            }
         }
         self.ids.insert(candidate.id.clone())
     }

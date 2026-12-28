@@ -1761,6 +1761,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.27",
  "toml",
@@ -1802,6 +1803,7 @@ version = "0.6.0-rc.1"
 dependencies = [
  "chrono",
  "glob",
+ "libc",
  "pcontext-adapters",
  "pcontext-core",
  "pcontext-vault",

@@ -379,7 +379,7 @@ impl PContextStore {
 
     // ---- Memories & Methodologies (L1 & L2) ----
 
-    fn item_dir(&self, kind: ContextKind) -> PathBuf {
+    pub(crate) fn item_dir(&self, kind: ContextKind) -> PathBuf {
         match kind {
             ContextKind::Memory => self.memories_dir(),
             ContextKind::Methodology => self.methodologies_dir(),
@@ -399,6 +399,7 @@ impl PContextStore {
         let _guard = self.lock("content-write")?;
         validate_id(&item.id)?;
         self.validate_scenes(&item.scenes)?;
+        item.guidance.validate()?;
         crate::scrubber::validate_plaintext(&[&item.title, &item.body])?;
         if item.title.trim().is_empty() || item.body.trim().is_empty() {
             return Err(CoreError::Conflict("Title and body cannot be blank".into()));
@@ -441,6 +442,7 @@ impl PContextStore {
         status: Option<ItemStatus>,
     ) -> Result<ContextItem> {
         let mut item = self.get_context_item(kind, id)?;
+        let original = item.clone();
         if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
             item.title = t;
         }
@@ -458,6 +460,13 @@ impl PContextStore {
         }
         if let Some(st) = status {
             item.status = st;
+        }
+        if item.title != original.title
+            || item.body != original.body
+            || item.scenes != original.scenes
+            || item.priority != original.priority
+        {
+            item.guidance.reviewed = false;
         }
         item.updated_at = Utc::now();
         self.save_context_item(&item)?;
@@ -560,8 +569,20 @@ impl PContextStore {
         scenes: &[String],
         body: &str,
     ) -> Result<PathBuf> {
+        self.create_guided_skill(name, description, scenes, body, &crate::Guidance::default())
+    }
+
+    fn create_guided_skill(
+        &self,
+        name: &str,
+        description: &str,
+        scenes: &[String],
+        body: &str,
+        guidance: &crate::Guidance,
+    ) -> Result<PathBuf> {
         self.ensure_initialized()?;
         validate_id(name)?;
+        guidance.validate()?;
         self.validate_scenes(scenes)?;
         let _guard = self.lock("skills")?;
         let skill_dir = self.skills_dir().join(name);
@@ -572,7 +593,16 @@ impl PContextStore {
         }
         fs::create_dir_all(&skill_dir)?;
         let skill_md = skill_dir.join("SKILL.md");
-        let content = crate::markdown::render_skill_md(None, name, description, scenes, body)?;
+        let extra = if guidance.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "---\n{}---\n",
+                serde_yaml::to_string(&serde_json::json!({"pcontext":guidance}))?
+            ))
+        };
+        let content =
+            crate::markdown::render_skill_md(extra.as_deref(), name, description, scenes, body)?;
         create_new(&skill_md, content)?;
         Ok(skill_md)
     }
@@ -591,12 +621,24 @@ impl PContextStore {
         let existing_body = crate::markdown::split_frontmatter(&raw, &meta.skill_md_path)
             .map(|(_, b)| b.to_string())
             .unwrap_or_else(|_| raw.clone());
+        let modified = description.as_ref().is_some_and(|d| d != &meta.description)
+            || scenes
+                .as_ref()
+                .is_some_and(|s| !s.is_empty() && s != &meta.scenes)
+            || body
+                .as_ref()
+                .is_some_and(|b| b.trim() != existing_body.trim());
         let new_desc = description.unwrap_or(meta.description);
         let new_scenes = scenes.filter(|v| !v.is_empty()).unwrap_or(meta.scenes);
         self.validate_scenes(&new_scenes)?;
         let new_body = body.unwrap_or(existing_body);
-        let content =
+        let mut content =
             crate::markdown::render_skill_md(Some(&raw), name, &new_desc, &new_scenes, &new_body)?;
+        if modified && meta.guidance.reviewed {
+            let mut guidance = meta.guidance;
+            guidance.reviewed = false;
+            content = crate::markdown::with_guidance(&content, &meta.skill_md_path, &guidance)?;
+        }
         let updated_meta = parse_skill_md(&content, &meta.dir, &meta.skill_md_path)?;
         write_atomic(&meta.skill_md_path, content)?;
         Ok(updated_meta)
@@ -693,6 +735,7 @@ impl PContextStore {
         self.ensure_initialized()?;
         let _guard = self.lock("content-write")?;
         validate_id(&candidate.id)?;
+        candidate.guidance.validate()?;
         crate::scrubber::validate_plaintext(&[
             &candidate.title,
             &candidate.body,
@@ -814,6 +857,45 @@ impl PContextStore {
                 "An existing context entry cannot be replaced by a skill".into(),
             ));
         }
+        let checked_guidance = cand.guidance.clone();
+        if let Some(trigger) = edit.trigger {
+            cand.guidance.trigger = trigger.trim().to_owned();
+        }
+        if let Some(rationale) = edit.rationale {
+            cand.guidance.rationale = rationale.trim().to_owned();
+        }
+        if let Some(except) = edit.except {
+            cand.guidance.except = except.trim().to_owned();
+        }
+        if let Some(path) = edit.project_dir {
+            if edit.share_across_projects {
+                return Err(CoreError::Conflict("Choose a project or share".into()));
+            }
+            cand.guidance.project = Some(crate::ProjectScope::at(&path).ok_or_else(|| {
+                CoreError::Conflict(
+                    "Use an existing absolute project path / 请选择有效的项目绝对路径".into(),
+                )
+            })?);
+        }
+        if edit.share_across_projects {
+            cand.guidance.project = None;
+        }
+        cand.guidance.validate()?;
+        if cand.guidance.trigger.is_empty() && !cand.guidance.except.is_empty() {
+            return Err(CoreError::Conflict(
+                "A conditional rule needs a trigger / 有例外时请填写适用条件".into(),
+            ));
+        }
+        // An independent verdict applies only to the exact proposal that was checked.
+        cand.guidance.reviewed &= checked_guidance == cand.guidance
+            && title == cand.title
+            && body == cand.body
+            && kind == cand.kind
+            && scenes == cand.scenes
+            && target_skill == cand.skill_name
+            && priority == cand.priority;
+        cand.guidance.review_id = cand.id.clone();
+        cand.guidance.replaces = edit.target_id.clone().unwrap_or_default();
         cand.title = title.clone();
         cand.body = body.clone();
         cand.kind = kind;
@@ -822,12 +904,14 @@ impl PContextStore {
         cand.skill_name = target_skill.clone();
         let outcome = if let Some(skill_slug) = target_skill {
             let safe_name = crate::model::slugify(&skill_slug);
-            let skill_md_path = self.create_skill(&safe_name, &title, &scenes, &body)?;
+            let skill_md_path =
+                self.create_guided_skill(&safe_name, &title, &scenes, &body, &cand.guidance)?;
             let dir = skill_md_path
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| self.skills_dir().join(&safe_name));
             ApprovedOutcome::Skill(SkillMeta {
+                guidance: cand.guidance.clone(),
                 name: safe_name,
                 description: title,
                 scenes,
@@ -836,6 +920,7 @@ impl PContextStore {
             })
         } else {
             let mut item = ContextItem {
+                guidance: cand.guidance.clone(),
                 id: cand.id.clone(),
                 kind,
                 title,
@@ -845,7 +930,8 @@ impl PContextStore {
                 status: ItemStatus::Active,
                 source: Some(ItemSource {
                     harness: cand.proposed_by.clone(),
-                    session_id: None,
+                    session_id: (!cand.guidance.session.is_empty())
+                        .then(|| cand.guidance.session.clone()),
                     extracted_at: Some(cand.created_at),
                 }),
                 updated_at: Utc::now(),
@@ -865,6 +951,9 @@ impl PContextStore {
                         CoreError::Conflict("Choose the existing entry to update".into())
                     })?;
                     let mut old = self.get_context_item(kind, target)?;
+                    if old.guidance.scope() != item.guidance.scope() {
+                        return Err(CoreError::Conflict("Project scopes differ. Create a separate entry. / 项目范围不同，请单独创建。".into()));
+                    }
                     if old.status != ItemStatus::Active
                         || edit
                             .expected_updated_at
@@ -970,6 +1059,7 @@ pub fn new_context_item(
     body: String,
 ) -> ContextItem {
     ContextItem {
+        guidance: Default::default(),
         id,
         kind,
         title,
