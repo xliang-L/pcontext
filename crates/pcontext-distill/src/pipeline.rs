@@ -68,10 +68,13 @@ pub fn run_sync(
         seen_ids.insert(cand.id);
     }
 
+    let hub_cfg = store.load_config().unwrap_or_default();
     let llm_cfg = if opts.offline_only {
         None
     } else {
-        opts.llm_config.clone().or_else(LlmDistillConfig::from_env)
+        opts.llm_config
+            .clone()
+            .or_else(|| LlmDistillConfig::from_hub_or_env(&hub_cfg.distill))
     };
 
     let target_harnesses: Vec<String> = if opts.harnesses.is_empty() {

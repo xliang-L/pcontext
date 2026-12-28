@@ -13,6 +13,12 @@ use crate::model::{
 };
 
 #[derive(Debug, Clone)]
+pub enum ApprovedOutcome {
+    Context(ContextItem),
+    Skill(SkillMeta),
+}
+
+#[derive(Debug, Clone)]
 pub struct PContextStore {
     root: PathBuf,
 }
@@ -165,6 +171,12 @@ impl PContextStore {
         Ok(toml::from_str(&raw)?)
     }
 
+    pub fn save_config(&self, cfg: &HubConfig) -> Result<()> {
+        self.ensure_initialized()?;
+        fs::write(self.config_path(), toml::to_string_pretty(cfg)?)?;
+        Ok(())
+    }
+
     // ---- Scenes ----
 
     pub fn list_scenes(&self) -> Result<Vec<Scene>> {
@@ -201,6 +213,23 @@ impl PContextStore {
         Ok(path)
     }
 
+    pub fn delete_scene(&self, id: &str) -> Result<bool> {
+        self.ensure_initialized()?;
+        validate_id(id)?;
+        if id == "core" {
+            return Err(CoreError::InvalidId(
+                "cannot delete built-in 'core' scene".into(),
+            ));
+        }
+        let path = self.scenes_dir().join(format!("{id}.toml"));
+        if path.is_file() {
+            fs::remove_file(path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     // ---- Memories & Methodologies (L1 & L2) ----
 
     fn item_dir(&self, kind: ContextKind) -> PathBuf {
@@ -222,6 +251,18 @@ impl PContextStore {
         let rendered = render_context_item(item)?;
         fs::write(&path, rendered)?;
         Ok(path)
+    }
+
+    pub fn delete_context_item(&self, kind: ContextKind, id: &str) -> Result<bool> {
+        self.ensure_initialized()?;
+        validate_id(id)?;
+        let path = self.item_dir(kind).join(format!("{id}.md"));
+        if path.is_file() {
+            fs::remove_file(path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn list_context_items(&self, kind_filter: Option<ContextKind>) -> Result<Vec<ContextItem>> {
@@ -320,6 +361,18 @@ impl PContextStore {
         Ok(skill_md)
     }
 
+    pub fn delete_skill(&self, name: &str) -> Result<bool> {
+        self.ensure_initialized()?;
+        validate_id(name)?;
+        let skill_dir = self.skills_dir().join(name);
+        if skill_dir.is_dir() {
+            fs::remove_dir_all(skill_dir)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     // ---- Bindings ----
 
     pub fn save_binding(&self, binding: &HarnessBinding) -> Result<PathBuf> {
@@ -403,6 +456,33 @@ impl PContextStore {
         candidate_id: &str,
         override_scenes: Option<Vec<String>>,
     ) -> Result<ContextItem> {
+        self.approve_inbox_with_edits(candidate_id, None, None, override_scenes, None)
+            .map(|res| match res {
+                ApprovedOutcome::Context(item) => item,
+                ApprovedOutcome::Skill(meta) => ContextItem {
+                    id: meta.name.clone(),
+                    kind: ContextKind::Methodology,
+                    title: meta.name,
+                    scenes: meta.scenes,
+                    priority: Priority::High,
+                    confidence: 1.0,
+                    status: ItemStatus::Active,
+                    source: None,
+                    updated_at: Utc::now(),
+                    body: meta.description,
+                },
+            })
+    }
+
+    /// Approve a Review Inbox candidate with optional inline edits or promotion into an L3 Skill bundle.
+    pub fn approve_inbox_with_edits(
+        &self,
+        candidate_id: &str,
+        override_title: Option<String>,
+        override_body: Option<String>,
+        override_scenes: Option<Vec<String>>,
+        promote_as_skill: Option<String>,
+    ) -> Result<ApprovedOutcome> {
         self.ensure_initialized()?;
         validate_id(candidate_id)?;
         let path = self.inbox_dir().join(format!("{candidate_id}.toml"));
@@ -412,28 +492,58 @@ impl PContextStore {
         let raw = fs::read_to_string(&path)?;
         let mut cand: InboxCandidate = toml::from_str(&raw)?;
 
-        let scenes = override_scenes.unwrap_or_else(|| cand.scenes.clone());
-        let item = ContextItem {
-            id: cand.id.clone(),
-            kind: cand.kind,
-            title: cand.title.clone(),
-            scenes,
-            priority: cand.priority,
-            confidence: 1.0,
-            status: ItemStatus::Active,
-            source: Some(ItemSource {
-                harness: cand.proposed_by.clone(),
-                session_id: None,
-                extracted_at: Some(cand.created_at),
-            }),
-            updated_at: Utc::now(),
-            body: cand.body.clone(),
+        let title = override_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| cand.title.clone());
+        let body = override_body
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| cand.body.clone());
+        let scenes = override_scenes
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cand.scenes.clone());
+
+        let target_skill = promote_as_skill
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cand.skill_name.clone());
+
+        let outcome = if let Some(skill_slug) = target_skill {
+            let safe_name = crate::model::slugify(&skill_slug);
+            let skill_md_path = self.create_skill(&safe_name, &title, &scenes, &body)?;
+            let dir = skill_md_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.skills_dir().join(&safe_name));
+            ApprovedOutcome::Skill(SkillMeta {
+                name: safe_name,
+                description: title,
+                scenes,
+                dir,
+                skill_md_path,
+            })
+        } else {
+            let item = ContextItem {
+                id: cand.id.clone(),
+                kind: cand.kind,
+                title,
+                scenes,
+                priority: cand.priority,
+                confidence: 1.0,
+                status: ItemStatus::Active,
+                source: Some(ItemSource {
+                    harness: cand.proposed_by.clone(),
+                    session_id: None,
+                    extracted_at: Some(cand.created_at),
+                }),
+                updated_at: Utc::now(),
+                body,
+            };
+            self.save_context_item(&item)?;
+            ApprovedOutcome::Context(item)
         };
-        self.save_context_item(&item)?;
 
         cand.status = CandidateStatus::Approved;
         fs::write(&path, toml::to_string_pretty(&cand)?)?;
-        Ok(item)
+        Ok(outcome)
     }
 
     pub fn dismiss_inbox_candidate(&self, candidate_id: &str) -> Result<()> {

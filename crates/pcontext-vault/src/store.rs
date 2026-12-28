@@ -465,6 +465,23 @@ impl VaultStore {
         Ok(subset)
     }
 
+    /// Decrypt an encrypted binary asset directly in memory (for localhost Vault Manager preview).
+    /// Never writes plaintext bytes to disk.
+    pub fn read_blob_bytes(&self, id: &str) -> Result<(Vec<u8>, String)> {
+        let meta = self.get_metadata(id)?;
+        if !meta.has_blob {
+            return Err(VaultError::NoBlob(id.to_string()));
+        }
+        let enc_path = Self::blobs_dir(&self.vault_dir).join(format!("{id}.enc"));
+        let enc_bytes = fs::read(&enc_path)?;
+        let blob_aad = format!("blob:{id}");
+        let pt = decrypt_aead(&self.key, blob_aad.as_bytes(), &enc_bytes)?;
+        let mime = meta
+            .blob_mime
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        Ok((pt, mime))
+    }
+
     /// Decrypt an encrypted binary asset into `runtime/ephemeral/` with mode 0600 and a TTL lease.
     pub fn materialize_ephemeral_blob(&self, id: &str, ttl_seconds: u64) -> Result<EphemeralLease> {
         let meta = self.get_metadata(id)?;

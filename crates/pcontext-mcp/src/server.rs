@@ -462,6 +462,7 @@ impl McpServer {
                     proposed_by: self.binding.harness.clone(),
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
+                    skill_name: None,
                 };
                 self.store
                     .add_inbox_candidate(&candidate)

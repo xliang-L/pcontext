@@ -62,9 +62,9 @@ Today, every AI coding agent and personal harness — **Claude Code**, **Codex**
   - Non-destructively projects compact context summaries, skills symlinks, and scoped MCP registrations into each harness with automatic backups and clean `detach` rollback.
   - First-class built-in adapters for **Claude Code**, **Codex**, **Antigravity**, and **DeepSeek Harness (`dsh`)**, plus a declarative `adapter.toml` spec to plug in any new harness in minutes.
 - **Unified Rust, Multi-Surface UX (Magpie-Inspired)**
-  - **Single local Rust daemon** (`127.0.0.1`) serving REST/SSE + embedded Web UI + MCP.
-  - **Native Desktop App** (Tauri v2, lightweight system WebView + Menu Bar tray + native JIT vault approval popups / TouchID).
-  - **Local Web UI** (`pcontext web`) sharing the exact same Rust-compiled UI as the desktop app.
+  - **Single local Rust daemon** (`127.0.0.1:4720`) with a strict loopback Origin/CSRF guard (blocking cross-site browser requests), REST + SSE real-time approval stream, and embedded Web UI.
+  - **Native Desktop App** (Tauri v2, lightweight system WebView + Menu Bar tray + race-free daemon bootstrap + native OS notifications & automatic focus on JIT vault approval requests).
+  - **7-Tab Bilingual Web Control Center (`中文 / EN`)** (`crates/pcontext-ui`, pure Rust Leptos 0.7 WASM): per-harness interactive Scene Toggle Chips, Live Compiled Prompt Dry-Run Preview, `+ Add New Harness` wizard, Inline-Editable Review Inbox with 1-click Promote to L3 Skill, FTS5 Search, Skills Studio, Multi-Field Vault Templates with click-to-reveal secrets & zero-disk in-memory encrypted ID photo preview, Distiller presets (DeepSeek / OpenAI / Magpie Local Gateway / Ollama), and immutable Audit Trail.
   - **CLI & MCP** (`pcontext` single binary) for terminal workflows and headless/remote setups.
 
 ## Envisioned Workflow

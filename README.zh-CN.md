@@ -62,9 +62,9 @@
   - 自动备份原配置，无损投影精简规则块、Skills 软链与带作用域的 MCP 配置，支持一键干净卸载回滚（`detach`）。
   - 首批内置支持 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness (`dsh`)**，同时提供声明式 `adapter.toml` 规范，几分钟即可接入任意全新 Harness。
 - **全 Rust 统一技术栈 + Magpie 式多端体验**
-  - **单一本地 Rust 守护进程**（`127.0.0.1`），统一承载 REST/SSE API、内嵌 Web UI、会话采集与 MCP 服务。
-  - **轻量原生桌面应用**（Tauri v2 系统 WebView + 菜单栏常驻 + 原生按次授权弹窗 / TouchID）。
-  - **本地 Web 控制台**（`pcontext web`），与桌面应用 100% 复用同一套 Rust 前端界面，无头环境/浏览器同样完整可用。
+  - **单一本地 Rust 守护进程**（`127.0.0.1:4720`），内置严格 Loopback Origin / CSRF 安全守卫（拦截一切恶意网页跨站访问），统一承载 REST API、SSE 实时审批推送与内嵌 Web UI。
+  - **轻量原生桌面应用**（Tauri v2 系统 WebView + 菜单栏常驻 + 无竞态预绑定启动 + 收到 JIT 敏感授权请求时系统原生通知并自动置顶窗口）。
+  - **7 页签中英双语控制台（`中文 / EN`）**（`crates/pcontext-ui`，纯 Rust Leptos 0.7 WASM）：每个 Harness 独立交互式**场景切换胶囊**、挂载前**编译结果与 Token 实时预览**、`+ 接入新 Harness` 向导、支持行内编辑与**一键沉淀为 L3 Skill** 的审阅收件箱、FTS5 全文检索、Skills 技能库、多字段模板化保险库（点击揭秘 + 内存直出 `no-store` 加密证件照预览）、DeepSeek / OpenAI / Magpie 本地网关 / Ollama 提炼模型一键预设与不可篡改审计日志。
   - **单二进制 CLI & MCP**（`pcontext`），命令行与自动化脚本零门槛调用。
 
 ## 预期使用体验

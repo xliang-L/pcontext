@@ -188,4 +188,108 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1300)).await;
         assert!(!eph_path.exists());
     }
+
+    #[tokio::test]
+    async fn loopback_security_guard_blocks_cross_origin_and_streams_decrypted_blob_preview() {
+        let pctx_dir = TempDir::new().unwrap();
+        let fake_home = TempDir::new().unwrap();
+        let store = PContextStore::new(pctx_dir.path().to_path_buf());
+        store.init().unwrap();
+
+        let vault = VaultStore::init_with_passphrase(&store, "sec-pass-99").unwrap();
+        let img_path = pctx_dir.path().join("passport.png");
+        fs::write(&img_path, b"\x89PNG\r\n\x1a\nFAKE_PASSPORT").unwrap();
+        vault
+            .put_asset(
+                "passport-scan",
+                "Passport Photo",
+                &["life-admin".into()],
+                VaultAccess::AskEachTime,
+                &img_path,
+                BTreeMap::new(),
+                None,
+            )
+            .unwrap();
+        drop(vault);
+
+        let state = AppState::new(
+            store.clone(),
+            fake_home.path().to_path_buf(),
+            "pcontext".into(),
+        );
+        {
+            let unlocked = VaultStore::unlock_with_passphrase(&store, "sec-pass-99").unwrap();
+            *state.vault.lock().unwrap() = Some(unlocked);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Cross-origin malicious site MUST be blocked with 403 Forbidden
+        let evil_resp = client
+            .get(format!("{base}/api/vault/items"))
+            .header("Origin", "https://evil-phishing.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let evil_fetch_site = client
+            .post(format!("{base}/api/approvals/simulate"))
+            .header("Sec-Fetch-Site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_fetch_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Same-origin loopback & Tauri origins succeed, and encrypted blob preview streams from RAM with no-store
+        let ok_resp = client
+            .get(format!("{base}/api/vault/items/passport-scan/blob"))
+            .header("Origin", "tauri://localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            ok_resp.headers().get("cache-control").unwrap(),
+            "no-store, no-cache, must-revalidate"
+        );
+        assert_eq!(
+            ok_resp.bytes().await.unwrap().as_ref(),
+            b"\x89PNG\r\n\x1a\nFAKE_PASSPORT"
+        );
+
+        // 3. Declarative custom harness onboarding via API + dry-run preview
+        let add_adapter = client
+            .post(format!("{base}/api/adapters"))
+            .json(&json!({
+                "id": "windsurf-custom",
+                "display_name": "Windsurf Custom",
+                "detect_paths": ["~/.windsurf"],
+                "instructions_path": "~/.windsurf/AGENTS.md",
+                "skills_dir": "~/.windsurf/skills",
+                "mcp_path": "~/.windsurf/mcp.json",
+                "mcp_format": "json",
+                "mcp_key_path": "mcpServers.pcontext"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(add_adapter.status().is_success());
+
+        let preview = client
+            .post(format!("{base}/api/harnesses/windsurf-custom/preview"))
+            .json(&json!({ "scenes": ["coding"], "vault": "deny" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(preview.status().is_success());
+        let pv: Value = preview.json().await.unwrap();
+        assert_eq!(pv["compiled"]["resolved_scenes"], json!(["core", "coding"]));
+    }
 }

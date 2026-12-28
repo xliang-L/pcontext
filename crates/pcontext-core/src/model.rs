@@ -51,12 +51,52 @@ pub fn slugify(input: &str) -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistillSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_distill_base_url")]
+    pub base_url: String,
+    #[serde(default = "default_distill_model")]
+    pub model: String,
+    #[serde(default = "default_distill_api_key_env")]
+    pub api_key_env: String,
+    #[serde(default)]
+    pub auto_sync_interval_minutes: u64,
+}
+
+fn default_distill_base_url() -> String {
+    "https://api.deepseek.com/v1".to_string()
+}
+
+fn default_distill_model() -> String {
+    "deepseek-chat".to_string()
+}
+
+fn default_distill_api_key_env() -> String {
+    "DEEPSEEK_API_KEY".to_string()
+}
+
+impl Default for DistillSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: default_distill_base_url(),
+            model: default_distill_model(),
+            api_key_env: default_distill_api_key_env(),
+            auto_sync_interval_minutes: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubConfig {
     pub version: u32,
     pub daemon_host: String,
     pub daemon_port: u16,
     #[serde(default = "default_core_scene")]
     pub default_scene: String,
+    #[serde(default)]
+    pub distill: DistillSettings,
 }
 
 fn default_core_scene() -> String {
@@ -70,6 +110,7 @@ impl Default for HubConfig {
             daemon_host: "127.0.0.1".to_string(),
             daemon_port: 4720,
             default_scene: default_core_scene(),
+            distill: DistillSettings::default(),
         }
     }
 }
@@ -342,4 +383,7 @@ pub struct InboxCandidate {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub status: CandidateStatus,
+    /// Optional suggested L3 skill slug when this candidate represents a reusable Skill workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_name: Option<String>,
 }

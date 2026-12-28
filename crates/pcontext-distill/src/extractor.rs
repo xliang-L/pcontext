@@ -15,6 +15,30 @@ pub struct LlmDistillConfig {
 }
 
 impl LlmDistillConfig {
+    /// Resolve LLM config from `HubConfig.distill` settings first, falling back to environment variables.
+    pub fn from_hub_or_env(settings: &pcontext_core::DistillSettings) -> Option<Self> {
+        if settings.enabled
+            && !settings.base_url.trim().is_empty()
+            && !settings.model.trim().is_empty()
+        {
+            let api_key = if settings.api_key_env.trim().is_empty() {
+                String::new() // Local keyless gateway (e.g. Ollama / Magpie loopback)
+            } else {
+                std::env::var(&settings.api_key_env).unwrap_or_default()
+            };
+            let is_local =
+                settings.base_url.contains("127.0.0.1") || settings.base_url.contains("localhost");
+            if is_local || !api_key.trim().is_empty() {
+                return Some(Self {
+                    base_url: settings.base_url.clone(),
+                    api_key,
+                    model: settings.model.clone(),
+                });
+            }
+        }
+        Self::from_env()
+    }
+
     /// Discover optional LLM config from environment variables (OpenAI / DeepSeek / custom compatible endpoint).
     pub fn from_env() -> Option<Self> {
         if let Ok(key) = std::env::var("PCONTEXT_LLM_API_KEY") {
@@ -59,6 +83,8 @@ struct LlmCandidateDto {
     scenes: Vec<String>,
     #[serde(default)]
     priority: Option<String>,
+    #[serde(default)]
+    skill_name: Option<String>,
 }
 
 /// Extract typed InboxCandidates from a scrubbed session using an OpenAI-compatible LLM API.
@@ -86,11 +112,12 @@ pub fn extract_via_llm(
         "You are PContext Distiller. Given a scrubbed AI coding/assistant session transcript, extract ONLY durable, high-value personal context candidates worth remembering across future sessions.\n\
          Available scenes:\n{scene_catalog}\n\n\
          Output strictly a JSON object `{{\"candidates\": [ ... ]}}` where each item has:\n\
-         - kind: \"memory\" (durable personal fact/preference/project) or \"methodology\" (reusable rule/principle/lesson)\n\
+         - kind: \"memory\" (durable personal fact/preference/project), \"methodology\" (reusable rule/principle/lesson), or \"skill\" (repeatable multi-step workflow worth turning into a SKILL.md)\n\
          - title: concise title (<= 70 chars)\n\
-         - body: crisp actionable description (1-3 sentences, NO secrets)\n\
+         - body: crisp actionable description or SKILL.md instructions (NO secrets)\n\
          - scenes: array of 1-2 scene IDs from the available scenes\n\
          - priority: \"critical\" | \"high\" | \"normal\" | \"low\"\n\
+         - skill_name: optional lowercase kebab-case slug if kind == \"skill\"\n\
          If nothing is durably reusable, return `{{\"candidates\": []}}`."
     );
 
@@ -132,9 +159,17 @@ pub fn extract_via_llm(
         let Ok(dto) = serde_json::from_value::<LlmCandidateDto>(item_val) else {
             continue;
         };
-        let kind = match dto.kind.as_str() {
-            "methodology" => ContextKind::Methodology,
-            _ => ContextKind::Memory,
+        let (kind, skill_name) = match dto.kind.as_str() {
+            "skill" => (
+                ContextKind::Methodology,
+                Some(
+                    dto.skill_name
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| slugify(&dto.title)),
+                ),
+            ),
+            "methodology" => (ContextKind::Methodology, None),
+            _ => (ContextKind::Memory, None),
         };
         let priority = match dto.priority.as_deref() {
             Some("critical") => Priority::Critical,
@@ -157,6 +192,7 @@ pub fn extract_via_llm(
             proposed_by: format!("distill:{}", session.harness),
             created_at: Utc::now(),
             status: CandidateStatus::Pending,
+            skill_name,
         });
     }
 
@@ -180,7 +216,23 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
             }
             let lower = line.to_ascii_lowercase();
 
-            if is_methodology_cue(line, &lower) {
+            if is_skill_cue(line, &lower) {
+                let title = summarize_title(line, 64);
+                let assigned = classify_scenes(line, scenes);
+                let sname = slugify(&title);
+                out.push(InboxCandidate {
+                    id: make_candidate_id("skill", &title),
+                    kind: ContextKind::Methodology,
+                    title,
+                    body: format!("# Workflow\n\n{line}"),
+                    scenes: assigned,
+                    priority: Priority::High,
+                    proposed_by: format!("distill:{}", session.harness),
+                    created_at: Utc::now(),
+                    status: CandidateStatus::Pending,
+                    skill_name: Some(sname),
+                });
+            } else if is_methodology_cue(line, &lower) {
                 let title = summarize_title(line, 64);
                 let assigned = classify_scenes(line, scenes);
                 out.push(InboxCandidate {
@@ -193,6 +245,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
                     proposed_by: format!("distill:{}", session.harness),
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
+                    skill_name: None,
                 });
             } else if is_memory_cue(line, &lower) {
                 let title = summarize_title(line, 64);
@@ -207,6 +260,7 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
                     proposed_by: format!("distill:{}", session.harness),
                     created_at: Utc::now(),
                     status: CandidateStatus::Pending,
+                    skill_name: None,
                 });
             }
         }
@@ -234,10 +288,28 @@ pub fn extract_heuristic(session: &HarvestedSession, scenes: &[Scene]) -> Vec<In
             proposed_by: format!("scrubber:{}", session.harness),
             created_at: Utc::now(),
             status: CandidateStatus::Pending,
+            skill_name: None,
         });
     }
 
     out
+}
+
+fn is_skill_cue(line: &str, lower: &str) -> bool {
+    let zh_cues = [
+        "做成 skill",
+        "沉淀成 skill",
+        "标准流程：",
+        "工作流：",
+        "sop：",
+    ];
+    let en_cues = [
+        "turn this into a skill",
+        "workflow:",
+        "skill:",
+        "checklist:",
+    ];
+    zh_cues.iter().any(|c| line.contains(c)) || en_cues.iter().any(|c| lower.contains(c))
 }
 
 fn is_methodology_cue(line: &str, lower: &str) -> bool {

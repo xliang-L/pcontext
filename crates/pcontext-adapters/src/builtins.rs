@@ -94,6 +94,8 @@ pub fn antigravity_spec() -> AdapterSpec {
             globs: vec![
                 "~/.gemini/antigravity/brain/**/.system_generated/logs/transcript.jsonl"
                     .to_string(),
+                "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl"
+                    .to_string(),
             ],
             compression: "none".to_string(),
             format: "jsonl".to_string(),

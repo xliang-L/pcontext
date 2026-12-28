@@ -9,11 +9,12 @@ pub use compiler::{compile_for_binding, resolve_scenes, CompiledContext};
 pub use error::{CoreError, Result};
 pub use index::{SearchHit, SearchIndex};
 pub use model::{
-    slugify, validate_id, CandidateStatus, ContextItem, ContextKind, HarnessBinding, HarvestConfig,
-    HubConfig, InboxCandidate, ItemSource, ItemStatus, Priority, ProjectionConfig, Scene,
-    SceneDefaults, SkillMeta, VaultAccess, VaultBindingPolicy, WritePolicy,
+    slugify, validate_id, CandidateStatus, ContextItem, ContextKind, DistillSettings,
+    HarnessBinding, HarvestConfig, HubConfig, InboxCandidate, ItemSource, ItemStatus, Priority,
+    ProjectionConfig, Scene, SceneDefaults, SkillMeta, VaultAccess, VaultBindingPolicy,
+    WritePolicy,
 };
-pub use store::{new_context_item, PContextStore};
+pub use store::{new_context_item, ApprovedOutcome, PContextStore};
 
 #[cfg(test)]
 mod tests {
@@ -146,6 +147,7 @@ mod tests {
                 proposed_by: "claude-code".into(),
                 created_at: Utc::now(),
                 status: CandidateStatus::Pending,
+                skill_name: None,
             })
             .unwrap();
 

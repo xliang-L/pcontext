@@ -91,6 +91,28 @@ impl AdapterRegistry {
             .ok_or_else(|| AdapterError::UnknownAdapter(id.to_string()))
     }
 
+    /// Persist a declarative `~/.pcontext/adapters/<id>.toml` spec for onboarding any brand-new harness.
+    pub fn save_custom_adapter(store: &PContextStore, spec: &AdapterSpec) -> Result<PathBuf> {
+        pcontext_core::validate_id(&spec.id)?;
+        fs::create_dir_all(store.adapters_dir())?;
+        let path = store.adapters_dir().join(format!("{}.toml", spec.id));
+        let rendered = toml::to_string_pretty(spec)
+            .map_err(|e| AdapterError::InvalidConfig(spec.id.clone(), e.to_string()))?;
+        fs::write(&path, rendered)?;
+        Ok(path)
+    }
+
+    pub fn delete_custom_adapter(store: &PContextStore, id: &str) -> Result<bool> {
+        pcontext_core::validate_id(id)?;
+        let path = store.adapters_dir().join(format!("{id}.toml"));
+        if path.is_file() {
+            fs::remove_file(path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn detect_all(&self) -> Vec<HarnessDetection> {
         self.adapters
             .values()

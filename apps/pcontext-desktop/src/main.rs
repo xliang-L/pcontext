@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::process::Command;
 
 use pcontext_core::PContextStore;
@@ -23,22 +23,41 @@ fn main() {
     let state = AppState::new(store, home_dir, "pcontext".to_string());
     let mut events_rx = state.events_tx.subscribe();
 
+    // Bind loopback port BEFORE opening the WebView window so http://127.0.0.1:4720 is guaranteed ready.
+    // If another `pcontext daemon` already owns the port, we seamlessly reuse it.
+    let prebound = StdTcpListener::bind(addr).ok();
+    if let Some(ref listener) = prebound {
+        let _ = listener.set_nonblocking(true);
+    }
+
     tauri::Builder::default()
         .setup(move |app| {
-            // 1. Start embedded loopback daemon unless another pcontext daemon already owns the port
-            let daemon_state = state.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(listener) = TcpListener::bind(addr).await {
-                    let router = build_router(daemon_state);
-                    let _ = axum::serve(listener, router).await;
-                }
-            });
+            // 1. Serve embedded Axum daemon on the prebound loopback socket
+            if let Some(std_listener) = prebound {
+                let daemon_state = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(listener) = TcpListener::from_std(std_listener) {
+                        let router = build_router(daemon_state);
+                        let _ = axum::serve(listener, router).await;
+                    }
+                });
+            }
 
-            // 2. Pop window to front immediately whenever an AI harness requests JIT Vault Approval
+            // 2. On incoming JIT Vault Approval: send native OS notification + bring window to front
             let app_handle_ev = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(ev) = events_rx.recv().await {
-                    if matches!(ev, DaemonEvent::ApprovalRequested { .. }) {
+                    if let DaemonEvent::ApprovalRequested { approval } = ev {
+                        send_os_notification(
+                            "PContext · JIT Vault Approval",
+                            &format!(
+                                "{} ({}) requests {}: {}",
+                                approval.harness,
+                                approval.scene,
+                                approval.item_label,
+                                approval.reason
+                            ),
+                        );
                         if let Some(win) = app_handle_ev.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
@@ -73,12 +92,8 @@ fn main() {
                             let _ = win.set_focus();
                         }
                     }
-                    "open-web" => {
-                        open_in_browser(&web_url_menu);
-                    }
-                    "quit" => {
-                        app.exit(0);
-                    }
+                    "open-web" => open_in_browser(&web_url_menu),
+                    "quit" => app.exit(0),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -100,7 +115,6 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Keep daemon alive in the Menu Bar when the window is closed
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
                 api.prevent_close();
@@ -117,4 +131,24 @@ fn open_in_browser(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "windows")]
     let _ = Command::new("cmd").args(["/C", "start", url]).spawn();
+}
+
+fn send_os_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let clean_title = title.replace('"', "'");
+        let clean_body = body.replace('"', "'");
+        let script = format!(
+            "display notification \"{clean_body}\" with title \"{clean_title}\" sound name \"Submarine\""
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("notify-send").args([title, body]).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = (title, body);
+    }
 }
