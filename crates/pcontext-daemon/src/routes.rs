@@ -114,6 +114,8 @@ pub fn build_router(state: AppState) -> Router {
         // Cross-Harness Sync / Distillation & Review Inbox
         .route("/sync", post(trigger_sync))
         .route("/distill/preview", post(crate::distill_preview::preview))
+        .route("/distill/status", post(crate::distill_preview::status))
+        .route("/distill/cancel", post(crate::distill_preview::cancel))
         .route("/distill/queue", post(crate::distill_preview::queue))
         .route(
             "/distill/private",
@@ -175,12 +177,20 @@ async fn enforce_loopback_origin(
     if state.demo_end.is_some() {
         let path = req.uri().path().trim_start_matches("/api/");
         let feature = path.trim_start_matches('/').split('/').next().unwrap_or("");
-        if matches!(
-            feature,
-            "backup" | "vault" | "adapters" | "sync" | "distill"
-        ) || (feature == "settings" && req.method() != axum::http::Method::GET)
+        let passage_only = state.demo_tools
+            && matches!(
+                path.trim_start_matches('/'),
+                "distill/preview" | "distill/status" | "distill/cancel" | "distill/queue"
+            );
+        if matches!(feature, "backup" | "vault" | "adapters" | "sync")
+            || (feature == "distill" && !passage_only)
+            || (feature == "settings" && req.method() != axum::http::Method::GET)
         {
-            return api_err(StatusCode::FORBIDDEN,"体验模式仅使用示例资料，不支持外部目录、模型或凭据。 / This feature is disabled in the disposable demo.").into_response();
+            return api_err(
+                StatusCode::FORBIDDEN,
+                "临时体验未开放此操作。 / This feature is disabled in the disposable demo.",
+            )
+            .into_response();
         }
     }
     if let Some(site) = req
@@ -419,6 +429,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
 
 async fn finish_demo(State(state): State<AppState>) -> Response {
     if let Some(end) = &state.demo_end {
+        state.stop_distillation();
         end.notify_one();
         Json(json!({"ending":true})).into_response()
     } else {
@@ -509,6 +520,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
                 binding_budgets.insert(
                     b.harness.clone(),
                     json!({
+                        "resolved_scenes": comp.resolved_scenes,
                         "vault_policy":comp.vault_scope.maximum(),
                         "vault_scope":comp.vault_scope,
                         "used": comp.estimated_tokens,
@@ -527,6 +539,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         "home": state.store.root(),
         "standard_home":state.store.root() == state.home_dir.join(".pcontext"),
         "demo":state.demo_end.is_some(),
+        "demo_tools":state.demo_tools,
         "counts": {
             "scenes":snapshot.scene_count(),
             "memories": active_memories,
@@ -573,10 +586,8 @@ async fn get_settings(
     Ok(Json(json!({
         "config": cfg,
         "env_key_present": env_key_present,
-        "installed_cli":{
-            "codex":pcontext_distill::native::cli_path(pcontext_core::ModelSource::Codex).is_some(),
-            "claude-code":pcontext_distill::native::cli_path(pcontext_core::ModelSource::ClaudeCode).is_some()
-        },
+        "installed_cli": pcontext_core::ModelSource::CLI.into_iter()
+            .map(|p|(p.id(),pcontext_distill::native::cli_path(p).is_some())).collect::<BTreeMap<_,_>>(),
         "keychain_configured":cfg.distill.keychain_id.is_some(),
     })))
 }
@@ -614,6 +625,16 @@ async fn save_settings(
         d.base_url = d.base_url.trim().trim_end_matches('/').to_string();
         d.api_key_env = d.api_key_env.trim().into();
         d.cli_model = d.cli_model.trim().into();
+        if d.via_binding && d.provider == pcontext_core::ModelSource::Api {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "API mode cannot use a tool binding",
+            ));
+        }
+        if d.enabled && d.via_binding {
+            pcontext_distill::native::Mount::load(&state.store, d.provider)
+                .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+        }
         if d.provider != pcontext_core::ModelSource::Api {
             if d.cli_model.starts_with('-')
                 || d.cli_model.len() > 160
@@ -787,10 +808,13 @@ async fn test_llm_settings(
         return Err(api_err(StatusCode::BAD_REQUEST, "Model name required"));
     }
     let llm_cfg = if settings.provider != pcontext_core::ModelSource::Api {
-        LlmDistillConfig::cli(settings.provider, &settings.cli_model)
+        LlmDistillConfig::configured(&state.store, &settings)
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?
     } else if let Some(api_key) = req.api_key.filter(|s| !s.trim().is_empty()) {
         LlmDistillConfig {
             provider: pcontext_core::ModelSource::Api,
+            binding: None,
+            progress: None,
             semantic_review: false,
             api_key,
             base_url: settings.base_url,
@@ -1517,10 +1541,9 @@ async fn delete_custom_adapter(
 
 #[derive(Deserialize, Default)]
 struct SyncReq {
-    #[serde(default)]
-    expected_review: bool,
-    expected_endpoint: Option<String>,
-    expected_model: Option<String>,
+    #[serde(flatten)]
+    delivery: crate::distill_preview::Delivery,
+    max_sessions: Option<usize>,
     #[serde(default)]
     rescan: bool,
     #[serde(default)]
@@ -1538,24 +1561,26 @@ async fn trigger_sync(
     let store = state.store.clone();
     let home = state.home_dir.clone();
     let bin = state.pcontext_bin.clone();
+    let calls = state.calls.clone();
     let mut opts = SyncOptions {
         harnesses: req.harnesses,
         offline_only: req.offline_only,
         rescan: req.rescan,
         dry_run: req.dry_run,
+        max_sessions_per_harness: req.max_sessions.map(|n| n.clamp(1, 20)),
         ..Default::default()
     };
 
     let report = tokio::task::spawn_blocking(move || {
         let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
-        if !opts.offline_only || req.expected_endpoint.is_some() {
-            let cfg = store.load_config()?.distill;
-            if req.expected_endpoint.as_deref() != Some(cfg.destination().0) || req.expected_model.as_deref() != Some(cfg.destination().1) || req.expected_review!=cfg.semantic_review || !cfg.enabled {
-                return Err(pcontext_distill::DistillError::Distill("模型设置已变更，请刷新后重试。 / Model settings changed. Reload and try again.".into()));
+        if !opts.offline_only || req.delivery.explicit() {
+            let model = req.delivery.resolve(&store, &calls)?;
+            if model.binding.is_some() && opts.harnesses.len() != 1 {
+                return Err(pcontext_distill::DistillError::Distill(
+                    "请选择一个会话来源 / Choose one session source".into(),
+                ));
             }
-            opts.llm_config = Some(LlmDistillConfig::from_hub_or_env(&cfg).ok_or_else(||pcontext_distill::DistillError::Distill(
-                "未找到可用的模型密钥，请检查设置。 / Check your provider key and model settings.".into()
-            ))?);
+            opts.llm_config = Some(model);
         }
         run_sync(&store, &registry, &home, &opts)
     })

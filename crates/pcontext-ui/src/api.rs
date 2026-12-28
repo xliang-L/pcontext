@@ -52,6 +52,8 @@ fn default_ttl() -> u64 {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BindingDto {
+    pub enabled: bool,
+    pub last_projected_at: Option<String>,
     #[serde(default)]
     pub recall: bool,
     #[serde(default)]
@@ -144,6 +146,19 @@ pub struct InboxCandidateDto {
     pub source_quote: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_model: Option<String>,
+}
+
+impl InboxCandidateDto {
+    pub fn batchable(&self) -> bool {
+        self.status == "pending"
+            && !self.is_vault_hint
+            && !self.proposed_by.starts_with("scrubber:")
+            && !self
+                .guidance
+                .project
+                .as_ref()
+                .is_some_and(ProjectDto::unassigned)
+    }
 }
 
 fn default_pending() -> String {
@@ -261,6 +276,8 @@ pub struct DistillSettingsDto {
     #[serde(default)]
     pub provider: String,
     #[serde(default)]
+    pub via_binding: bool,
+    #[serde(default)]
     pub cli_model: String,
     #[serde(default)]
     pub semantic_review: bool,
@@ -273,6 +290,8 @@ pub struct DistillSettingsDto {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TokenBudgetDto {
+    #[serde(default)]
+    pub resolved_scenes: Vec<String>,
     #[serde(default)]
     pub vault_scope: BTreeMap<String, String>,
     #[serde(default = "default_deny")]
@@ -410,6 +429,11 @@ pub struct ProjectDto {
     pub name: String,
 }
 impl ProjectDto {
+    pub fn unassigned(&self) -> bool {
+        // Matches the reserved display name in pcontext_core::guidance.
+        self.name == "Unassigned / 待指定"
+    }
+
     pub fn label(&self) -> String {
         format!(
             "{} · {}",
@@ -418,12 +442,27 @@ impl ProjectDto {
         )
     }
 }
+pub const NATIVE_TOOLS: [&str; 3] = ["codex", "claude-code", "antigravity"];
+
+pub fn provider_name(id: &str) -> &'static str {
+    match id {
+        "codex" => "Codex CLI",
+        "claude-code" => "Claude Code",
+        "antigravity" => "Antigravity",
+        _ => "API",
+    }
+}
+
 impl DistillSettingsDto {
     pub fn cli(&self) -> bool {
-        matches!(self.provider.as_str(), "codex" | "claude-code")
+        NATIVE_TOOLS.contains(&self.provider.as_str())
     }
     pub fn endpoint(&self) -> &str {
         match self.provider.as_str() {
+            "codex" if self.via_binding => "harness://codex",
+            "claude-code" if self.via_binding => "harness://claude-code",
+            "antigravity" if self.via_binding => "harness://antigravity",
+            "antigravity" => "cli://antigravity",
             "codex" => "cli://codex",
             "claude-code" => "cli://claude-code",
             _ => &self.base_url,
@@ -436,15 +475,14 @@ impl DistillSettingsDto {
             &self.model
         }
     }
+    pub fn connection_id(&self) -> String {
+        format!("{}\n{}", self.endpoint(), self.active_model())
+    }
     pub fn display(&self) -> String {
         if !self.cli() {
             return format!("{} · {}", self.model, self.base_url);
         }
-        let name = if self.provider == "codex" {
-            "Codex CLI"
-        } else {
-            "Claude Code CLI"
-        };
+        let name = provider_name(&self.provider);
         if self.cli_model.is_empty() {
             name.to_string()
         } else {

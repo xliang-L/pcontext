@@ -9,9 +9,9 @@ use crate::error::{DistillError, Result};
 use crate::extractor::{extract_via_llm, LlmDistillConfig};
 use crate::harvest::harvest_with_warnings;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SyncOptions {
-    /// Specific harness IDs to harvest; empty means all registered harnesses.
+    /// Sources to scan. A connected tool defaults to itself and accepts only one source.
     pub harnesses: Vec<String>,
     /// Require the configured model to run on loopback. Never contact a remote API.
     pub offline_only: bool,
@@ -19,23 +19,10 @@ pub struct SyncOptions {
     pub dry_run: bool,
     /// Include unchanged sessions only when explicitly requested.
     pub rescan: bool,
-    /// Maximum recent sessions to inspect per harness per sync run.
-    pub max_sessions_per_harness: usize,
+    /// Maximum recent sessions per source. Defaults to one when connected and 20 otherwise.
+    pub max_sessions_per_harness: Option<usize>,
     /// Optional explicit model configuration, otherwise use the enabled profile.
     pub llm_config: Option<LlmDistillConfig>,
-}
-
-impl Default for SyncOptions {
-    fn default() -> Self {
-        Self {
-            harnesses: Vec::new(),
-            offline_only: false,
-            dry_run: false,
-            rescan: false,
-            max_sessions_per_harness: 20,
-            llm_config: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,16 +54,11 @@ pub fn run_sync(
 ) -> Result<SyncReport> {
     store.ensure_initialized()?;
     let cfg = store.load_config()?.distill;
-    let llm_cfg = opts
-        .llm_config
-        .clone()
-        .or_else(|| LlmDistillConfig::from_hub_or_env(&cfg))
-        .ok_or_else(|| {
-            DistillError::Distill(
-                "请先在设置中启用可用的提炼模型 / Configure a model in Settings before distilling."
-                    .into(),
-            )
-        })?;
+    let llm_cfg = if let Some(model) = &opts.llm_config {
+        model.clone()
+    } else {
+        LlmDistillConfig::configured(store, &cfg)?
+    };
     if opts.offline_only
         && (llm_cfg.provider != pcontext_core::ModelSource::Api
             || !LlmDistillConfig::validate_url(&llm_cfg.base_url)?)
@@ -86,10 +68,29 @@ pub fn run_sync(
         ));
     }
     let _guard = store.lock("harvest")?;
-    let scenes = store.list_scenes()?;
+    if let Some(job) = &llm_cfg.progress {
+        job.check()?;
+    }
+    let scenes = llm_cfg.scenes(store)?;
     let cursors = CursorStore::open(&store.index_db_path())?;
     let mut seen = pcontext_core::review::Seen::load(store)?;
-    let target_harnesses: Vec<String> = if opts.harnesses.is_empty() {
+    let limit = opts
+        .max_sessions_per_harness
+        .unwrap_or(if llm_cfg.binding.is_some() { 1 } else { 20 })
+        .max(1);
+    let target_harnesses: Vec<String> = if llm_cfg.binding.is_some() {
+        // A mounted tool never receives every detected client's transcripts
+        // implicitly. A different single source requires explicit selection.
+        match opts.harnesses.as_slice() {
+            [] => vec![llm_cfg.provider.id().to_owned()],
+            [only] if !only.trim().is_empty() => vec![only.clone()],
+            _ => {
+                return Err(DistillError::Distill(
+                    "请选择单一会话来源 / Choose one source for a connected tool.".into(),
+                ))
+            }
+        }
+    } else if opts.harnesses.is_empty() {
         registry.default_harvest_ids(store)?
     } else {
         opts.harnesses.clone()
@@ -131,11 +132,14 @@ pub fn run_sync(
                 continue;
             }
         }
-        let learn = workflows_allowed(store, harness_id);
+        let learn = workflows_allowed(store, harness_id)
+            && llm_cfg.binding.as_ref().is_none_or(|mount| {
+                harness_id == llm_cfg.provider.id() && mount.scenes.iter().any(|s| s == "coding")
+            });
         let mut processed = std::collections::HashSet::new();
         if learn {
             let journal = pcontext_core::learning::Journal::open(store)?;
-            for workflow in journal.pending(harness_id, opts.max_sessions_per_harness.min(8))? {
+            for workflow in journal.pending(harness_id, limit.min(8))? {
                 if !workflows_allowed(store, harness_id) {
                     break;
                 }
@@ -157,7 +161,7 @@ pub fn run_sync(
             spec,
             home_dir,
             &cursors,
-            opts.max_sessions_per_harness,
+            limit,
             opts.rescan,
             learn,
             &mut report.warnings,
@@ -168,14 +172,24 @@ pub fn run_sync(
             report.turns_processed += session.turns.len();
             report.secrets_scrubbed += session.redactions.iter().map(|r| r.count).sum::<usize>();
 
+            if let Some(mount) = &llm_cfg.binding {
+                mount.check(llm_cfg.provider)?;
+            }
             let outcome = match extract_via_llm(&session, &scenes, &llm_cfg) {
                 Ok(v) => v,
                 Err(err) => {
+                    if let Some(job) = &llm_cfg.progress {
+                        job.check()?;
+                    }
                     report.llm_failed_sessions += 1;
                     if report.llm_failed_sessions <= 5 {
                         report.warnings.push(format!("{} · {err} · 未记录进度，可重试 / Not checkpointed. Retry this session.",session.harness));
                     }
-                    // Failed calls never create suggestions and never consume a session.
+                    // Do not repeatedly launch a disconnected or failing tool.
+                    if let Some(mount) = &llm_cfg.binding {
+                        mount.check(llm_cfg.provider)?;
+                        return Ok(report);
+                    }
                     continue;
                 }
             };
@@ -197,6 +211,12 @@ pub fn run_sync(
                 report.warnings.push(format!("{} · {} 条建议缺少有效原文、分类或场景，未记录进度 / Invalid or ungrounded suggestions discarded. Retry available.",session.harness,outcome.rejected));
             } else if outcome.sent > 0 {
                 report.llm_succeeded_sessions += 1;
+            }
+            if let Some(mount) = &llm_cfg.binding {
+                mount.check(llm_cfg.provider)?;
+            }
+            if let Some(job) = &llm_cfg.progress {
+                job.check()?;
             }
             for mut cand in outcome.candidates {
                 if !seen.reserve(&mut cand) {
@@ -280,7 +300,14 @@ fn handle_workflow(
         return Ok(true);
     }
     report.workflows_processed += 1;
-    match crate::workflow::learn(flow, model) {
+    let decision = crate::workflow::learn(flow, model);
+    if let Some(job) = &model.progress {
+        job.check()?;
+    }
+    if let Some(mount) = &model.binding {
+        mount.check(model.provider)?;
+    }
+    match decision {
         Ok(candidate) => {
             report.used_llm = true;
             if let Some(mut row) = candidate {
@@ -302,6 +329,9 @@ fn handle_workflow(
             Ok(true)
         }
         Err(e) => {
+            if model.binding.is_some() {
+                return Err(e);
+            }
             report.llm_failed_sessions += 1;
             if report.warnings.len() < 5 {
                 report

@@ -69,11 +69,14 @@ pub enum DaemonEvent {
 pub struct AppState {
     pub store: PContextStore,
     pub demo_end: Option<Arc<tokio::sync::Notify>>,
+    /// Explicit --with-tools trial. Only direct passage previews are permitted.
+    pub demo_tools: bool,
     pub home_dir: PathBuf,
     pub pcontext_bin: String,
     pub vault: Arc<Mutex<Option<VaultStore>>>,
     pub last_vault_activity: Arc<Mutex<Instant>>,
     pub(crate) transfer: Arc<AsyncMutex<Option<crate::transfer::PendingTransfer>>>,
+    pub(crate) calls: crate::distill_preview::Calls,
     pub(crate) distill_preview: Arc<AsyncMutex<Option<crate::distill_preview::Preview>>>,
     pub pending_approvals: Arc<AsyncMutex<HashMap<String, PendingApprovalEntry>>>,
     pub events_tx: broadcast::Sender<DaemonEvent>,
@@ -83,6 +86,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn stop_distillation(&self) {
+        if let Ok(calls) = self.calls.lock() {
+            for job in calls.values().filter_map(std::sync::Weak::upgrade) {
+                job.cancel();
+            }
+        }
+    }
+
     pub fn new(store: PContextStore, home_dir: PathBuf, pcontext_bin: String) -> Self {
         let (events_tx, _) = broadcast::channel(128);
         // Attempt auto-unlock (keychain or $PCONTEXT_VAULT_PASSPHRASE) without failing startup if locked.
@@ -92,11 +103,13 @@ impl AppState {
         Self {
             store,
             demo_end: None,
+            demo_tools: false,
             home_dir,
             pcontext_bin,
             vault: Arc::new(Mutex::new(initial_vault)),
             last_vault_activity: Arc::new(Mutex::new(Instant::now())),
             transfer: Arc::new(AsyncMutex::new(None)),
+            calls: Default::default(),
             distill_preview: Arc::new(AsyncMutex::new(None)),
             pending_approvals: Arc::new(AsyncMutex::new(HashMap::new())),
             events_tx,

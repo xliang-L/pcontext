@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import urllib.request
 
 
@@ -50,6 +51,13 @@ def verify(package, home, shared, helper, output):
         return subprocess.run([cli, *args], cwd=home, capture_output=True, env=env,
                               timeout=12, text=True, check=True).stdout
 
+    # Simulate opening Finder with a minimal PATH and a user-local CLI.
+    fixture = Path(__file__).resolve().parents[1] / 'cli/fixture_native.py'
+    codex = home / '.local/bin/codex'
+    codex.parent.mkdir(parents=True)
+    codex.write_bytes(fixture.read_bytes())
+    codex.chmod(0o700)
+    env['FIXTURE_NATIVE_DIR'] = str(home)
     run('init')
     config = store / 'pcontext.toml'
     (home / '.codex').mkdir()
@@ -94,6 +102,18 @@ def verify(package, home, shared, helper, output):
         assert request('overview')['home'] == str(store)
         run('methodology', 'add', '--title', 'Packaging audit', '--body', 'Confirm the desktop fixture marker.')
         report = request('harnesses/codex/attach', {'scenes': ['coding'], 'vault': 'deny', 'recall': True})['report']
+        settings = request('settings')
+        assert settings['installed_cli']['codex']
+        mount = next(b for b in request('overview')['bindings'] if b['harness'] == 'codex')
+        trial = request('distill/preview', dict(
+            text='每次上线之前都要验证数据库备份。', via='codex',
+            job_id=str(uuid.uuid4()), expected_endpoint='harness://codex',
+            expected_model='', expected_review=True, expected_binding_at=mount['last_projected_at']))
+        assert trial['candidates'][0]['guidance']['reviewed']
+        assert trial['candidates'][0]['source_model'] == 'codex'
+        assert request('settings')['config']['distill'] == settings['config']['distill']
+        assert not request('inbox')['candidates']
+        assert [json.loads(x)['step'] for x in (home/'calls.jsonl').read_text().splitlines()] == ['extract', 'verify']
         target = home / '.codex/config.toml'
         assert report['mcp_config_path'] == str(target)
         expected = cli if shared else desktop
@@ -127,7 +147,7 @@ def verify(package, home, shared, helper, output):
         else:
             conn.close()
             raise AssertionError('Another service received a request')
-        print('OK', label, 'app profile, authenticated console, hook delivery, deduplication and',
+        print('OK', label, 'app, console, two-pass CLI fixture, hook delivery, deduplication and',
               len(tools), 'MCP tools', flush=True)
 
 

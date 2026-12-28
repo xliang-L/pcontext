@@ -65,14 +65,31 @@ pub enum ModelSource {
     Api,
     Codex,
     ClaudeCode,
+    Antigravity,
 }
 
 impl ModelSource {
+    pub const CLI: [Self; 3] = [Self::Codex, Self::ClaudeCode, Self::Antigravity];
+
+    pub fn for_harness(id: &str) -> Option<Self> {
+        Self::CLI.into_iter().find(|p| p.id() == id)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Api => "API",
+            Self::Codex => "Codex",
+            Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+
     pub fn id(self) -> &'static str {
         match self {
             Self::Api => "api",
             Self::Codex => "codex",
             Self::ClaudeCode => "claude-code",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -81,6 +98,10 @@ impl ModelSource {
 pub struct DistillSettings {
     #[serde(default)]
     pub provider: ModelSource,
+    /// Native generation follows the saved mount, including its scene limits.
+    /// Legacy standalone CLI settings keep their original behavior.
+    #[serde(default)]
+    pub via_binding: bool,
     /// Keep the API endpoint / key and the CLI model choice independent.
     #[serde(default)]
     pub cli_model: String,
@@ -118,6 +139,14 @@ impl DistillSettings {
     pub fn destination(&self) -> (&str, &str) {
         match self.provider {
             ModelSource::Api => (&self.base_url, &self.model),
+            ModelSource::Codex if self.via_binding => ("harness://codex", &self.cli_model),
+            ModelSource::ClaudeCode if self.via_binding => {
+                ("harness://claude-code", &self.cli_model)
+            }
+            ModelSource::Antigravity if self.via_binding => {
+                ("harness://antigravity", &self.cli_model)
+            }
+            ModelSource::Antigravity => ("cli://antigravity", &self.cli_model),
             ModelSource::Codex => ("cli://codex", &self.cli_model),
             ModelSource::ClaudeCode => ("cli://claude-code", &self.cli_model),
         }
@@ -129,6 +158,7 @@ impl Default for DistillSettings {
         Self {
             enabled: false,
             provider: ModelSource::Api,
+            via_binding: false,
             cli_model: String::new(),
             semantic_review: false,
             base_url: default_distill_base_url(),

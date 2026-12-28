@@ -170,6 +170,7 @@ fn App() -> impl IntoView {
     let (vault_subtab, set_vault_subtab) = signal(VaultSubTab::Items);
     let (toast, set_toast) = signal(Option::<String>::None);
     let (demo, set_demo) = signal(false);
+    let (demo_tools, set_demo_tools) = signal(false);
     let (demo_finished, set_demo_finished) = signal(false);
     let (ending_demo, set_ending_demo) = signal(false);
     let events = StoredValue::new_local(Option::<EventSource>::None);
@@ -185,6 +186,14 @@ fn App() -> impl IntoView {
         counts.with(|c| {
             if c.out_of_sync > 0 {
                 Tab::Overview
+            } else if demo_tools.get() {
+                if c.pending_inbox > 0 {
+                    Tab::Inbox
+                } else if c.memories + c.methodologies + c.skills > 0 {
+                    Tab::AgentFiles
+                } else {
+                    Tab::Overview
+                }
             } else if c.pending_inbox >= 2 {
                 Tab::Inbox
             } else {
@@ -267,7 +276,12 @@ fn App() -> impl IntoView {
     let (ad_harvest, set_ad_harvest) = signal(String::new());
 
     // Settings state
-    let native_status = RwSignal::new((false, false));
+    let native_status = RwSignal::new(HashMap::<String, bool>::new());
+    let testing = RwSignal::new(false);
+    let connection_result = RwSignal::new(None::<(String, Result<String, String>)>);
+    let shortcut = RwSignal::new(String::new());
+    // Unfinished settings edits must not silently change the route on the inbox.
+    let (saved_distill, set_saved_distill) = signal(DistillSettingsDto::default());
     let (distill_cfg, set_distill_cfg) = signal(DistillSettingsDto::default());
     let (keychain_ready, set_keychain_ready) = signal(false);
     let (new_key, set_new_key) = signal(String::new());
@@ -324,6 +338,7 @@ fn App() -> impl IntoView {
                     return;
                 }
                 if let Ok(v) = resp.json::<Value>().await {
+                    set_demo_tools.set(v["demo_tools"].as_bool().unwrap_or(false));
                     set_demo.set(v["demo"].as_bool().unwrap_or(false));
                     if let Some(h) = v["home"].as_str() {
                         set_home_path.set(h.to_string());
@@ -584,16 +599,16 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             if let Ok(resp) = Request::get("/api/settings").send().await {
                 if let Ok(v) = resp.json::<Value>().await {
-                    if settings_dirty.get_untracked() {
-                        return;
+                    if let Ok(status) = serde_json::from_value(v["installed_cli"].clone()) {
+                        native_status.set(status);
                     }
                     if let Ok(ds) =
                         serde_json::from_value::<DistillSettingsDto>(v["config"]["distill"].clone())
                     {
-                        native_status.set((
-                            v["installed_cli"]["codex"] == true,
-                            v["installed_cli"]["claude-code"] == true,
-                        ));
+                        set_saved_distill.set(ds.clone());
+                        if settings_dirty.get_untracked() {
+                            return;
+                        }
                         set_distill_cfg.set(ds);
                     }
                     if let Some(m) = v["config"]["vault_auto_lock_minutes"].as_u64() {
@@ -607,6 +622,12 @@ fn App() -> impl IntoView {
             }
         });
     };
+
+    Effect::new(move |_| {
+        if demo_tools.get() && active_tab.get() == Tab::Overview {
+            fetch_settings();
+        }
+    });
 
     let refresh_active = move || {
         fetch_overview();
@@ -707,6 +728,9 @@ fn App() -> impl IntoView {
         }
         if !authenticated.get_untracked() {
             return;
+        }
+        if tab != Tab::Inbox {
+            shortcut.set(String::new());
         }
         match tab {
             Tab::Overview | Tab::Learning => fetch_overview(),
@@ -1136,7 +1160,7 @@ fn App() -> impl IntoView {
                                 </span>
                             </div>
                             <div class="subtle mono home-path" title=move||home_path.get()>
-                                {move || if standard_home.get(){"~/.pcontext".to_owned()}else{home_path.get()}}
+                                {move || if demo.get(){t("临时资料库 · 退出清理","Temporary · removed on exit").to_owned()}else if standard_home.get(){"~/.pcontext".to_owned()}else{home_path.get()}}
                             </div>
                         </div>
                     </aside>
@@ -1153,8 +1177,13 @@ fn App() -> impl IntoView {
                             <Show when=move||demo.get()>
                                 <div class="demo-note">
                                     <div>
-                                        <strong>{move||t("体验模式 · 临时示例","Demo · Temporary profile")}</strong>
+                                        <strong>{move||if demo_tools.get(){t("工具提炼体验 · 临时资料库","Tool trial · Temporary profile")}else{t("体验模式 · 临时示例","Demo · Temporary profile")}}</strong>
                                         <div>{move||if ending_demo.get(){t("退出后将删除这次体验中的修改。","Your changes to this demo will be deleted.")}
+                                            else if demo_tools.get(){
+                                                if counts.get().out_of_sync>0 {t("已批准。同步后可以查看三个临时指令文件。","Approved. Sync and compare three temporary instruction files.")}
+                                                else if counts.get().pending_inbox>0 {t("先核对原话。勾选跨项目共享并批准，就能在临时工具里查看效果。","Check the quote. Share across projects and approve to try it with these temporary tools.")}
+                                                else {t("只使用临时指令文件。发送后会调用真实模型，可能消耗账户额度。请勿输入隐私信息。","Uses temporary instruction files. Sending a passage may use your model quota. Enter sample data only.")}
+                                            }
                                             else{match demo_step(){
                                             Tab::Inbox=>t("在收件箱展开「发布检查」，选「保留原 ID 更新」。请勿填写真实资料。","In the inbox, compare the release rule and update its original ID. Use sample data only."),
                                             Tab::Overview=>t("规则已变更。在「工具与挂载」中一键同步，再查看两份文件。","A rule changed. Sync all tools on the dashboard, then compare the files."),
@@ -1163,7 +1192,7 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="row-start">
                                         <Show when=move||ending_demo.get() fallback=move||view!{
-                                            <Show when=move||active_tab.get()!=demo_step()>
+                                            <Show when=move||active_tab.get()!=demo_step() && (!demo_tools.get() || counts.get().out_of_sync>0 || demo_step()!=Tab::Overview)>
                                                 <button class="btn sm" on:click=move |_|set_active_tab.set(demo_step())>
                                                     {move||match demo_step(){Tab::Inbox=>t("去审核","Review"),Tab::Overview=>t("去同步","Go to sync"),_=>t("看文件","View files")}}
                                                 </button>
@@ -1186,7 +1215,7 @@ fn App() -> impl IntoView {
                                 <Show when=move||matches!(active_tab.get(),Tab::Settings|Tab::Vault)>
                                     <div class="card">
                                         <h3>{move||t("仅在正式资料库中开放","Available in your regular profile")}</h3>
-                                        <p class="muted">{move||t("体验模式使用预置的示例和待审建议。请在正式资料库试用模型提炼、保险库和换机。","The demo uses prepared examples. Try model distillation, the vault and migration in your own profile.")}</p>
+                                        <p class="muted">{move||if demo_tools.get(){t("此体验仅开放短文提炼。会话、默认提炼设置和保险库保留在正式资料库。","This trial only processes your passage. Sessions, settings and vault remain in your own profile.")}else{t("体验模式使用预置的示例和待审建议。请在正式资料库试用模型提炼、保险库和换机。","The demo uses prepared examples. Try model distillation, the vault and migration in your own profile.")}}</p>
                                         <button class="btn sm" on:click=move |_|set_active_tab.set(Tab::Inbox)>{move||t("试用收件箱","Try the inbox")}</button>
                                     </div>
                                 </Show>
@@ -1274,6 +1303,7 @@ fn App() -> impl IntoView {
                             // TAB 1: WORKSPACE (Clean, Action-Oriented)
                             // =================================================
                             <Show when=move || active_tab.get() == Tab::Overview>
+                                <Show when=move || !demo_tools.get()>
                                 <div class="page-header">
                                     <div>
                                         <h2 class="page-title">{move || t("工具与挂载", "Workspace")}</h2>
@@ -1300,6 +1330,7 @@ fn App() -> impl IntoView {
                                     </div>
                                 </div>
 
+                                </Show>
                                 // Out-of-Sync Reproject Banner
                                 <Show when=move || !out_of_sync.get().is_empty() || !project_issues.get().is_empty()>
                                     <div class="sync-banner row">
@@ -1340,6 +1371,15 @@ fn App() -> impl IntoView {
                                     </div>
                                 </Show>
 
+                                <Show when=move || demo_tools.get()>
+                                    <sync_panel::ToolTrial lang=lang installed=native_status
+                                        refresh=Callback::new(move |_|fetch_settings())
+                                        choose=Callback::new(move |id:String|{
+                                            shortcut.set(id);
+                                            set_active_tab.set(Tab::Inbox);
+                                        })/>
+                                </Show>
+                                <Show when=move || !demo_tools.get()>
                                 // Compact 5-cell Metric Strip (Zero visual bloat)
                                 <Show when=move||{counts.get().bindings>0 || onboarding_dismissed.get()}>
                                 <div class="metric-strip">
@@ -1711,6 +1751,8 @@ fn App() -> impl IntoView {
                                                     <div class="harness-footer">
                                                         {move || {
                                                             let is_bound = bindings.get().iter().any(|b| b.harness == hid_bound_act);
+                                                                let quick_distill = !demo.get() && NATIVE_TOOLS.contains(&hid_bound_act.as_str()) && bindings.with(|all|all.iter().any(|b|b.enabled && b.harness==hid_bound_act));
+                                                                let via_id=hid_bound_act.clone();
                                                             let is_stale = binding_budgets.get().get(&hid_bound_act).map(|b| b.out_of_sync).unwrap_or(false);
                                                             let dirty=is_dirty(&hid_bound_act);
                                                             let working=pending_harness.get().is_some();
@@ -1755,6 +1797,12 @@ fn App() -> impl IntoView {
                                                                         <button class="btn ghost sm" on:click=move |_| run_preview_harness(id_p.clone())>
                                                                             {move || t("预览", "Preview")}
                                                                         </button>
+                                                                        {quick_distill.then(||view!{
+                                                                            <button class="btn ghost sm dispatch-shortcut" disabled=working on:click=move |_|{
+                                                                                shortcut.set(via_id.clone());
+                                                                                set_active_tab.set(Tab::Inbox);
+                                                                            }>{icon_sparkles()}{move||t("用它提炼","Distill with tool")}</button>
+                                                                        })}
                                                                     </div>
 
                                                                     <div class="row-start" style="gap:5px;">
@@ -1837,6 +1885,7 @@ fn App() -> impl IntoView {
                                         }
                                     />
                                 </div>
+                                </Show>
                             </Show>
 
                             // =================================================
@@ -1854,7 +1903,8 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
                                 </div>
-                                <sync_panel::SyncPanel lang=lang sources=harvest_sources provider=distill_cfg demo=demo vault_unlocked=vault_unlocked
+                                <sync_panel::SyncPanel lang=lang sources=harvest_sources saved=saved_distill demo=demo demo_tools=demo_tools vault_unlocked=vault_unlocked
+                                    bindings=bindings budgets=binding_budgets shortcut=shortcut native_status=native_status
                                     on_settings=Callback::new(move |_|set_active_tab.set(Tab::Settings))
                                     on_done=Callback::new(move |_|{fetch_inbox();fetch_overview();}) />
 
@@ -1878,13 +1928,13 @@ fn App() -> impl IntoView {
                                         >{move || t("全部历史", "History")}</button>
                                     </div>
 
-                                    <Show when=move || !inbox_show_all.get() && !inbox.get().is_empty()>
+                                    <Show when=move || !inbox_show_all.get() && inbox.with(|rows|rows.iter().any(InboxCandidateDto::batchable))>
                                         <div class="row-start">
                                             <button class="btn ghost sm" on:click=move |_| {
                                                 let all_ids: HashSet<String> = inbox
                                                     .get()
                                                     .into_iter()
-                                                    .filter(|c| c.status == "pending" && !c.is_vault_hint && !c.proposed_by.starts_with("scrubber:"))
+                                                    .filter(InboxCandidateDto::batchable)
                                                     .map(|c| c.id)
                                                     .collect();
                                                 set_inbox_selected.set(all_ids);
@@ -1949,6 +1999,14 @@ fn App() -> impl IntoView {
                                             let cid_dis = cid.clone();
                                             let cid_hint = cid.clone(); let body_hint = c.body.clone();
                                             let is_project=c.guidance.project.is_some();
+                                            let needs_scope=c.guidance.project.as_ref().is_some_and(|p|p.unassigned());
+                                            let scope_key=StoredValue::new(cid.clone());
+                                            let scope_default=StoredValue::new(init_draft.clone());
+                                            let scope_draft=move || get_ed(&scope_key.get_value(),&scope_default.get_value());
+                                            let library_only=move || {
+                                                let ed=scope_draft();
+                                                needs_scope && !ed.share_across_projects && ed.assigned_project().is_none()
+                                            };
                                             let is_flow=c.guidance.origin=="workflow";
                                             let is_shared=c.guidance.origin=="cross-project";
 
@@ -1956,7 +2014,7 @@ fn App() -> impl IntoView {
                                                 <div class=if is_hint { "list-row vault-hint-row" } else { "list-row" } style="flex-direction:column; gap:10px;">
                                                     <div class="row" style="width:100%; align-items:flex-start;">
                                                         <div class="list-row-left">
-                                                            {(is_pending && !is_hint).then(|| view! {
+                                                            {c.batchable().then(|| view! {
                                                                 <input
                                                                     type="checkbox"
                                                                     class="checkbox-input"
@@ -1990,7 +2048,8 @@ fn App() -> impl IntoView {
                                                                     {format!("{} · {}{}", c.scenes.join(", "), if c.proposed_by=="distill:preview" {t("试提炼","Passage")} else {c.proposed_by.trim_start_matches("distill:")}, c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
                                                                 </div>
                                                                 <div class="pc-evidence">
-                                                                    {c.guidance.project.as_ref().map(|project|view!{<span class="pill accent">{t("仅项目","Project only")} " · " {project.label()}</span>})}
+                                                                    {c.guidance.project.as_ref().filter(|p|!p.unassigned()).map(|project|view!{<span class="pill accent">{t("仅项目","Project only")} " · " {project.label()}</span>})}
+                                                                    {(needs_scope && !is_pending).then(||view!{<span class="pill">{t("待关联项目","Project not assigned")}</span>})}
                                                                     {c.guidance.reviewed.then(||view!{<span class="pill ok">{t("模型已复核","Model reviewed")}</span>})}
                                                                     {is_flow.then(||view!{<span class="pill warn">{t("根据操作推断","From activity")}</span>})}
                                                                     {is_shared.then(||view!{<span class="pill warn">{t("跨项目共享建议","Proposed across projects")}</span>})}
@@ -2027,7 +2086,8 @@ fn App() -> impl IntoView {
                                                                                 let ed = get_ed(&ca, &da);
                                                                                 let scs: Vec<String> = ed.scenes_csv.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
                                                                                 let id = ca.clone();
-                                                                                let msg = if ed.skill_slug.is_empty(){t("已批准入库","Approved")}else{t("已保存为 Skill","Saved as Skill")}.to_string();
+                                                                                let msg = if library_only(){t("已收藏。可在「经验与调用」里指定项目。","Saved. Assign a project under Experience.")}
+                                                                                else if ed.skill_slug.is_empty(){t("已批准入库","Approved")}else{t("已保存为 Skill","Saved as Skill")}.to_string();
                                                                                 spawn_local(async move {
                                                                                     if let Err(e)=crate::ux::read_response(Request::post(&format!("/api/inbox/{id}/approve"))
                                                                                         .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": scs, "kind": ed.kind, "priority": ed.priority,"promote_as_skill":ed.skill_slug}))
@@ -2039,7 +2099,7 @@ fn App() -> impl IntoView {
                                                                                     fetch_inbox();
                                                                                     fetch_overview();
                                                                                 });
-                                                                            }>{move || t("批准", "Approve")}</button>
+                                                                            }>{move || if library_only(){t("仅收藏","Save locally")}else{t("批准", "Approve")}}</button>
                                                                             <button class="btn secondary xs" on:click=move |_| {
                                                                                 let target = ce.clone();
                                                                                 set_inbox_expanded_edit.update(|cur| {
@@ -2081,6 +2141,38 @@ fn App() -> impl IntoView {
                                                             </div>
                                                         })}
                                                     </div>
+
+                                                    {(needs_scope && is_pending && !is_hint).then(||view!{
+                                                        <div class="pc-pick-project">
+                                                            <div>
+                                                                <strong>{move||t("适用范围","Where to use this")}</strong>
+                                                                <div class="subtle">{move||{
+                                                                    let draft=scope_draft();
+                                                                    if draft.share_across_projects {
+                                                                        t("批准后，接入所选场景的工具可以在所有项目中使用这条建议。","After approval, tools in these scenes can use this in all projects.")
+                                                                    } else if draft.assigned_project().is_some() {
+                                                                        t("批准后仅用于这个项目，目录不会发给模型。","Use in this project only. The directory stays local.")
+                                                                    } else {
+                                                                        t("请确认项目范围。留空仅收藏，工具暂时无法使用。","Check the project scope. Leave blank to save without sharing with tools.")
+                                                                    }
+                                                                }}</div>
+                                                            </div>
+                                                            <div class="pc-pick-controls">
+                                                                <Show when=move||!demo.get()>
+                                                                    <input type="text" aria-label=move||t("项目绝对路径","Absolute project path")
+                                                                        placeholder=move||t("粘贴项目目录的绝对路径","Paste the absolute project path")
+                                                                        prop:value=move||scope_draft().project_dir disabled=move||scope_draft().share_across_projects
+                                                                        on:input=move|ev|set_inbox_edits.update(|m|m.entry(scope_key.get_value()).or_insert_with(||scope_default.get_value()).project_dir=event_target_value(&ev))/>
+                                                                </Show>
+                                                                <label class="row-start">
+                                                                    <input type="checkbox" prop:checked=move||scope_draft().share_across_projects
+                                                                        on:change=move|ev|set_inbox_edits.update(|m|m.entry(scope_key.get_value()).or_insert_with(||scope_default.get_value()).share_across_projects=event_target_checked(&ev))/>
+                                                                    {move||t("允许跨项目共享","Share across projects")}
+                                                                    <span class="pill">{move||scope_draft().scenes_csv}</span>
+                                                                </label>
+                                                            </div>
+                                                        </div>
+                                                    })}
 
                                                     {move||matches.get().get(&cid_compare).cloned().map(|old|{
                                                         let old_id=old["id"].as_str().unwrap_or_default().to_string();
@@ -2197,13 +2289,13 @@ fn App() -> impl IntoView {
                                                                      <input type="text" prop:value=move||draft().rationale on:input=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).rationale=event_target_value(&ev))/>
                                                                      </label>
                                                                     </div>
-                                                                    <Show when=move||!demo.get()>
+                                                                    <Show when=move||!demo.get() && !needs_scope>
                                                                         <label class="field-group">{move||t("指定项目目录 · 留空保留现状","Project path · blank keeps current scope")}
                                                                             <input type="text" placeholder="/path/to/project" prop:value=move||draft().project_dir disabled=move||draft().share_across_projects
                                                                                 on:input=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).project_dir=event_target_value(&ev))/>
                                                                         </label>
                                                                     </Show>
-                                                                    {is_project.then(||view!{<label class="row-start">
+                                                                    {(is_project && !needs_scope).then(||view!{<label class="row-start">
                                                                         <input type="checkbox" prop:checked=move||draft().share_across_projects on:change=move|ev|set_inbox_edits.update(|m|m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value()).share_across_projects=event_target_checked(&ev))/>
                                                                         {move||t("解除项目限制，批准后对所选场景的所有项目生效","On approval, share this across every project in the selected scenes")}
                                                                     </label>})}
@@ -2309,7 +2401,7 @@ fn App() -> impl IntoView {
                                 <div class="card">
                                     <div class="row" style="margin-bottom:14px;">
                                         <div>
-                                            <h3 style="margin:0;">{move || t("AI 提炼模型", "LLM Distiller Provider")}</h3>
+                                            <h3 style="margin:0;">{move || t("选择默认提炼方式", "Default distillation method")}</h3>
                                             <div class="subtle">{move || t("选择用于整理经验的模型。只有批准后的建议才会用于后续任务。", "Choose how to distill experience. Only approved suggestions are used in future tasks.")}</div>
                                         </div>
                                         <div class="row-start" style="gap:5px;" class:pc-hidden=move||distill_cfg.get().cli()>
@@ -2349,29 +2441,58 @@ fn App() -> impl IntoView {
                                     </div>
 
                                     <div class="model-modes" role="group" aria-label=move||t("提炼方式","Distillation method")>
-                                        {["api","codex","claude-code"].into_iter().map(|id|{
+                                        {["api","codex","claude-code","antigravity"].into_iter().map(|id|{
                                             view!{<button type="button" data-provider=id class="model-mode" class:selected=move||distill_cfg.get().provider==id
                                                 aria-pressed=move||if distill_cfg.get().provider==id{"true"}else{"false"}
                                                 on:click=move |_|{
                                                     set_settings_dirty.set(true);
                                                     set_new_key.set(String::new());set_remove_key.set(false);
                                                     set_distill_cfg.update(|c|{
-                                                        if c.provider!=id && id!="api"{c.cli_model.clear();c.semantic_review=true;c.enabled=true;}
+                                                        if c.provider!=id{
+                                                            c.auto_sync_interval_minutes=0;
+                                                            c.via_binding=id!="api" && bindings.with_untracked(|bs|bs.iter().any(|b|b.enabled&&b.harness==id));
+                                                            if id!="api"{c.cli_model.clear();c.semantic_review=true;c.enabled=true;}
+                                                            else{c.enabled=false;c.semantic_review=false;}
+                                                        }
                                                         c.provider=id.into();
                                                     })
                                                 }>
-                                                <strong>{move||match id{"codex"=>"Codex CLI","claude-code"=>"Claude Code",_=>t("模型 API","Model API")}}</strong>
-                                                <span class="subtle">{move||if id=="api"{t("本地或远程服务","Local or remote")}else if (id=="codex"&&native_status.get().0)||(id=="claude-code"&&native_status.get().1){t("已检测到命令","CLI detected")}else{t("未检测到命令","CLI not found")}}</span>
+                                                <strong>{move||if id=="api"{t("模型 API","Model API")}else{provider_name(id)}}</strong>
+                                                <span class="subtle">{move||{
+                                                    if id=="api"{t("本地或远程服务","Local or remote")}
+                                                    else if !native_status.with(|s|s.get(id)==Some(&true)){t("未检测到命令","CLI not found")}
+                                                    else if bindings.with(|bs|bs.iter().any(|b|b.enabled&&b.harness==id)){t("已挂载 · 可测试","Connected · test available")}
+                                                    else{t("已检测到命令","CLI detected")}
+                                                }}</span>
                                             </button>}
                                         }).collect_view()}
                                     </div>
                                     <Show when=move||distill_cfg.get().cli()>
                                         <div class="field-group pc-model-name">
+                                            <label class="pc-review-opt">
+                                                <input id="pc-use-binding" type="checkbox" prop:checked=move||distill_cfg.get().via_binding
+                                                    disabled=move||!distill_cfg.get().via_binding && !bindings.with(|b|b.iter().any(|v|v.enabled&&v.harness==distill_cfg.get().provider))
+                                                    on:change=move|ev|{
+                                                        set_settings_dirty.set(true);set_distill_cfg.update(|c|{c.via_binding=event_target_checked(&ev);c.auto_sync_interval_minutes=0;});
+                                                    }/>
+                                                <span><strong>{move||t("跟随工具挂载","Use this connection")}</strong>
+                                                <small>{move||{
+                                                    let cfg=distill_cfg.get();
+                                                    if bindings.with(|bs|bs.iter().any(|b|b.harness==cfg.provider&&b.enabled)){
+                                                        t("只提供已授权的场景。断开后停止。定时采集只读该工具的会话。","Use authorized scenes. Detaching stops calls. Scheduled scans use only this tool.")
+                                                    }else if cfg.via_binding{
+                                                        t("挂载已断开。请先重新接入，或手动切换为独立命令。","Connection lost. Reconnect or explicitly choose standalone CLI mode.")
+                                                    }else{
+                                                        t("当前使用独立命令。接入工具后可限制提炼范围。","Standalone CLI. Connect the tool to scope its suggestions.")
+                                                    }
+                                                }}</small></span>
+                                            </label>
                                             <label for="pc-cli-model" class="field-label">{move||t("模型 ID · 可选","Model ID · optional")}</label>
                                             <input id="pc-cli-model" type="text" prop:value=move||distill_cfg.get().cli_model
                                                 placeholder=move||t("留空使用 CLI 默认模型","Use the CLI default")
                                                 on:input=move|ev|{set_settings_dirty.set(true);set_distill_cfg.update(|c|c.cli_model=event_target_value(&ev));}/>
-                                            <p class="subtle">{move||t("使用本机命令的登录状态，无需另填密钥。测试和提炼可能消耗额度，内容会交给所选模型服务。仅检测到命令不代表已登录。","Uses your CLI sign-in. Tests and extraction may use your model quota and send data to the provider. Detection does not confirm login.")}</p>
+                                            <Show when=move||distill_cfg.get().provider=="antigravity"><p class="subtle">{move||t("使用 agy 或 T3 管理的 Antigravity CLI。该工具可能保留会话记录。","Uses agy or the T3-managed Antigravity CLI. It may keep a transcript.")}</p></Show>
+                                            <p class="subtle">{move||t("使用工具已登录的账户创建独立任务，无需另填 API 密钥。消息会交给该工具的模型服务，可能消耗额度。","Uses your CLI sign-in. Tests and extraction may use your model quota and send data to the provider. Detection does not confirm login.")}</p>
                                         </div>
                                     </Show>
                                     <div class="form-grid provider-config" class:use-cli=move||distill_cfg.get().cli()>
@@ -2464,32 +2585,31 @@ fn App() -> impl IntoView {
                                                 {move || if distill_cfg.get().cli(){t("使用 CLI 登录","CLI login")}else if keychain_ready.get() && !remove_key.get(){t("已存入钥匙串","In keychain")}else if env_key_present.get() { t("环境变量可用", "Env key ready") } else { t("本地服务可免密钥","Optional for local servers") }}
                                             </span>
                                         </div>
-                                        <button class="btn secondary sm" on:click=move |_| {
-                                            let cfg = distill_cfg.get();
-                                            let key=new_key.get();
-                                            let clear=remove_key.get();
-                                            let is_zh = lang.get() == Lang::Zh;
-                                            set_toast.set(Some(t("正在测试 LLM 连通性...", "Testing LLM connection...").into()));
+                                        <button class="btn secondary sm" disabled=move||testing.get() on:click=move |_| {
+                                            if testing.get_untracked(){return;}
+                                            let cfg = distill_cfg.get_untracked();
+                                            let key=if cfg.cli(){String::new()}else{new_key.get_untracked()};
+                                            let request=json!({"distill":cfg,"api_key":key,"clear_key":remove_key.get_untracked()});
+                                            let id=cfg.connection_id();
+                                            let is_zh = lang.get_untracked() == Lang::Zh;
+                                            connection_result.set(None);
+                                            testing.set(true);
                                             spawn_local(async move {
-                                                match Request::post("/api/settings/test-llm")
-                                                    .json(&json!({"distill": cfg,"api_key":key,"clear_key":clear}))
-                                                    .unwrap()
-                                                    .send()
-                                                    .await
-                                                {
-                                                    Ok(r) if r.ok() => {
-                                                        let reply = r.json::<Value>().await.ok().and_then(|v| v["reply"].as_str().map(String::from)).unwrap_or_else(|| "OK".into());
-                                                        set_toast.set(Some(if is_zh { format!("LLM 连通成功：{reply}") } else { format!("LLM OK: {reply}") }));
-                                                    }
-                                                    Ok(r) => {
-                                                        let err = r.json::<Value>().await.ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "Error".into());
-                                                        set_toast.set(Some(if is_zh { format!("连接失败：{err}") } else { format!("Failed: {err}") }));
-                                                    }
-                                                    Err(e) => set_toast.set(Some(format!("{e}"))),
+                                                let result=ux::post("/api/settings/test-llm",request).await.map(|v| {
+                                                    let reply=v["reply"].as_str().unwrap_or("OK");
+                                                    if is_zh {format!("LLM 连通成功 · {reply}")}else{format!("LLM OK · {reply}")}
+                                                });
+                                                if testing.try_set(false).is_none() && distill_cfg.get_untracked().connection_id()==id {
+                                                    set_toast.set(Some(match &result {Ok(v)|Err(v)=>v.clone()}));
+                                                    connection_result.set(Some((id,result)));
                                                 }
                                             });
-                                        }>{move || t("测试连通性", "Test Connection")}</button>
+                                        }>{move || if testing.get(){t("验证中…","Testing…")}else{t("测试连通性", "Test Connection")}}</button>
                                     </div>
+                                    {move||connection_result.get().filter(|(id,_)|*id==distill_cfg.get().connection_id()).map(|(_,r)|{
+                                        let class=if r.is_ok(){"feedback ok pc-connection-result"}else{"feedback error pc-connection-result"};
+                                        view!{<div role="status" class=class>{match r {Ok(v)|Err(v)=>v}}</div>}
+                                    })}
                                 </div>
 
                                 <div class="card">

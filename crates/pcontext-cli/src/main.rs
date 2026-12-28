@@ -48,6 +48,9 @@ struct Cli {
 enum Commands {
     /// Try synthetic tools, example files and review suggestions in a temporary profile
     Demo {
+        /// Enable explicit passage previews with installed clients using a disposable library.
+        #[arg(long)]
+        with_tools: bool,
         /// Print the private one-time URL instead of opening the browser
         #[arg(long)]
         no_open: bool,
@@ -496,14 +499,28 @@ enum VaultAction {
 enum NativeProvider {
     Codex,
     ClaudeCode,
+    #[value(alias = "agy", alias = "ant")]
+    Antigravity,
+}
+impl From<NativeProvider> for pcontext_core::ModelSource {
+    fn from(provider: NativeProvider) -> Self {
+        match provider {
+            NativeProvider::Codex => Self::Codex,
+            NativeProvider::ClaudeCode => Self::ClaudeCode,
+            NativeProvider::Antigravity => Self::Antigravity,
+        }
+    }
 }
 #[derive(Debug, Args)]
 struct InferenceArgs {
     /// Use the selected installed CLI with its own login, for this invocation only.
     #[arg(long, value_enum)]
     provider: Option<NativeProvider>,
+    /// Send through a connected tool, enforcing its scene scope and connection lifetime.
+    #[arg(long, value_enum, conflicts_with = "provider")]
+    via: Option<NativeProvider>,
     /// Optional CLI model ID. By default the CLI chooses.
-    #[arg(long, requires = "provider")]
+    #[arg(long)]
     model: Option<String>,
     /// Independently review every candidate against the original source (extra call).
     #[arg(long)]
@@ -516,22 +533,23 @@ impl InferenceArgs {
         use_env: bool,
     ) -> Result<Option<pcontext_distill::LlmDistillConfig>> {
         use pcontext_distill::LlmDistillConfig as Model;
-        let mut cfg = if let Some(p) = self.provider {
+        if self.model.is_some() && self.via.is_none() && self.provider.is_none() {
+            bail!("--model requires --provider or --via")
+        }
+        let mut cfg = if let Some(p) = self.via.or(self.provider) {
             if use_env {
-                bail!("Choose --provider or --use-env")
+                bail!("Choose --provider, --via or --use-env")
             }
-            Model::cli(
-                match p {
-                    NativeProvider::Codex => pcontext_core::ModelSource::Codex,
-                    NativeProvider::ClaudeCode => pcontext_core::ModelSource::ClaudeCode,
-                },
-                self.model.as_deref().unwrap_or_default(),
-            )
+            let model = self.model.as_deref().unwrap_or_default();
+            if self.via.is_some() {
+                Model::mounted(store, p.into(), model)?
+            } else {
+                Model::cli(p.into(), model)
+            }
         } else if use_env {
             Model::from_env().context("No provider environment configured")?
         } else if self.review.is_some() {
-            Model::from_hub_or_env(&store.load_config()?.distill)
-                .context("Configure a model first")?
+            Model::configured(store, &store.load_config()?.distill)?
         } else {
             return Ok(None);
         };
@@ -562,9 +580,9 @@ struct SyncArgs {
     /// Preview extracted candidates without queuing into Inbox or updating cursors
     #[arg(long)]
     dry_run: bool,
-    /// Max recent sessions to scan per harness
-    #[arg(long, default_value_t = 20)]
-    max_sessions: usize,
+    /// Recent sessions per source. Defaults to 1 with a connected tool, 20 otherwise.
+    #[arg(long)]
+    max_sessions: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -901,8 +919,12 @@ fn test_mcp(store: &PContextStore, binding: &str, as_json: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Commands::Demo { no_open } = cli.command {
-        return demo::launch(no_open);
+    if let Commands::Demo {
+        no_open,
+        with_tools,
+    } = cli.command
+    {
+        return demo::launch(no_open, with_tools);
     }
     let store = open_store(cli.home)?;
 
@@ -1988,10 +2010,10 @@ fn main() -> Result<()> {
             store.ensure_initialized()?;
             let cfg = match inference.config(&store, false)? {
                 Some(c) => c,
-                None => pcontext_distill::LlmDistillConfig::from_hub_or_env(
+                None => pcontext_distill::LlmDistillConfig::configured(
+                    &store,
                     &store.load_config()?.distill,
-                )
-                .context("Choose --provider or configure a model first")?,
+                )?,
             };
             let output = if test {
                 serde_json::json!({"reply":pcontext_distill::test_llm_connection(&cfg)?,"model":cfg.label()})
@@ -2000,7 +2022,7 @@ fn main() -> Result<()> {
                 io::stdin().lock().take(14_001).read_to_string(&mut input)?;
                 serde_json::to_value(pcontext_distill::distill_text(
                     &input,
-                    &store.list_scenes()?,
+                    &cfg.scenes(&store)?,
                     &cfg,
                 )?)?
             };

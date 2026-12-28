@@ -12,6 +12,8 @@ use crate::harvest::{HarvestedSession, SessionTurn};
 #[derive(Clone)]
 pub struct LlmDistillConfig {
     pub provider: ModelSource,
+    pub binding: Option<native::Mount>,
+    pub progress: Option<std::sync::Arc<native::Progress>>,
     pub semantic_review: bool,
     pub base_url: String,
     pub api_key: String,
@@ -31,12 +33,47 @@ impl LlmDistillConfig {
     pub fn cli(provider: ModelSource, model: &str) -> Self {
         Self {
             provider,
+            binding: None,
+            progress: None,
             semantic_review: true,
             model: model.trim().to_owned(),
             base_url: String::new(),
             api_key: String::new(),
         }
     }
+    pub fn mounted(
+        store: &pcontext_core::PContextStore,
+        provider: ModelSource,
+        model: &str,
+    ) -> Result<Self> {
+        let mut cfg = Self::cli(provider, model);
+        cfg.binding = Some(native::Mount::load(store, provider)?);
+        Ok(cfg)
+    }
+
+    pub fn configured(
+        store: &pcontext_core::PContextStore,
+        settings: &pcontext_core::DistillSettings,
+    ) -> Result<Self> {
+        if settings.via_binding && settings.enabled {
+            let mut cfg = Self::mounted(store, settings.provider, &settings.cli_model)?;
+            cfg.semantic_review = settings.semantic_review;
+            return Ok(cfg);
+        }
+        Self::from_hub_or_env(settings).ok_or_else(|| DistillError::Distill(
+            "请先在设置启用模型或选择已挂载工具 / Configure a model in Settings or select a connected tool.".into()
+        ))
+    }
+
+    pub fn scenes(&self, store: &pcontext_core::PContextStore) -> Result<Vec<Scene>> {
+        let mut scenes = store.list_scenes()?;
+        if let Some(mount) = &self.binding {
+            mount.check(self.provider)?;
+            scenes.retain(|s| mount.scenes.contains(&s.id));
+        }
+        Ok(scenes)
+    }
+
     pub fn label(&self) -> String {
         if self.provider == ModelSource::Api {
             return self.model.clone();
@@ -71,7 +108,7 @@ impl LlmDistillConfig {
 
     /// The disabled state is an explicit local-only choice, even if another app set a key.
     pub fn from_hub_or_env(settings: &pcontext_core::DistillSettings) -> Option<Self> {
-        if !settings.enabled {
+        if !settings.enabled || settings.via_binding {
             return None;
         }
         if settings.provider != ModelSource::Api {
@@ -97,6 +134,8 @@ impl LlmDistillConfig {
         }
         Some(Self {
             provider: ModelSource::Api,
+            binding: None,
+            progress: None,
             semantic_review: settings.semantic_review,
             base_url: settings.base_url.trim().into(),
             api_key,
@@ -120,6 +159,8 @@ impl LlmDistillConfig {
             }
             return Some(Self {
                 provider: ModelSource::Api,
+                binding: None,
+                progress: None,
                 semantic_review: false,
                 base_url,
                 api_key,
@@ -130,6 +171,8 @@ impl LlmDistillConfig {
             if !key.trim().is_empty() {
                 return Some(Self {
                     provider: ModelSource::Api,
+                    binding: None,
+                    progress: None,
                     semantic_review: false,
                     base_url: "https://api.deepseek.com/v1".into(),
                     api_key: key,
@@ -141,6 +184,8 @@ impl LlmDistillConfig {
             if !key.trim().is_empty() {
                 return Some(Self {
                     provider: ModelSource::Api,
+                    binding: None,
+                    progress: None,
                     semantic_review: false,
                     base_url: "https://api.openai.com/v1".into(),
                     api_key: key,
@@ -430,6 +475,9 @@ fn extract_messages(
     if cfg.provider != ModelSource::Api {
         input["has_project"] = json!(project.is_some());
         system.push_str(include_str!("native-fields.txt"));
+        if cfg.binding.is_some() {
+            system.push_str("\nOnly use scenes in available_scenes. Omit a suggestion if its appropriate scene is unavailable. Never move unrelated personal details into shared or coding scenes. 只使用提供的场景。缺少匹配场景时跳过该条，不要扩大可见范围。\n");
+        }
     }
     if messages.iter().any(|m| has_optional_terms(m)) {
         system.push_str("\n可选条件容易误读。对于包含“不必”、“无需”、“可以不”、“可选”、optional 等词的稳定偏好，务必在 body 中原样保留同样的情态词。可选不是拒绝，也不是事实描述。最安全的做法是将表达该条件的完整证据原句复制到 body，包括并列的硬性条件，原话中不相关的临时请求要排除。示例：用户说‘寄件不必加急，必须能追踪。’，body 直接写‘寄件不必加急，必须能追踪。’。Preserve the original modality, including the exact word optional in English.\n");
@@ -748,8 +796,11 @@ fn validated_candidate(
     if !matches!(dto.scope.as_str(), "" | "project" | "scene") {
         return None;
     }
-    // Treat inferred engineering experience conservatively even if a model proposed global use.
-    let scoped = dto.scope == "project" || (project.is_some() && dto.scenes[0] == "coding");
+    // A connected coding client must not make a repository rule global just
+    // because a pasted passage carries no working directory. Reviewers can
+    // assign it or explicitly share it, even if the model suggested "scene".
+    let scoped = dto.scope == "project"
+        || (dto.scenes[0] == "coding" && (project.is_some() || cfg.binding.is_some()));
     let clean_span = |text: &str| {
         let span = text.trim();
         if !span.is_empty() && evidence.contains(span) && !complete_quote(evidence, span) {

@@ -40,6 +40,8 @@ fn disabled_is_local_and_only_a_real_provider_reply_passes() {
         });
         let cfg = LlmDistillConfig {
             provider: pcontext_core::ModelSource::Api,
+            binding: None,
+            progress: None,
             semantic_review: false,
             base_url,
             model: "fixture".into(),
@@ -89,7 +91,7 @@ fn later_turns_rescan_and_same_second_edits_are_seen_even_with_an_invalid_neighb
     let opts = SyncOptions {
         llm_config: Some(model),
         offline_only: true,
-        max_sessions_per_harness: 1,
+        max_sessions_per_harness: Some(1),
         ..Default::default()
     };
     let run = |opts: &SyncOptions| run_sync(&store, &registry, home.path(), opts).unwrap();

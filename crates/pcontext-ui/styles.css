@@ -1243,6 +1243,34 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 .demo-end {max-width:530px;margin:12vh auto;line-height:1.7;}
 
 /* Model-only review. Evidence stays separate from the proposed library text. */
+/* Connected tools can process a passage without changing the saved provider. */
+.harness-footer .row,.harness-footer .row-start {flex-wrap:wrap;}
+.btn.ghost.dispatch-shortcut {color:var(--accent-fg);}
+.pc-source-field{gap:8px;display:flex;align-items:center;min-width:0;max-width:100%;}
+.pc-source-field>span{flex-shrink:0;}
+.pc-binding-info{font-weight:500;overflow-wrap:anywhere;word-break:normal;}
+.pc-dispatch {margin:0 0 14px;padding:15px 17px;border-radius:var(--radius-md);background:var(--surface);border:1px solid var(--border);}
+.pc-dispatch-line,.pc-executors,.pc-executor {display:flex;align-items:center;gap:8px;}
+.pc-dispatch-line,.pc-executors {flex-wrap:wrap;min-width:0}
+.pc-dispatch-line>strong {font-size:13px;margin-right:5px;}
+.pc-executor {background:var(--bg-subtle);color:var(--text-secondary);border:1px solid var(--border);padding:7px 11px;border-radius:9px;cursor:pointer;font:inherit;font-size:12px;font-weight:550;min-height:35px;overflow-wrap:anywhere;}
+.pc-executor:hover:not(:disabled){border-color:var(--accent-border);color:var(--accent-fg);}
+.pc-executor.selected {color:var(--accent-fg);background:var(--accent-soft);border-color:var(--accent);}
+.pc-tool-initial {display:inline-grid;place-items:center;font:600 11px ui-monospace,monospace;width:18px;height:18px;border-radius:5px;flex-shrink:0;}
+.pc-executor[data-via=codex] .pc-tool-initial {background:var(--ok-soft);color:var(--ok-fg);}
+.pc-executor[data-via=antigravity] .pc-tool-initial {background:var(--accent-soft);color:var(--accent-fg);}
+.pc-executor[data-via=claude-code] .pc-tool-initial {background:var(--warn-soft);color:var(--warn-fg);}
+.pc-dispatch-meta {margin-top:12px;font-size:12px;line-height:1.55;color:var(--text-secondary);}
+.pc-dispatch-meta label{margin-left:auto;cursor:pointer;}
+.pc-dispatch p {margin:7px 0 0;line-height:1.65;}
+.pc-call-progress {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}
+.pc-connection-result {margin-top:9px;overflow-wrap:anywhere;}
+@media(max-width:820px) {
+  .pc-dispatch-meta label {margin-left:0}
+  .pc-dispatch {padding:12px;}
+  .pc-executor {padding:6px 8px;}
+  .pc-executors {gap:5px;}
+}
 .distill-tools,.distill-intro {display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;}
 .distill-intro p,.passage p {margin:5px 0 0;}
 .distill-intro div{flex:1 1 280px;}
@@ -1310,7 +1338,7 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 /* Model selection, event settings and the local experience inspector. */
 .pc-hidden,.provider-config.use-cli>.field-group:not(:last-child){display:none!important}
 .model-modes,.pc-pickers,.pc-task-line{display:grid;gap:10px;align-items:end;min-width:0;margin:12px 0}
-.model-modes{grid-template-columns:repeat(3,minmax(0,1fr))}
+.model-modes{grid-template-columns:repeat(4,minmax(0,1fr))}
 .model-mode{display:grid;text-align:left;border:1px solid var(--border-strong);background:var(--bg-subtle);color:var(--text);font:inherit;gap:4px;padding:12px 14px;border-radius:10px;cursor:pointer;line-height:1.45;overflow-wrap:anywhere}
 .model-mode:hover{background:var(--surface-hover)}
 .model-mode.selected{background:var(--accent-soft);color:var(--accent-fg);border-color:var(--accent)}
@@ -1323,6 +1351,25 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 .pc-edit-meta{margin:10px 0;font-size:12px}
 .pc-evidence{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
 .pc-evidence:empty{display:none}
+.pc-try-tools{margin:28px auto 0;max-width:960px}
+.pc-try-tools .page-header{gap:14px;flex-wrap:wrap}
+.pc-tool-shelf{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr));gap:14px}
+.pc-tool-shelf .harness-card{padding:21px;gap:13px;align-items:stretch}
+.pc-tool-shelf .row-start{gap:12px;font-size:15px}
+.pc-trial-status{font-size:12.5px;line-height:1.5;color:var(--text-secondary)}
+.pc-tool-shelf .dispatch-shortcut{justify-content:center;min-height:36px;margin-top:auto}
+.pc-tool-shelf .dispatch-shortcut:not(:disabled){background:var(--accent-soft);color:var(--accent-fg);border:1px solid var(--accent-border)}
+.pc-tool-shelf .dispatch-shortcut:hover:not(:disabled){background:var(--accent);color:#fff}
+.pc-trial-sample{margin:24px 0 0;padding:22px 24px;background:var(--surface);border:1px solid var(--border);border-radius:var(--radius-lg)}
+.pc-trial-sample blockquote{font-size:16px;line-height:1.85;border-left:3px solid var(--accent-border);padding-left:15px;margin:16px 0}
+.pc-trial-sample p{font-size:13px;line-height:1.7;color:var(--text-secondary);margin:0}
+.pc-pick-project{width:100%;display:flex;flex-wrap:wrap;gap:10px 24px;padding:12px 14px;border:1px solid var(--border);border-radius:10px;background:var(--bg-subtle);align-items:center;font-size:13px}
+.pc-pick-project>div{flex:1 1 285px;min-width:0}
+.pc-pick-project .subtle{margin-top:4px;line-height:1.6}
+.pc-pick-controls{display:grid;gap:8px}
+.pc-pick-controls input[type=text]{width:100%;min-width:0}
+.pc-pick-controls .row-start{flex-wrap:wrap;cursor:pointer;font-size:12px;gap:6px}
+.pc-pick-controls .pill{overflow-wrap:anywhere;white-space:normal}
 .pc-preview h3,.pc-library h3{display:flex;align-items:center;gap:8px;margin:0;font-size:15px}
 .pc-preview .icon{color:var(--accent-fg)}
 .pc-pickers{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -1353,8 +1400,13 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 .pc-clear{margin:16px 0 32px;flex-wrap:wrap;gap:6px}
 .pc-clear .subtle{flex:1 1 220px}
 @media(max-width:600px){
- .model-modes{grid-template-columns:1fr;gap:6px}
- .model-mode{display:flex;align-items:center;justify-content:space-between;padding:8px 10px}
+ .model-modes{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+ .model-mode{display:grid;align-content:start;gap:3px;padding:10px;min-height:68px;font-size:13px}
+ .model-mode .subtle{font-size:11.5px}
+ .pc-dispatch-line .pc-executors{width:100%}
+ .pc-executor{font-size:11.5px}
+ .pc-executors .pc-tool-initial{display:none}
+ .pc-dispatch-meta .pill{white-space:normal}
  .pc-pickers{grid-template-columns:minmax(0,1fr);gap:8px}
  .pc-task-line{gap:6px}
  .pc-task-line .btn{padding-inline:9px}

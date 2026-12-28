@@ -372,7 +372,7 @@ fn LessonRow(w: Workspace, item: Lesson) -> impl IntoView {
             </div>
             <div class="pc-evidence">
                 <span class="pill">{item.scenes.join(" · ")}</span>
-                {g.project.map(|p|view!{<span class="pill accent">{p.label()}</span>})}
+                {g.project.map(|p|view!{<span class="pill accent">{if p.unassigned(){t("仅收藏 · 编辑以指定项目","Saved only · edit to assign a project").to_string()}else{p.label()}}</span>})}
                 {g.reviewed.then(||view!{<span class="pill">{t("已复核","Reviewed")}</span>})}
                 {paused.then(||view!{<span class="pill warn">{t("已暂停","Paused")}</span>})}
                 {item.needs_review.then(||view!{<span class="pill warn">{t("建议复查","Review suggested")}</span>})}

@@ -2,11 +2,39 @@
 use crate::{routes::api_err, AppState};
 use axum::{extract::State, http::StatusCode, Json};
 use pcontext_core::{review::Seen, ContextKind, InboxCandidate, VaultAccess};
+use pcontext_distill::native::Progress;
 use pcontext_distill::{distill_text, LlmDistillConfig};
 use pcontext_vault::{RecordWrite, VaultItemKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+// The active call owns this handle. A completed or failed request leaves no
+// model input or answer in the registry, even if its browser tab disappears.
+pub(crate) type Calls = Arc<Mutex<std::collections::HashMap<uuid::Uuid, Weak<Progress>>>>;
+
+#[derive(Deserialize)]
+pub struct Ticket {
+    job_id: String,
+}
+
+fn running(state: &AppState, ticket: &Ticket) -> Option<Arc<Progress>> {
+    let id = uuid::Uuid::parse_str(&ticket.job_id).ok()?;
+    state.calls.lock().ok()?.get(&id)?.upgrade()
+}
+
+pub async fn status(State(state): State<AppState>, Json(ticket): Json<Ticket>) -> Json<Value> {
+    Json(json!({"phase":running(&state,&ticket).map(|p|p.phase())}))
+}
+
+pub async fn cancel(State(state): State<AppState>, Json(ticket): Json<Ticket>) -> Json<Value> {
+    let operation = running(&state, &ticket);
+    if let Some(job) = &operation {
+        job.cancel();
+    }
+    Json(json!({"cancelled":operation.is_some()}))
+}
 
 const PREVIEW_TTL: Duration = Duration::from_secs(600);
 
@@ -14,52 +42,126 @@ pub(crate) struct Preview {
     id: String,
     created: Instant,
     suggestions: Vec<InboxCandidate>,
+    mount: Option<pcontext_distill::native::Mount>,
     rejected: usize,
     filtered: usize,
+}
+
+/// A confirmed target is shared by passage preview and session sync. The one-shot
+/// route only accepts known harness IDs. It never accepts an executable, shell
+/// arguments, arbitrary URL or account from a browser request.
+#[derive(Default, Deserialize)]
+pub(crate) struct Delivery {
+    pub expected_endpoint: Option<String>,
+    expected_model: Option<String>,
+    #[serde(default)]
+    expected_review: bool,
+    via: Option<String>,
+    job_id: Option<String>,
+    expected_binding_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Delivery {
+    pub(crate) fn explicit(&self) -> bool {
+        self.expected_endpoint.is_some() || self.via.is_some()
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        store: &pcontext_core::PContextStore,
+        calls: &Calls,
+    ) -> pcontext_distill::Result<LlmDistillConfig> {
+        use pcontext_distill::DistillError;
+        let mut cfg = store.load_config()?.distill;
+        if let Some(id) = &self.via {
+            let provider = pcontext_core::ModelSource::for_harness(id).ok_or_else(|| {
+                DistillError::Distill("不支持该提炼工具 / Unsupported tool".into())
+            })?;
+            if !cfg.enabled || cfg.provider != provider {
+                cfg.cli_model.clear();
+            }
+            cfg.enabled = true;
+            cfg.provider = provider;
+            cfg.via_binding = true;
+            cfg.semantic_review = self.expected_review;
+        }
+        let (endpoint, model) = cfg.destination();
+        if !cfg.enabled
+            || self.expected_endpoint.as_deref() != Some(endpoint)
+            || self.expected_model.as_deref() != Some(model)
+            || self.expected_review != cfg.semantic_review
+        {
+            return Err(DistillError::Distill(
+                "提炼设置已变更，请重新确认 / Model settings changed. Review and try again.".into(),
+            ));
+        }
+        let mut target = LlmDistillConfig::configured(store, &cfg)?;
+        if let Some(mount) = &target.binding {
+            if self.expected_binding_at != mount.projected_at() {
+                return Err(DistillError::Distill(
+                    "工具挂载已变更，请刷新后重试 / Connection changed. Refresh and try again."
+                        .into(),
+                ));
+            }
+        }
+        if let Some(id) = &self.job_id {
+            let id = uuid::Uuid::parse_str(id)
+                .map_err(|_| DistillError::Distill("Invalid request ID".into()))?;
+            if target.provider == pcontext_core::ModelSource::Api {
+                return Err(DistillError::Distill("Expected a native tool".into()));
+            }
+            let job = Arc::new(Progress::default());
+            let mut registry = calls
+                .lock()
+                .map_err(|_| DistillError::Distill("Progress unavailable".into()))?;
+            registry.retain(|_, value| value.strong_count() > 0);
+            if !registry.is_empty() {
+                return Err(DistillError::Distill(
+                    "已有工具正在提炼，请等待或先停止 / Another tool request is running.".into(),
+                ));
+            }
+            registry.insert(id, Arc::downgrade(&job));
+            target.progress = Some(job);
+        }
+        Ok(target)
+    }
 }
 
 #[derive(Deserialize)]
 pub struct Passage {
     text: String,
-    expected_model: String,
-    #[serde(default)]
-    expected_review: bool,
-    expected_endpoint: String,
+    #[serde(flatten)]
+    delivery: Delivery,
 }
 
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 pub async fn preview(State(state): State<AppState>, Json(input): Json<Passage>) -> Reply {
+    if state.demo_end.is_some()
+        && (!state.demo_tools || input.delivery.via.is_none() || input.delivery.job_id.is_none())
+    {
+        return Err(api_err(
+            StatusCode::FORBIDDEN,
+            "Select a connected tool for this trial",
+        ));
+    }
     let store = state.store.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let cfg = store
-            .load_config()
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?
-            .distill;
-        if !cfg.enabled
-            || cfg.destination()
-                != (
-                    input.expected_endpoint.as_str(),
-                    input.expected_model.as_str(),
-                )
-            || cfg.semantic_review != input.expected_review
-        {
-            return Err(api_err(
-                StatusCode::CONFLICT,
-                "请先保存模型配置并重新确认 / Save and confirm model settings first.",
-            ));
-        }
-        let model = LlmDistillConfig::from_hub_or_env(&cfg).ok_or_else(|| {
-            api_err(
-                StatusCode::BAD_REQUEST,
-                "请检查模型地址和密钥 / Check the model endpoint and API key.",
-            )
-        })?;
-        let scenes = store
-            .list_scenes()
+    let calls = state.calls.clone();
+    let (result, mount) = tokio::task::spawn_blocking(move || {
+        let model = input
+            .delivery
+            .resolve(&store, &calls)
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+        let scenes = model
+            .scenes(&store)
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+        let result = distill_text(&input.text, &scenes, &model)
             .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-        distill_text(&input.text, &scenes, &model)
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))
+        if let Some(job) = &model.progress {
+            job.check()
+                .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+        }
+        Ok::<_, (StatusCode, Json<Value>)>((result, model.binding.clone()))
     })
     .await
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
@@ -72,6 +174,7 @@ pub async fn preview(State(state): State<AppState>, Json(input): Json<Passage>) 
         id,
         created,
         suggestions: result.candidates,
+        mount,
         rejected: result.rejected,
         filtered: result.filtered,
     });
@@ -92,14 +195,21 @@ fn current<'a>(
     slot: &'a mut Option<Preview>,
     id: &str,
 ) -> Result<&'a mut Preview, (StatusCode, Json<Value>)> {
-    slot.as_mut()
+    let current = slot
+        .as_mut()
         .filter(|p| p.id == id && p.created.elapsed() < PREVIEW_TTL)
         .ok_or_else(|| {
             api_err(
                 StatusCode::CONFLICT,
                 "预览已过期或已更新，请重新提炼 / Preview expired or changed. Distill again.",
             )
-        })
+        })?;
+    if let Some(mount) = &current.mount {
+        mount
+            .check_current()
+            .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
+    }
+    Ok(current)
 }
 
 #[derive(Deserialize)]

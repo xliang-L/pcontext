@@ -146,16 +146,48 @@ fn seed(home: &Path) -> Result<AppState> {
     Ok(state)
 }
 
-pub fn launch(no_open: bool) -> Result<()> {
+/// The interactive trial uses real clients but disposable mounts. No sample
+/// candidates or sessions are seeded, so every suggestion came from the model.
+fn tool_trial(home: &Path) -> Result<AppState> {
+    let store = PContextStore::new(home.join(".pcontext"));
+    store.init()?;
+    let mut cfg = store.load_config()?;
+    cfg.daemon_port = 0;
+    cfg.distill.enabled = false;
+    cfg.distill.auto_sync_interval_minutes = 0;
+    cfg.distill.api_key_env.clear();
+    store.save_config(&cfg)?;
+    let exe = super::current_bin_str();
+    let registry = AdapterRegistry::load(&store, home.to_path_buf(), exe.clone())?;
+    for id in ["codex", "claude-code", "antigravity"] {
+        let mut binding = HarnessBinding::new(id, vec!["coding".into()], VaultAccess::Deny);
+        let compiled = compile_for_binding(&store, &binding)?;
+        registry.attach_and_save(&store, &mut binding, &compiled)?;
+    }
+    let mut state = AppState::new(store, home.to_path_buf(), exe);
+    state.demo_end = Some(Arc::new(Notify::new()));
+    state.demo_tools = true;
+    Ok(state)
+}
+
+pub fn launch(no_open: bool, with_tools: bool) -> Result<()> {
     let temp = tempfile::Builder::new()
         .prefix("pcontext-demo-")
         .tempdir()?;
     let home = temp.path().canonicalize()?;
-    let state = seed(&home)?;
+    let state = if with_tools {
+        tool_trial(&home)?
+    } else {
+        seed(&home)?
+    };
+    let cancel = state.clone();
     let store = state.store.clone();
     let end = state.demo_end.clone().context("Demo session unavailable")?;
     let server = LocalDaemon::bind(state, "127.0.0.1:0".parse()?)?;
     let url = launch_url(&store)?;
+    if with_tools {
+        println!("工具提炼体验 · 点击发送后会调用已登录的工具，可能消耗额度。\nTool trial · sending a passage uses the selected client and may consume quota.");
+    }
     println!("PContext Demo · 临时体验，退出后清理示例。Press Ctrl+C or choose End demo to stop.");
     if no_open {
         println!("One-time login URL (90 seconds): {url}");
@@ -182,6 +214,7 @@ pub fn launch(no_open: bool) -> Result<()> {
             _=stop=>{},
             _=end.notified()=>tokio::time::sleep(Duration::from_millis(250)).await,
         }
+        cancel.stop_distillation();
         Ok::<_, anyhow::Error>(())
     })?;
     temp.close()?;
