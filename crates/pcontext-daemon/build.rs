@@ -6,8 +6,6 @@ fn main() {
     println!("cargo:rerun-if-changed=ui-dist");
     let dist = PathBuf::from("ui-dist");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut code =
-        String::from("fn embedded_ui(path: &str) -> Option<&'static [u8]> {\n match path {\n");
     let mut files: Vec<_> = fs::read_dir(&dist)
         .into_iter()
         .flatten()
@@ -36,6 +34,17 @@ fn main() {
         println!("cargo:warning={hint}");
     }
     println!("cargo:rerun-if-env-changed=PCONTEXT_CLI_ONLY");
+    if files.is_empty() {
+        // A fresh checkout has no Trunk output. Let the daemon serve its setup page.
+        fs::write(
+            out.join("web.rs"),
+            "fn embedded_ui(_: &str) -> Option<&'static [u8]> { None }\n",
+        )
+        .unwrap();
+        return;
+    }
+    let mut code =
+        String::from("fn embedded_ui(path: &str) -> Option<&'static [u8]> {\n match path {\n");
     for (i, path) in files.iter().enumerate() {
         let filename = path.file_name().unwrap().to_str().unwrap();
         let output = out.join(format!("web-{i}.gz"));
