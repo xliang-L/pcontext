@@ -48,6 +48,7 @@ jobs:
       - name: Exercise the shipped CLI and browser in disposable profiles
         run: |
           python3 tests/cli/smoke.py target/release/pcontext
+          python3 tests/cli/harnesses.py target/release/pcontext
           npm ci --prefix tests/ui --ignore-scripts --no-fund --no-audit
           CHROME_BIN="$(command -v google-chrome)" PCONTEXT_TEST_BIN="$PWD/target/release/pcontext" node tests/ui/smoke.mjs
       - name: Keep isolated screenshots on failure

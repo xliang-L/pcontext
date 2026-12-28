@@ -1,13 +1,17 @@
 pub mod builtins;
+mod cc_clients;
 pub mod discovery;
 mod dsh;
+mod editor_clients;
 pub mod error;
+mod json_config;
 mod mcp_config;
 pub mod projects;
 pub mod registry;
 pub mod skills_radar;
 pub mod surgical;
 pub mod types;
+mod vibe;
 
 pub use builtins::harness_templates;
 pub use discovery::{
@@ -118,8 +122,11 @@ mod tests {
 
         // Verify detection finds all 4 harnesses
         let detected = registry.detect_all();
-        assert_eq!(detected.len(), 4);
-        assert!(detected.iter().all(|d| d.installed));
+        assert_eq!(detected.iter().filter(|d| d.installed).count(), 4);
+        assert!(detected
+            .iter()
+            .filter(|d| d.source == AdapterSource::BuiltIn)
+            .all(|d| d.installed));
 
         // 1. Attach Claude Code (coding only -> should NOT link kyc-helper; should skip conflicting cargo-audit)
         let b_claude = HarnessBinding::new("claude-code", vec!["coding".into()], VaultAccess::Deny);

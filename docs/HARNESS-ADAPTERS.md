@@ -10,7 +10,7 @@ Paths beginning with `~/` use the OS user's home, even when the PContext store i
 | --- | --- | --- | --- |
 | `claude-code` | `~/.claude/CLAUDE.md` | `~/.claude/skills` | `~/.claude.json` → `mcpServers.pcontext` |
 | `codex` | `~/.codex/AGENTS.md` | `~/.codex/skills` | `~/.codex/config.toml` → `mcp_servers.pcontext` |
-| `antigravity` | `~/.gemini/GEMINI.md` | `~/.gemini/config/skills` | `~/.gemini/config/mcp_config.json` → `mcpServers.pcontext` |
+| `antigravity` | `~/.gemini/config/AGENTS.md` | `~/.gemini/config/skills` | `~/.gemini/config/mcp_config.json` → `mcpServers.pcontext` |
 | `dsh` | `~/.dsh/skills/pcontext-core/SKILL.md` | `~/.dsh/skills` | `~/.dsh/cordis.patch.yml` → Cordis insert row `mcp-pcontext` for the stdio client |
 
 [Antigravity's global MCP file](https://antigravity.google/docs/mcp/) lives in `~/.gemini/config/`. When reapplying a previous binding, PContext backs up the old file under `~/.gemini/antigravity/` and removes only an entry matching this profile's launch arguments. Preview the change first. The [global rules](https://antigravity.google/docs/rules/) and [skills](https://antigravity.google/docs/customization-discovery/?tab=cli) use separate paths.
@@ -26,29 +26,114 @@ Session collection reads matching local JSONL files and detects Zstandard from f
 | `antigravity` | `~/.gemini/antigravity/brain/**/.system_generated/logs/transcript.jsonl` and `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` |
 | `dsh` | `~/.dsh/sessions/*/*`, including extensionless streams |
 
-By default a sync reads up to 20 changed, readable sessions per source. Damaged files and malformed or oversized records produce warnings. Records over 8 MiB are skipped. The reader processes the whole stream and retains recent dialogue when it exceeds 16,384 turns or about 4 MiB of text. The model receives a smaller recent excerpt, in chronological order, up to 600 characters per turn and 14,000 bytes in total. Local filtering is best effort. Use `sync --offline` to keep content on your machine and `--rescan` to revisit unchanged sessions. A binding with `harvest.enabled = false` disables its collection. Unbound detected tools are eligible for manual and configured scheduled scans.
+By default a sync reads up to 20 changed, readable sessions per source. Damaged files and malformed or oversized records produce warnings. Records over 8 MiB are skipped. The reader processes the whole stream and retains recent dialogue when it exceeds 16,384 turns or about 4 MiB of text. The model receives a smaller recent excerpt, in chronological order, up to 600 characters per turn and 14,000 bytes in total. Local filtering is best effort. Use `sync --offline` to keep content on your machine and `--rescan` to revisit unchanged sessions. A binding with `harvest.enabled = false` disables its collection. Automatic discovery includes the four original tools and custom sources as before. New presets require a binding for default or scheduled collection. Selecting sources in the console or passing `--from` explicitly can include unbound presets.
 
 ## Optional presets
 
-Add these from **Add Harness** in the console. Confirm the path in the installed host before attaching. Existing custom adapters are kept across upgrades. If you previously saved a preset, compare the stored file under `adapters/` with the current paths. Detach before changing a target path. These presets do not collect sessions.
+Search all 53 entries by name or ID in **Tools**, including tools with no local files. Select scenes and preview before applying. **Add Tool** is for custom paths. A saved adapter takes priority over the bundled preset. Detach before changing paths. A non-default profile, container, remote host or editor can have different paths.
 
-| Tool | Instructions and skills | MCP |
-| --- | --- | --- |
-| [Cursor](https://cursor.com/guides/coding-agent-mcp) | Use **Agent Files** to project `AGENTS.md` in each repository. Global user rules stay in Cursor settings. Skills use `~/.cursor/skills`. | `~/.cursor/mcp.json`, `mcpServers.pcontext` |
-| Windsurf | `~/.codeium/windsurf/memories/global_rules.md` and `~/.codeium/windsurf/skills` | `~/.codeium/windsurf/mcp_config.json`, `mcpServers.pcontext` |
-| [OpenCode](https://opencode.ai/docs/mcp-servers/) | `~/.config/opencode/AGENTS.md` and `~/.config/opencode/skills` | `~/.config/opencode/opencode.json`, `mcp.pcontext` with `type = local` and a command array |
-| [Cline](https://docs.cline.bot/getting-started/config) | `~/.cline/rules/pcontext.md` and `~/.cline/skills` | [Shared settings](https://docs.cline.bot/mcp/mcp-overview) at `~/.cline/data/settings/cline_mcp_settings.json`, `mcpServers.pcontext`. When only the [legacy VS Code file](https://github.com/cline/cline/issues/13011) exists, the preset uses it. |
-| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions) | `~/.copilot/copilot-instructions.md` and `~/.copilot/skills` | [CLI configuration](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) at `~/.copilot/mcp-config.json`, `mcpServers.pcontext` with `type = local` and `tools = ["*"]`. The PContext server limits which tools are exposed. |
+在「工具与挂载」中搜索名称或 ID，未安装的工具也能预览。选好场景后确认应用，重启目标工具或打开新会话。命令行可用 `pcontext doctor` 查看完整目录和各项能力。下表中 `bundle` 表示按需加载的上下文技能包，`—` 表示没有配置该项。工具识别只检查文件路径，不代表客户端已经读取配置。
 
-Cline's legacy VS Code path ends in `Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json`. It is resolved under `~/Library/Application Support` on macOS, `~/.config` on Linux, and `~/AppData/Roaming` on Windows. A different editor, profile or installation directory can require a custom path.
+```bash
+pcontext doctor
+pcontext attach kimi --scenes coding --dry-run
+pcontext attach kimi --scenes coding
+pcontext mcp test --binding kimi
+pcontext detach kimi
+```
+
+### CC Switch coverage
+
+The catalog covers all 20 application types in the [CC Switch application list](https://github.com/farion1231/cc-switch/blob/ce808d425fad3a4bc1fecab286e06749cb2ff9c8/src-tauri/src/app_config.rs#L599-L620). PContext delivers personal context. It leaves provider switching, model credentials and proxy settings with the host. The four built-ins above plus the 16 primary entries below make up this set. Regional and legacy variants have their own IDs. See also the upstream [prompt paths](https://github.com/farion1231/cc-switch/blob/ce808d425fad3a4bc1fecab286e06749cb2ff9c8/src-tauri/src/prompt_files.rs), [skill roots](https://github.com/farion1231/cc-switch/blob/ce808d425fad3a4bc1fecab286e06749cb2ff9c8/src-tauri/src/services/skill.rs) and [MCP formats](https://github.com/farion1231/cc-switch/tree/ce808d425fad3a4bc1fecab286e06749cb2ff9c8/src-tauri/src/mcp).
+
+Paths are relative to the listed root unless they start with `~/` or `D/`. **D** means `~/Library/Application Support` on macOS, `~/AppData/Roaming` on Windows and `~/.config` on Linux. **✓** in the Skills column means `skills/`. A **bundle** lives in `skills/pcontext-core/SKILL.md`. The default MCP key is `mcpServers.pcontext`. For other maps the table gives the parent key.
+
+| Tool and ID | Root | Instructions | Skills | MCP |
+| --- | --- | --- | --- | --- |
+| [Claude Desktop](https://modelcontextprotocol.io/docs/develop/build-server) `claude-desktop` | `D/Claude` | — | — | `claude_desktop_config.json` |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) `gemini` | `~/.gemini` | `GEMINI.md` | ✓ | `settings.json` |
+| Grok Build CLI `grokbuild` | `~/.grok` | `AGENTS.md` | ✓ | `config.toml` → `mcp_servers` |
+| [OpenCode](https://opencode.ai/docs/mcp-servers/) `opencode` | `~/.config/opencode` | `AGENTS.md` | ✓ | `opencode.jsonc` if present, otherwise `opencode.json` → `mcp` |
+| [OpenClaw](https://docs.openclaw.ai/tools/mcp) `openclaw` | `~/.openclaw` | `workspace/AGENTS.md` | ✓ | `openclaw.json` → `mcp.servers` |
+| Hermes Agent `hermes` | `~/.hermes` | `SOUL.md` | ✓ | `config.yaml` → `mcp_servers` |
+| [Pi](https://pi.dev/docs/mcp) `pi` | `~/.pi/agent` | `AGENTS.md` | ✓ | `mcp.json` (native MCP) |
+| MiniMax Code `mcode` | `~/.minimax` | `AGENTS.md` (32 KiB max) | ✓ | `mcp.json` |
+| [Kimi Code](https://moonshotai.github.io/kimi-code/en/customization/mcp) `kimi` | `~/.kimi-code` | `AGENTS.md` | ✓ | `mcp.json` |
+| Oh My Pi `omp` | `~/.omp/agent` | `AGENTS.md` | ✓ | `mcp.json` |
+| [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers) `copilot` | `~/.copilot` | `copilot-instructions.md` | ✓ | `mcp-config.json`, local server with `tools = ["*"]` scoped by the binding |
+| WorkBuddy `workbuddy` | `~/.workbuddy` | bundle | ✓ | `mcp.json` |
+| [CodeBuddy CLI](https://www.codebuddy.ai/docs/cli/mcp) `codebuddy` | `~/.codebuddy` | `CODEBUDDY.md` | ✓ | first existing `.mcp.json`, `mcp.json`, `~/.codebuddy.json`. Defaults to `.mcp.json` |
+| ZCode `zcode` | `~/.zcode` | `AGENTS.md` | ✓ | `cli/config.json` → `mcp.servers` |
+| [Qoder CLI](https://docs.qoder.com/cli/mcp-reference) `qoder` | `~/.qoder` | `AGENTS.md` | ✓ | `settings.json` |
+| Step Code `stepcode` | `~/.stepcode` | `agent/AGENTS.md` | `agent/skills` | `config.toml` → `mcp_servers` |
+
+- [Kimi CLI (legacy)](https://moonshotai.github.io/kimi-cli/en/customization/mcp.html) `kimi-cli` uses `~/.kimi` with a bundle, skills and `mcp.json`. WorkBuddy AI `workbuddy-ai` uses `~/.workbuddy-ai` and Qoder CN `qoder-cn` uses `~/.qoder-cn`. WorkBuddy account-specific memory files stay untouched. Invoke the context skill when needed.
+- [OpenClaw’s default workspace](https://docs.openclaw.ai/concepts/agent-workspace) and shared skills can be visible to multiple agents. Review custom workspaces before attaching. On Windows Hermes uses `~/AppData/Local/hermes`.
+- Antigravity can read Gemini CLI's `GEMINI.md` as well as its own file. To keep Gemini's static rules out of that shared location, uncheck **Write instruction file** or use `pcontext attach gemini --scenes coding --instructions false`. Use `--instructions true` to turn writing back on. Reapply the old Antigravity binding first. PContext previews and backs up removal of its old block only when it finds the stored binding, matching launcher and Antigravity marker. User text stays intact.
+- A preset with multiple MCP filenames keeps its initial path until detach. After a host upgrade, compare the preview with its active file before resyncing. Changing the adapter ID can change the launcher format.
+
+### More editors and agents
+
+| Tool and ID | Root | Instructions | Skills | MCP |
+| --- | --- | --- | --- | --- |
+| [Cursor](https://cursor.com/guides/coding-agent-mcp) `cursor` | `~/.cursor` | project `AGENTS.md` via Agent Files | ✓ | `mcp.json` |
+| Windsurf `windsurf` | `~/.codeium/windsurf` | `memories/global_rules.md` | ✓ | `mcp_config.json` |
+| [Cline](https://docs.cline.bot/mcp/mcp-overview) `cline` | `~/.cline` | `rules/pcontext.md` | ✓ | `data/settings/cline_mcp_settings.json` or existing legacy VS Code file |
+| [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) `vscode`, `vscode-insiders` | `D/Code/User` or `D/Code - Insiders/User` | — | — | `mcp.json` → `servers` in Local mode. For Copilot CLI configuration use `copilot` |
+| [Zed](https://zed.dev/docs/ai/instructions) `zed` | `~/.config/zed` (Windows `D/Zed`) | `AGENTS.md` | — | `settings.json` → `context_servers` |
+| [Roo Code](https://docs.roocode.com/features/mcp/using-mcp-in-roo) `roo` | `~/.roo` | `rules/pcontext.md` | ✓ | `D/Code/User/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json` |
+| [Kilo Code](https://kilo.ai/docs/automate/mcp/using-in-cli) `kilo` | `~/.config/kilo` | `AGENTS.md` | `~/.kilo/skills` | `kilo.jsonc` or existing `kilo.json` → `mcp` |
+| [Kiro](https://kiro.dev/docs/cli/chat/configuration/) `kiro` | `~/.kiro` | `steering/AGENTS.md` | ✓ | `settings/mcp.json` |
+| [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/features/mcp/) `qwen-code` | `~/.qwen` | `QWEN.md` | ✓ | `settings.json` |
+| [TRAE](https://docs.trae.cn/ide_add-mcp-servers) `trae`, `trae-cn` | `~/.trae` or `~/.trae-cn` | `user_rules/pcontext.md` | ✓ | only an existing `D/Trae/User/mcp.json` or `D/Trae CN/User/mcp.json` |
+| [Augment Code](https://docs.augmentcode.com/cli/integrations) `augment` | `~/.augment` | `rules/pcontext.md` | ✓ | `settings.json` |
+| [Goose](https://goose-docs.ai/docs/guides/config-files/) `goose` | `~/.config/goose` (Windows `D/Block/goose/config`) | `.goosehints` | ✓ | `config.yaml` → `extensions`, stdio with `cmd` |
+| [Continue](https://github.com/continuedev/continue/blob/main/core/context/mcp/json/loadJsonMcpConfigs.ts) `continue` | `~/.continue` | `rules/pcontext.md` | ✓ | `mcpServers/pcontext.json` |
+| [Factory Droid](https://docs.factory.ai/cli/configuration/mcp) `droid` | `~/.factory` | `AGENTS.md` | ✓ | `mcp.json` |
+| [Amp](https://ampcode.com/docs/customize/mcp) `amp` | `~/.config/amp` | `AGENTS.md` | ✓ | `settings.json` → literal `"amp.mcpServers"` |
+| [JetBrains Junie](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html) `junie` | `~/.junie` | `AGENTS.md` | ✓ | `mcp/mcp.json` |
+| JetBrains Air `jetbrains-air` | `~/.jetbrains/mcp` | — | — | `mcp.json`, shared JetBrains profile |
+| [Amazon Q Developer IDE](https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/mcp-ide.html) `amazon-q` | `~/.aws/amazonq` | — | — | `default.json` |
+| [LM Studio](https://lmstudio.ai/blog/lmstudio-v0.3.17) `lmstudio` | `~/.lmstudio` | — | — | `mcp.json` |
+| [Warp](https://docs.warp.dev/agents/capabilities/mcp/) `warp` | `~/.warp` | — | ✓ | `.mcp.json` |
+| [Crush](https://github.com/charmbracelet/crush/blob/main/schema.json) `crush` | `~/.config/crush` | `CRUSH.md` | ✓ | `crush.json` → `mcp` |
+| [Mistral Vibe](https://docs.mistral.ai/vibe/code/cli/mcp-servers) `mistral-vibe` | `~/.vibe` | `AGENTS.md` | ✓ | `config.toml` → `[[mcp_servers]]` with `name = "pcontext"` |
+| [Deep Agents Code](https://docs.langchain.com/oss/deepagents/code/mcp-tools) `deepagents` | `~/.deepagents` | `agent/AGENTS.md` | `agent/skills` | `.mcp.json` |
+| [Devin CLI](https://docs.devin.ai/cli/reference/configuration/global-vs-local) `devin` | `~/.config/devin` (Windows `D/devin`) | `AGENTS.md` | ✓ | `mcp_config.json` |
+| [Snowflake Cortex Code](https://docs.snowflake.com/en/user-guide/cortex-code/extensibility) `cortex` | `~/.snowflake/cortex` | `AGENTS.md` | ✓ | `mcp.json` |
+| [IBM Bob](https://bob.ibm.com/docs/shell/configuration/mcp/mcp-bobshell) `bob` | `~/.bob` | `rules/pcontext.md` | ✓ | `settings/mcp.json` |
+| [Huawei CodeArts](https://support.huaweicloud.com/usermanual-cli/codeartsagent_cli_0035.html) `codearts` | `~/.codeartsdoer` | `AGENTS.md` | ✓ | `codearts_cli.jsonc` or existing `codearts_cli.json` → `mcp` |
+| [Tongyi Lingma](https://help.aliyun.com/zh/lingma/guide-for-using-skills) `lingma` | `~/.lingma` | bundle | ✓ | — |
+
+Cline selects `D/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` when only that older file exists. MCP-only clients use `pcontext_search` and the skill tools on demand. They receive no static prompt. A skill bundle is also loaded on demand. Always check the selected scenes and whether the host reads shared files from other profiles.
+
+### Additional session sources
+
+The following 17 presets can read local files. Paths are relative to the profile root above. For the complete globs see [session_source](../crates/pcontext-adapters/src/builtins.rs). No client databases, cloud accounts or non-default profiles are queried.
+
+| IDs | Session files |
+| --- | --- |
+| `pi`, `omp` | `sessions/*/*.jsonl` |
+| `stepcode` | `agent/sessions/*/*.jsonl` |
+| `openclaw` | `agents/*/sessions/*.jsonl` |
+| `kimi`, `kimi-cli` | `sessions/*/*/agents/main/wire.jsonl` or legacy `sessions/*/*/context.jsonl` |
+| `gemini` | `tmp/*/chats/session-*.jsonl` or legacy `.json` |
+| `copilot` | `session-state/*/events.jsonl` |
+| `grokbuild` | `sessions/**/chat_history.jsonl` and archived sessions |
+| `hermes` | `sessions/*.jsonl` |
+| `codebuddy`, `workbuddy`, `workbuddy-ai`, `qoder`, `qoder-cn` | `projects/*/*.jsonl` |
+| `qwen-code` | `projects/*/chats/*.jsonl` |
+| `cline` | `data/sessions/*/*.messages.json` |
+
+Legacy Gemini and Cline JSON documents are limited to 8 MiB each. Readers that reconstruct an active branch or honor rewinds reject incomplete logs and cap replay at 64 MiB or 65,536 records. Run `pcontext sync --from pi --dry-run --offline` to preview one source locally.
 
 ## File ownership and recovery
 
-- Managed Markdown uses a single pair of `pcontext:start` and `pcontext:end` HTML comments. The `pad` attribute records added newlines so detaching can retain the original trailing whitespace. Older fences are recognized. The dsh bundle is entirely managed. Its header identifies it as `managed_by: pcontext`. Change its source scenes instead of editing the generated file.
+- Managed Markdown uses a single pair of `pcontext:start` and `pcontext:end` HTML comments. The `pad` attribute records added newlines so detaching can retain the original trailing whitespace. Older fences are recognized. Generated instruction bundles are entirely managed. Their headers identify them as `managed_by: pcontext`. Change its source scenes instead of editing the generated file.
 - A project binding writes only one recognized instruction file under a registered workspace. It has no global MCP or vault permissions and creates no skill links. Preview the diff, especially before committing a shared project file.
 - Skill imports copy files by default. Takeover requires a real directory whose basename matches the canonical skill ID. It keeps the source under `runtime/backups/skill-sources/` and replaces it with a link. Inspect same-name installations separately. A library overwrite saves the previous version in `runtime/backups/skills/`. Only import trusted scripts. Copying rejects nested symbolic links and special files.
 - The editor and adapter use the same per-file snapshot bucket under `runtime/backups/agent-files-…`. The editor lists the newest 20 and recognizes older built-in instruction snapshots. MCP configuration backups are stored separately under `runtime/backups/<id>`. Anyone with access to these files may see original configuration values.
-- PContext parses strict JSON, TOML or YAML before writing. TOML editing retains surrounding comments. JSON and YAML may be reformatted and YAML comments may be lost. Invalid syntax, ambiguous managed markers or a server entry owned by another command or profile block replacement. Unrelated entries stay in place. Review the plan when changing a tool or profile.
+- PContext checks JSON, TOML or YAML before writing. JSON edits retain surrounding comments in supported JSONC profiles. The OpenClaw reader also accepts common JSON5 features such as unquoted keys and single quotes. TOML edits retain surrounding comments. YAML may be reformatted and lose comments. Invalid syntax, ambiguous managed markers or a server entry owned by another command or profile block replacement. Unrelated entries stay in place. Review the plan when changing a tool or profile.
 - MCP uses an absolute executable path and `--home <store> mcp --binding <id>`. The desktop application implements the same stdio entry point. Run `pcontext mcp test --binding <id>` to inspect the on-disk configuration and exercise the installed CLI. After moving or upgrading an executable, reapply from its permanent location.
 - A CLI-managed link or a successful stdio test cannot verify whether a third-party client loaded a file. In the client, check for `pcontext_scenes`, verify the returned scope and try `pcontext_search` with a known example. Vault requests require an active PContext service, a matching item policy and approval.
 
@@ -79,4 +164,4 @@ globs = ["~/.myharness/sessions/**/*.jsonl"]
 format = "jsonl"
 ```
 
-Preview with `pcontext attach my-harness --scenes core,coding --dry-run`. The generic server format uses a string `command` and an `args` array. OpenCode and Copilot CLI use dedicated renderers under their preset IDs.
+Preview with `pcontext attach my-harness --scenes core,coding --dry-run`. The generic server format uses a string `command` and an `args` array. Keep the original ID when customizing a client with a dedicated schema such as OpenCode, Copilot CLI, Goose or Vibe.

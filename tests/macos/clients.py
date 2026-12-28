@@ -15,7 +15,8 @@ CLAUDE = shutil.which('claude')
 DSH = shutil.which('dsh') or '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
 REAL_HOME = Path.home()
 PROTECTED = ['.claude.json', '.claude', '.codex', '.pcontext', '.t3', '.dsh', '.gemini',
-             '.ssh', 'Library/Keychains', 'Library/Application Support/Claude',
+             '.ssh', '.pi', '.config/opencode', '.local/share/opencode', '.cache/opencode',
+             'Library/Keychains', 'Library/Application Support/Claude',
              'Library/Application Support/Codex', 'Library/Application Support/DeepSeek Harness']
 POLICY = ('(version 1)(allow default)(deny network-outbound)(deny file-read* file-write* '
           + ' '.join('(subpath ' + json.dumps(str(REAL_HOME / p)) + ')' for p in PROTECTED)
@@ -78,7 +79,7 @@ def verify(home):
     def run(*args):
         result = subprocess.run(SANDBOX + list(args), **options, capture_output=True,
                                 text=True, timeout=30, check=True)
-        return result.stdout + result.stderr if args[0] == CLAUDE else result.stdout
+        return result.stdout + result.stderr if args[-2:] == ('mcp', 'list') else result.stdout
 
     run(PC, 'init')
     run(PC, 'methodology', 'add', '--title', 'Test fixtures', '--body', 'Use a disposable home.')
@@ -104,6 +105,33 @@ def verify(home):
               else '· no model invocation tested')
     else:
         print('SKIP Claude Code CLI not installed')
+    for host in ['gemini', 'pi', 'opencode']:
+        executable = shutil.which(host)
+        if not executable:
+            print('SKIP', host, 'not installed')
+            continue
+        # Node-based clients may use an env shebang. Resolve node in the
+        # parent and keep the child's executable search path isolated.
+        command = [executable]
+        with open(executable, 'rb') as client:
+            if b'node' in client.read(128).split(b'\n')[0]:
+                command.insert(0, shutil.which('node') or 'node')
+        env.update(OPENCODE_DISABLE_AUTOUPDATE='1', OPENCODE_DISABLE_MODELS_FETCH='1',
+                   XDG_DATA_HOME=str(home / '.local/share'), XDG_CACHE_HOME=str(home / '.cache'))
+        run(PC, 'attach', host, '--scenes', 'coding')
+        # Only the empty, temporary work directory is trusted for this process.
+        # Do not persist trust or change the user's Gemini configuration.
+        if host == 'gemini':
+            env['GEMINI_CLI_TRUST_WORKSPACE'] = 'true'
+        result = run(*command, 'mcp', 'list')
+        assert 'pcontext' in result and 'connected' in result.lower() and 'disconnected' not in result.lower(), host
+        if host == 'pi':
+            assert 'pcontext_scenes' in result and 'pcontext_search' in result
+        run(PC, 'detach', host)
+        after = run(*command, 'mcp', 'list')
+        assert 'no mcp servers' in after.lower(), host
+        env.pop('GEMINI_CLI_TRUST_WORKSPACE', None)
+        print('OK', host, 'connected over stdio and removed on detach')
     if Path(DSH).is_file():
         patch = home / '.dsh/cordis.patch.yml'
         original = '# Test overlay, kept verbatim\n[]\n'

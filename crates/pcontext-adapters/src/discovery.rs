@@ -114,6 +114,10 @@ pub fn scan_agent_files(
         if let Ok(spec) = registry.get(&det.id) {
             if let Some(ref instr) = spec.instructions {
                 let path = expand_home(&instr.path, home_dir);
+                // Do not fill the editor with nonexistent files for the entire catalog.
+                if det.source == crate::AdapterSource::Preset && !det.installed && !path.exists() {
+                    continue;
+                }
                 let kind = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -755,7 +759,13 @@ fn classify_agent_filename(path: &Path) -> Option<(&'static str, &'static str)> 
         return Some(("codex", "AGENTS.md"));
     }
     if lower == "gemini.md" {
-        return Some(("antigravity", "GEMINI.md"));
+        return Some(("gemini", "GEMINI.md"));
+    }
+    if lower == "qwen.md" {
+        return Some(("qwen-code", "QWEN.md"));
+    }
+    if lower == "codebuddy.md" {
+        return Some(("codebuddy", "CODEBUDDY.md"));
     }
     if lower == ".cursorrules" {
         return Some(("cursor", ".cursorrules"));

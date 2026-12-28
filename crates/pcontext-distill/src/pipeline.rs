@@ -77,12 +77,7 @@ pub fn run_sync(
     };
 
     let target_harnesses: Vec<String> = if opts.harnesses.is_empty() {
-        registry
-            .detect_all()
-            .into_iter()
-            .filter(|d| d.installed)
-            .map(|d| d.id)
-            .collect()
+        registry.default_harvest_ids(store)?
     } else {
         opts.harnesses.clone()
     };

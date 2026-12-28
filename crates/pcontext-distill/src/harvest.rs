@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cursor::CursorStore;
-use crate::error::Result;
+use crate::error::{DistillError, Result};
+
+mod transcripts;
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
@@ -46,7 +48,7 @@ pub fn harvest_adapter_sessions(
     let sessions =
         harvest_with_warnings(spec, home_dir, cursors, max_sessions, false, &mut warnings)?;
     if sessions.is_empty() && !warnings.is_empty() {
-        return Err(crate::error::DistillError::Distill(warnings.join(" · ")));
+        return Err(DistillError::Distill(warnings.join(" · ")));
     }
     Ok(sessions)
 }
@@ -62,10 +64,16 @@ pub(crate) fn harvest_with_warnings(
     let Some(harvest) = &spec.harvest else {
         return Ok(vec![]);
     };
+    let dialect = match harvest.format.as_str() {
+        "gemini" => "gemini",
+        _ => &spec.id,
+    };
+    // Home is literal data, including when the user's directory name contains glob syntax.
+    let home = PathBuf::from(glob::Pattern::escape(&home_dir.to_string_lossy()));
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     for pattern in &harvest.globs {
-        let pattern = expand_home(pattern, home_dir);
+        let pattern = expand_home(pattern, &home);
         for item in glob::glob(&pattern.to_string_lossy())? {
             let path = match item {
                 Ok(path) => path,
@@ -75,6 +83,14 @@ pub(crate) fn harvest_with_warnings(
                 }
             };
             if path.is_symlink() || !path.is_file() || !seen.insert(path.clone()) {
+                continue;
+            }
+            // Resuming a legacy Gemini chat can leave the original JSON next to its
+            // replacement. A rewind in the new stream must not revive the old turns.
+            if dialect == "gemini"
+                && path.extension().is_some_and(|ext| ext == "json")
+                && path.with_extension("jsonl").exists()
+            {
                 continue;
             }
             let meta = match fs::metadata(&path) {
@@ -112,13 +128,9 @@ pub(crate) fn harvest_with_warnings(
         if sessions.len() >= max_sessions.max(1) {
             break;
         }
-        match read_turns(&path, warnings) {
+        match read_turns(&path, dialect, warnings) {
             Ok((turns, redactions)) if !turns.is_empty() => {
-                let session_id = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("session")
-                    .to_string();
+                let session_id = transcripts::session_id(dialect, &path).to_owned();
                 sessions.push(HarvestedSession {
                     harness: spec.id.clone(),
                     session_id,
@@ -143,10 +155,11 @@ fn warn(warnings: &mut Vec<String>, message: String) {
     }
 }
 
-/// Stream the whole file. Tool events do not consume the available dialogue window.
-/// If very large conversations exceed the memory budget, keep the newest turns.
+/// Direct JSONL streams retain recent turns. Documents and replay logs are bounded
+/// separately so an oversized or damaged branch cannot expose an undone message.
 fn read_turns(
     path: &Path,
+    dialect: &str,
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<SessionTurn>, Vec<RedactionRecord>)> {
     const MAX_LINE: u64 = 8 * 1024 * 1024;
@@ -163,34 +176,9 @@ fn read_turns(
     let mut redactions = Vec::new();
     let mut raw = Vec::new();
     let (mut trimmed, mut invalid, mut bytes) = (0usize, 0usize, 0usize);
-    loop {
-        raw.clear();
-        let n = reader
-            .by_ref()
-            .take(MAX_LINE + 1)
-            .read_until(b'\n', &mut raw)?;
-        if n == 0 {
-            break;
-        }
-        if n as u64 > MAX_LINE {
-            if !raw.ends_with(b"\n") {
-                reader.skip_until(b'\n')?;
-            }
-            invalid += 1;
-            continue;
-        }
-        if raw.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
-            invalid += 1;
-            continue;
-        };
-        let Some((role, text)) = extract_turn_from_json(&v) else {
-            continue;
-        };
+    let mut append = |(role, text): transcripts::Turn| {
         if text.trim().is_empty() {
-            continue;
+            return;
         }
         let scrubbed = scrub_secrets(&text);
         for item in scrubbed.redactions {
@@ -202,6 +190,53 @@ fn read_turns(
         while turns.len() > MAX_TURNS || (turns.len() > 1 && bytes > MAX_TEXT) {
             bytes -= turns.pop_front().unwrap().text.len();
             trimmed += 1;
+        }
+    };
+    if matches!(dialect, "gemini" | "cline") && path.extension().is_some_and(|e| e == "json") {
+        reader.take(MAX_LINE + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_LINE {
+            return Err(DistillError::Distill("JSON session exceeds 8 MiB".into()));
+        }
+        transcripts::document(dialect, &serde_json::from_slice(&raw)?, &mut append)?;
+    } else {
+        let mut parser = transcripts::Parser::new(dialect, path);
+        let mut line = 0;
+        loop {
+            raw.clear();
+            let n = reader
+                .by_ref()
+                .take(MAX_LINE + 1)
+                .read_until(b'\n', &mut raw)?;
+            if n == 0 {
+                break;
+            }
+            line += 1;
+            if n as u64 > MAX_LINE {
+                if !raw.ends_with(b"\n") {
+                    reader.skip_until(b'\n')?;
+                }
+                invalid += 1;
+                continue;
+            }
+            if raw.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+                invalid += 1;
+                continue;
+            };
+            if let Some(turn) = parser.push(&v, line, n)? {
+                append(turn);
+            }
+        }
+        // Only replay complete logs. A missing control record may have removed turns.
+        if invalid > 0 && parser.requires_replay() {
+            return Err(DistillError::Distill(format!(
+                "{invalid} malformed or oversized records in replay log"
+            )));
+        }
+        for turn in parser.finish() {
+            append(turn);
         }
     }
     if invalid > 0 {
@@ -296,33 +331,34 @@ fn normalize_role(role: &str) -> String {
 }
 
 fn extract_content_text(val: Option<&Value>) -> Option<String> {
-    let val = val?;
-    match val {
+    match val? {
         Value::String(s) => Some(s.clone()),
         Value::Array(items) => {
-            let mut parts = Vec::new();
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    parts.push(s.to_string());
-                } else if let Some(obj) = item.as_object() {
-                    if let Some(text) = obj
-                        .get("text")
-                        .or_else(|| obj.get("input_text"))
-                        .or_else(|| obj.get("output_text"))
-                        .and_then(Value::as_str)
-                    {
-                        parts.push(text.to_string());
-                    }
-                }
-            }
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join("\n"))
-            }
+            let parts = items.iter().filter_map(text_part).collect::<Vec<_>>();
+            (!parts.is_empty()).then(|| parts.join("\n"))
         }
         _ => None,
     }
+}
+
+fn text_part(item: &Value) -> Option<&str> {
+    if let Some(s) = item.as_str() {
+        return Some(s);
+    }
+    // Tool results, reasoning and attachments may also carry a text field.
+    if !matches!(
+        item.get("type").and_then(Value::as_str),
+        None | Some("text" | "input_text" | "output_text")
+    ) || item["thought"] == true
+        || item.get("functionResponse").is_some()
+        || item.get("functionCall").is_some()
+    {
+        return None;
+    }
+    item.get("text")
+        .or_else(|| item.get("input_text"))
+        .or_else(|| item.get("output_text"))
+        .and_then(Value::as_str)
 }
 
 fn merge_redaction(list: &mut Vec<RedactionRecord>, incoming: RedactionRecord) {

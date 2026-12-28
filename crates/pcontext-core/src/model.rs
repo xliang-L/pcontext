@@ -376,6 +376,9 @@ pub struct HarnessBinding {
     /// Absolute CLI or desktop launcher used by the last successful projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_projected_command: Option<String>,
+    /// A preset may support several config filenames. Preserve its initial target until detach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_projected_mcp_path: Option<String>,
     /// UTC timestamp when this harness was last projected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_projected_at: Option<DateTime<Utc>>,
@@ -407,6 +410,7 @@ impl HarnessBinding {
             last_projected_fingerprint: None,
             last_projected_at: None,
             last_projected_command: None,
+            last_projected_mcp_path: None,
         }
     }
 }

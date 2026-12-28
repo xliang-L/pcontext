@@ -24,12 +24,14 @@ Use Python 3.9+ on macOS or Linux, Node.js 20+ and a local Chrome or Chromium. T
 ```bash
 ./scripts/build.sh
 python3 tests/cli/smoke.py target/release/pcontext
+python3 tests/cli/harnesses.py target/release/pcontext
 npm ci --prefix tests/ui --ignore-scripts --no-audit --no-fund
 PCONTEXT_TEST_BIN="$PWD/target/release/pcontext" node tests/ui/smoke.mjs
 ```
 
-The default Chrome path is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. On Linux set `CHROME_BIN` to your browser’s absolute path. Use `PCONTEXT_TEST_OUTPUT` to redirect the screenshots and JSON log from `tests/ui/artifacts/`. Use `PCONTEXT_TEST_CASE=empty`, `experienced`, `model` or `demo` to run one profile. When testing the ZIP, point `PCONTEXT_DEMO_LAUNCHER` at the extracted `PContext 体验.command` and `PCONTEXT_TEST_BIN` at its sibling CLI.
+The default Chrome path is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. On Linux set `CHROME_BIN` to your browser’s absolute path. Use `PCONTEXT_TEST_OUTPUT` to redirect the screenshots and JSON log from `tests/ui/artifacts/`. Use `PCONTEXT_TEST_CASE=empty`, `experienced`, `model`, `demo` or `catalog` to run one profile. When testing the ZIP, point `PCONTEXT_DEMO_LAUNCHER` at the extracted `PContext 体验.command` and `PCONTEXT_TEST_BIN` at its sibling CLI.
 
+- The catalog suite mounts every adapter in one disposable home, checks the 20 CC Switch application IDs, tests every configured stdio binding and detaches all clients. It seeds both TRAE editor files. This tests PContext and its output, independently of the host applications.
 - The CLI suite creates a temporary home, runs real child processes and drives a pseudoterminal to check hidden input. It verifies the original instruction bytes after detach, scene scope, project isolation, skill recovery, review decisions, encrypted export and restore.
 - Chrome tests the embedded release assets, sign-in, setup, file history, error recovery, keyboard controls, responsive layouts, skills, vault reminders and backup. Intentional invalid sign-ins and stale writes return 401 and 409. The model fixture runs a one-use HTTP service on loopback. It checks consent, outgoing content and a 503 fallback without using the OS keychain.
 - The demo suite checks that sample changes reach both synthetic tools while the regular profile stays untouched. Credentials, external model settings and backup requests are rejected in demo mode. Confirming exit removes only the temporary sample tree.
@@ -54,7 +56,7 @@ The package script creates a native app, companion CLI, demo launcher, ZIP, DMG 
 
 The desktop test starts two isolated sessions, one with an occupied preferred port, another reusing a CLI daemon. It checks authenticated API access, CLI diagnostics, the MCP command written by each host, the desktop stdio entry point and a real window. Accessibility checks target only the test process. They are skipped when access is unavailable. Screenshots are optional and use the test window ID only.
 
-The optional client test uses installed executables in a temporary macOS profile. It additionally denies outbound networking and access to normal client profiles using `sandbox-exec`. Missing clients are reported as skipped. It asks Codex’s app server for its actual MCP tool inventory, asks Claude Code to list its configuration, and asks dsh to compose its Web and headless profiles. Claude Code can skip connecting to a server in an untrusted folder. The test does not grant trust or start a model conversation.
+The optional client test uses installed executables in a temporary macOS profile. It additionally denies outbound networking and access to normal client profiles using `sandbox-exec`. Missing clients are reported as skipped. It asks Codex’s app server for its actual MCP tool inventory, asks Claude Code to list its configuration, checks native MCP connections with Gemini CLI, Pi and OpenCode, and asks dsh to compose its Web and headless profiles. Claude Code can skip connecting to a server in an untrusted folder. Gemini CLI receives a process-only trust flag in an empty temporary workspace. No trust is persisted and no model conversation is started.
 
 ## Checks that require a separate environment
 

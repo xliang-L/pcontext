@@ -480,6 +480,25 @@ pub fn upsert_yaml_mcp(
     Ok(ensure_trailing_newline(serde_yaml::to_string(&root)?))
 }
 
+pub(crate) fn upsert_goose_mcp(
+    existing: Option<&str>,
+    segments: &[String],
+    command: &str,
+    args: &[String],
+) -> Result<String> {
+    let raw = upsert_yaml_mcp(existing, segments, command, args, false)?;
+    let mut document: YamlValue = serde_yaml::from_str(&raw)?;
+    let mut entry = &mut document;
+    for key in segments {
+        entry = &mut entry[key.as_str()];
+    }
+    *entry = serde_yaml::to_value(serde_json::json!({
+        "type":"stdio", "name":"pcontext", "enabled":true, "cmd":command,
+        "args":args, "env_keys":[], "envs":{}
+    }))?;
+    Ok(ensure_trailing_newline(serde_yaml::to_string(&document)?))
+}
+
 pub fn remove_yaml_mcp(existing: &str, key_segments: &[String]) -> Result<(String, bool)> {
     if existing.trim().is_empty() || key_segments.is_empty() {
         return Ok((existing.to_string(), false));

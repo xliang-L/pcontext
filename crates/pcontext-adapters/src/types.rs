@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum AdapterSource {
     BuiltIn,
+    Preset,
     Declarative,
 }
 
@@ -52,6 +53,10 @@ pub struct McpConfigSpec {
 
 impl McpConfigSpec {
     pub fn key_segments(&self) -> Vec<String> {
+        // Amp uses one literal dotted setting name, not two nested objects.
+        if self.key_path == "amp.mcpServers.pcontext" {
+            return vec!["amp.mcpServers".into(), "pcontext".into()];
+        }
         self.key_path
             .split('.')
             .map(str::trim)
@@ -103,6 +108,7 @@ pub struct HarnessDetection {
     pub installed: bool,
     pub detected_paths: Vec<PathBuf>,
     pub source: AdapterSource,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +131,9 @@ pub enum PlannedAction {
     RemoveStaleSkillLink {
         name: String,
         link_path: PathBuf,
+    },
+    RemoveLegacyInstructions {
+        path: PathBuf,
     },
     RemoveLegacyMcp {
         path: PathBuf,

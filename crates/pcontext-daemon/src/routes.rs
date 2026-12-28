@@ -1171,6 +1171,8 @@ async fn reproject_all_harnesses(
 
 #[derive(Deserialize)]
 pub(crate) struct AttachReq {
+    #[serde(default)]
+    static_instructions: Option<bool>,
     scenes: Vec<String>,
     #[serde(default)]
     vault: VaultAccess,
@@ -1195,6 +1197,9 @@ pub(crate) fn build_merged_binding(
         .get_binding(id)
         .unwrap_or_else(|_| HarnessBinding::new(id.to_string(), req.scenes.clone(), req.vault));
     binding.scenes = req.scenes.clone();
+    if let Some(enabled) = req.static_instructions {
+        binding.projection.static_instructions = enabled;
+    }
     binding.vault.policy = req.vault;
     if req.vault == VaultAccess::Deny {
         binding.vault.allowed_scenes.clear();
@@ -1220,15 +1225,18 @@ async fn preview_harness(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<AttachReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let binding = build_merged_binding(&state.store, &id, &req);
-    let compiled = compile_for_binding(&state.store, &binding)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let mut binding = build_merged_binding(&state.store, &id, &req);
     let registry = AdapterRegistry::load(
         &state.store,
         state.home_dir.clone(),
         state.pcontext_bin.clone(),
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    registry
+        .constrain_binding(&mut binding)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let compiled = compile_for_binding(&state.store, &binding)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let plan = registry
         .plan_attach(&state.store, &binding, &compiled)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1244,14 +1252,17 @@ async fn attach_harness(
     Json(req): Json<AttachReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let mut binding = build_merged_binding(&state.store, &id, &req);
-    let compiled = compile_for_binding(&state.store, &binding)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let registry = AdapterRegistry::load(
         &state.store,
         state.home_dir.clone(),
         state.pcontext_bin.clone(),
     )
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    registry
+        .constrain_binding(&mut binding)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let compiled = compile_for_binding(&state.store, &binding)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     if req.dry_run {
         let plan = registry
             .plan_attach(&state.store, &binding, &compiled)
@@ -1307,7 +1318,20 @@ fn default_mcp_key() -> String {
     "mcpServers.pcontext".to_string()
 }
 
-fn req_to_adapter_spec(id: String, req: CreateAdapterReq) -> AdapterSpec {
+fn req_to_adapter_spec(id: String, req: CreateAdapterReq, home: &std::path::Path) -> AdapterSpec {
+    let preset = pcontext_adapters::builtins::harness_templates_for_home(home)
+        .into_iter()
+        .find(|s| s.id == id);
+    let mode = preset
+        .as_ref()
+        .and_then(|s| s.instructions.as_ref())
+        .map_or(InstructionMode::ManagedFence, |i| i.mode);
+    let include_transport_field = preset
+        .as_ref()
+        .and_then(|s| s.mcp.as_ref())
+        .map_or(req.mcp_format == ConfigFormat::Yaml, |m| {
+            m.include_transport_field
+        });
     let globs: Vec<String> = req
         .harvest_globs
         .into_iter()
@@ -1321,10 +1345,7 @@ fn req_to_adapter_spec(id: String, req: CreateAdapterReq) -> AdapterSpec {
         instructions: req
             .instructions_path
             .filter(|s| !s.trim().is_empty())
-            .map(|path| pcontext_adapters::types::InstructionsSpec {
-                path,
-                mode: InstructionMode::ManagedFence,
-            }),
+            .map(|path| pcontext_adapters::types::InstructionsSpec { path, mode }),
         skills: req
             .skills_dir
             .filter(|s| !s.trim().is_empty())
@@ -1334,7 +1355,7 @@ fn req_to_adapter_spec(id: String, req: CreateAdapterReq) -> AdapterSpec {
                 path,
                 format: req.mcp_format,
                 key_path: req.mcp_key_path,
-                include_transport_field: req.mcp_format == ConfigFormat::Yaml,
+                include_transport_field,
             }
         }),
         harvest: if globs.is_empty() {
@@ -1343,7 +1364,9 @@ fn req_to_adapter_spec(id: String, req: CreateAdapterReq) -> AdapterSpec {
             Some(pcontext_adapters::types::HarvestSpec {
                 globs,
                 compression: "none".to_string(),
-                format: "jsonl".to_string(),
+                format: preset
+                    .and_then(|s| s.harvest)
+                    .map_or_else(|| "jsonl".into(), |h| h.format),
             })
         },
     }
@@ -1381,10 +1404,12 @@ async fn create_custom_adapter(
         state.pcontext_bin.clone(),
     )
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    if registry.get(&id).is_ok() {
+    if registry.get(&id).is_ok()
+        && (!registry.is_preset(&id) || state.store.get_binding(&id).is_ok())
+    {
         return Err(api_err(StatusCode::CONFLICT,"Adapter already exists. Edit the existing tool instead. / 工具已存在，请编辑已有配置。"));
     }
-    let spec = req_to_adapter_spec(id, req);
+    let spec = req_to_adapter_spec(id, req, &state.home_dir);
     let path = AdapterRegistry::save_custom_adapter(&state.store, &spec)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "adapter": spec, "path": path })))
@@ -1410,7 +1435,7 @@ async fn update_custom_adapter(
             "Detach this tool before changing its paths / 请先断开工具再修改路径",
         ));
     }
-    let spec = req_to_adapter_spec(id, req);
+    let spec = req_to_adapter_spec(id, req, &state.home_dir);
     let path = AdapterRegistry::save_custom_adapter(&state.store, &spec)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(json!({ "adapter": spec, "path": path })))

@@ -122,7 +122,7 @@ enum Commands {
         action: ProjectCommand,
     },
 
-    /// Selectively attach PContext to a harness by scene (claude-code, codex, antigravity, dsh, or custom)
+    /// Selectively attach PContext to a harness by scene (see `pcontext doctor` for IDs)
     Attach(AttachArgs),
 
     /// Cleanly detach PContext from a harness and remove managed artifacts
@@ -466,7 +466,7 @@ struct SyncArgs {
     /// Include unchanged recent sessions in this run. Existing inbox decisions are retained.
     #[arg(long)]
     rescan: bool,
-    /// Comma-separated harness ids (default: all detected harnesses)
+    /// Comma-separated tool IDs (by default, new presets are scanned only when bound)
     #[arg(long, value_delimiter = ',')]
     from: Vec<String>,
     /// Use offline deterministic extractor only (no LLM API calls)
@@ -507,7 +507,7 @@ enum InboxAction {
 
 #[derive(Debug, Args)]
 struct AttachArgs {
-    /// Target harness id: claude-code | codex | antigravity | dsh | <custom adapter.toml id>
+    /// Target tool ID from pcontext doctor, or a custom adapter ID
     harness: String,
     /// Comma-separated scenes to mount (e.g. core,coding)
     #[arg(long, value_delimiter = ',', default_value = "core")]
@@ -518,6 +518,9 @@ struct AttachArgs {
     /// Max static prompt tokens compiled into instructions (preserves existing binding setting if omitted)
     #[arg(long)]
     max_tokens: Option<usize>,
+    /// Enable/disable the managed instruction file (for example, disable shared GEMINI.md)
+    #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+    instructions: Option<bool>,
     /// Show exact planned mutations without modifying any files
     #[arg(long)]
     dry_run: bool,
@@ -1013,8 +1016,11 @@ fn main() -> Result<()> {
                 for d in &detected {
                     let state = if d.installed { "FOUND" } else { "MISS " };
                     println!(
-                        "[{state}] {:<12} ({}) {:?}",
-                        d.id, d.display_name, d.detected_paths
+                        "[{state}] {:<18} ({}) [{}] {:?}",
+                        d.id,
+                        d.display_name,
+                        d.capabilities.join(", "),
+                        d.detected_paths
                     );
                 }
             }
@@ -1940,8 +1946,15 @@ fn main() -> Result<()> {
                 binding.projection.max_static_tokens = max_tok.clamp(200, 16_000);
             }
 
-            let compiled = compile_for_binding(&store, &binding)?;
             let registry = AdapterRegistry::load_default(&store)?;
+            if let Some(enabled) = args.instructions {
+                binding.projection.static_instructions = enabled;
+            }
+            registry.constrain_binding(&mut binding)?;
+            if binding.harness == "gemini" && binding.projection.static_instructions && !cli.json {
+                eprintln!("GEMINI.md can also be read by Antigravity. Use --instructions false to skip it.");
+            }
+            let compiled = compile_for_binding(&store, &binding)?;
             if args.dry_run {
                 let plan = registry.plan_attach(&store, &binding, &compiled)?;
                 if cli.json {
@@ -1976,6 +1989,10 @@ fn main() -> Result<()> {
                             PlannedAction::RemoveStaleSkillLink { name, link_path } => {
                                 println!("  - Prune stale skill '{name}': {}", link_path.display())
                             }
+                            PlannedAction::RemoveLegacyInstructions { path } => println!(
+                                "  - Remove managed instruction block only: {}",
+                                path.display()
+                            ),
                             PlannedAction::RemoveLegacyMcp { path } => println!(
                                 "  - Remove old PContext server entry only: {}",
                                 path.display()

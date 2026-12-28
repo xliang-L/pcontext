@@ -39,6 +39,8 @@ If installing the crate directly, first run `trunk build --release --locked` ins
 3. Use `⌘K` or `Ctrl+K` to search. Chinese words can match inside a sentence. Use the route check to see what a particular tool can retrieve.
 4. Open **Agent Files** to inspect `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.mdc` files. Register a workspace, compare the managed block with your own text, review a diff, or restore a snapshot. Drafts survive file switches within the page. Save before closing or refreshing.
 
+**Find a tool.** Search the full [catalog of 53 tools and editions](HARNESS-ADAPTERS.md#optional-presets) by name or ID. Each card lists its capabilities. Use **Add Tool** to customize paths. When using both Gemini CLI and Antigravity, keep in mind that Antigravity may also read `GEMINI.md`. For independent scopes, disable **Write instruction file** on the Gemini card or attach with `--instructions false`.
+
 **Try a disposable profile on macOS or Linux.** This example isolates both the hub and the external tool folders. Using just `--home` changes where the library lives while adapters still address the current user’s tool directories.
 
 ```bash

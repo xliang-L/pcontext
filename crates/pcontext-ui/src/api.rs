@@ -20,11 +20,14 @@ pub struct HarnessDto {
     pub display_name: String,
     pub installed: bool,
     #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
     pub source: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProjectionConfigDto {
+    pub static_instructions: bool,
     #[serde(default = "default_max_tokens")]
     pub max_static_tokens: usize,
 }

@@ -76,9 +76,9 @@ pub fn antigravity_spec() -> AdapterSpec {
     AdapterSpec {
         id: "antigravity".to_string(),
         display_name: "Antigravity".to_string(),
-        detect_paths: vec!["~/.gemini".to_string()],
+        detect_paths: vec!["~/.gemini/antigravity".into(), "~/.gemini/antigravity-cli".into(), "~/.gemini/config".into()],
         instructions: Some(InstructionsSpec {
-            path: "~/.gemini/GEMINI.md".to_string(),
+            path: "~/.gemini/config/AGENTS.md".to_string(),
             mode: InstructionMode::ManagedFence,
         }),
         skills: Some(SkillsSpec {
@@ -139,21 +139,8 @@ pub fn harness_templates() -> Vec<AdapterSpec> {
 }
 
 pub fn harness_templates_for_home(home: &std::path::Path) -> Vec<AdapterSpec> {
-    const SHARED: &str = "~/.cline/data/settings/cline_mcp_settings.json";
-    let legacy = if cfg!(target_os = "macos") {
-        "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
-    } else if cfg!(windows) {
-        "~/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
-    } else {
-        "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
-    };
-    let exists = |s: &str| crate::surgical::expand_home(s, home).is_file();
-    let cline_path = if !exists(SHARED) && exists(legacy) {
-        legacy
-    } else {
-        SHARED
-    };
-    vec![
+    let cline_path = select_mcp_path("cline", home);
+    let mut presets = vec![
         AdapterSpec {
             id: "cursor".to_string(),
             display_name: "Cursor".to_string(),
@@ -202,7 +189,7 @@ pub fn harness_templates_for_home(home: &std::path::Path) -> Vec<AdapterSpec> {
                 dir: "~/.config/opencode/skills".to_string(),
             }),
             mcp: Some(McpConfigSpec {
-                path: "~/.config/opencode/opencode.json".to_string(),
+                path: select_mcp_path("opencode", home).into(),
                 format: ConfigFormat::Json,
                 key_path: "mcp.pcontext".to_string(),
                 include_transport_field: false,
@@ -247,5 +234,210 @@ pub fn harness_templates_for_home(home: &std::path::Path) -> Vec<AdapterSpec> {
             }),
             harvest: None,
         },
-    ]
+    ];
+    presets.extend(agent_clients());
+    presets.extend(crate::cc_clients::specs(home));
+    presets.extend(crate::editor_clients::specs(home));
+    for preset in &mut presets {
+        preset.harvest = session_source(&preset.id);
+    }
+    presets.sort_by_key(|p| p.display_name.to_ascii_lowercase());
+    presets
+}
+
+fn agent_clients() -> Vec<AdapterSpec> {
+    let desktop = if cfg!(target_os = "macos") {
+        "~/Library/Application Support/Claude"
+    } else if cfg!(windows) {
+        "~/AppData/Roaming/Claude"
+    } else {
+        "~/.config/Claude"
+    };
+    let hermes = if cfg!(windows) {
+        "~/AppData/Local/hermes"
+    } else {
+        "~/.hermes"
+    };
+    let mut specs = Vec::new();
+    for (id, name, root, instructions, config, key) in [
+        (
+            "claude-desktop",
+            "Claude Desktop",
+            desktop,
+            None,
+            "claude_desktop_config.json",
+            "mcpServers",
+        ),
+        (
+            "gemini",
+            "Gemini CLI",
+            "~/.gemini",
+            Some("GEMINI.md"),
+            "settings.json",
+            "mcpServers",
+        ),
+        (
+            "grokbuild",
+            "Grok Build",
+            "~/.grok",
+            Some("AGENTS.md"),
+            "config.toml",
+            "mcp_servers",
+        ),
+        (
+            "openclaw",
+            "OpenClaw",
+            "~/.openclaw",
+            Some("workspace/AGENTS.md"),
+            "openclaw.json",
+            "mcp.servers",
+        ),
+        (
+            "hermes",
+            "Hermes Agent",
+            hermes,
+            Some("SOUL.md"),
+            "config.yaml",
+            "mcp_servers",
+        ),
+        (
+            "pi",
+            "Pi",
+            "~/.pi/agent",
+            Some("AGENTS.md"),
+            "mcp.json",
+            "mcpServers",
+        ),
+        (
+            "omp",
+            "Oh My Pi",
+            "~/.omp/agent",
+            Some("AGENTS.md"),
+            "mcp.json",
+            "mcpServers",
+        ),
+    ] {
+        let detect_paths = if id == "gemini" {
+            // Antigravity also creates ~/.gemini. Look for CLI-specific state.
+            [
+                "settings.json",
+                "tmp",
+                "skills",
+                "GEMINI.md",
+                "oauth_creds.json",
+            ]
+            .map(|file| format!("{root}/{file}"))
+            .to_vec()
+        } else {
+            vec![root.to_owned()]
+        };
+        specs.push(AdapterSpec {
+            id: id.into(),
+            display_name: name.into(),
+            detect_paths,
+            instructions: instructions.map(|file| InstructionsSpec {
+                path: format!("{root}/{file}"),
+                mode: InstructionMode::ManagedFence,
+            }),
+            skills: (id != "claude-desktop").then(|| SkillsSpec {
+                dir: format!("{root}/skills"),
+            }),
+            mcp: Some(McpConfigSpec {
+                path: format!("{root}/{config}"),
+                format: match id {
+                    "grokbuild" => ConfigFormat::Toml,
+                    "hermes" => ConfigFormat::Yaml,
+                    _ => ConfigFormat::Json,
+                },
+                key_path: format!("{key}.pcontext"),
+                include_transport_field: false,
+            }),
+            harvest: None,
+        });
+    }
+    specs
+}
+
+fn session_source(id: &str) -> Option<HarvestSpec> {
+    let globs: &[&str] = match id {
+        "pi" => &["~/.pi/agent/sessions/*/*.jsonl"],
+        "omp" => &["~/.omp/agent/sessions/*/*.jsonl"],
+        "stepcode" => &["~/.stepcode/agent/sessions/*/*.jsonl"],
+        "openclaw" => &["~/.openclaw/agents/*/sessions/*.jsonl"],
+        "kimi" => &["~/.kimi-code/sessions/*/*/agents/main/wire.jsonl"],
+        "kimi-cli" => &["~/.kimi/sessions/*/*/context.jsonl"],
+        "gemini" => &[
+            "~/.gemini/tmp/*/chats/session-*.jsonl",
+            "~/.gemini/tmp/*/chats/session-*.json",
+        ],
+        "copilot" => &["~/.copilot/session-state/*/events.jsonl"],
+        "grokbuild" => &[
+            "~/.grok/sessions/**/chat_history.jsonl",
+            "~/.grok/archived_sessions/**/chat_history.jsonl",
+        ],
+        "hermes" if cfg!(windows) => &["~/AppData/Local/hermes/sessions/*.jsonl"],
+        "hermes" => &["~/.hermes/sessions/*.jsonl"],
+        "codebuddy" => &["~/.codebuddy/projects/*/*.jsonl"],
+        "workbuddy" => &["~/.workbuddy/projects/*/*.jsonl"],
+        "workbuddy-ai" => &["~/.workbuddy-ai/projects/*/*.jsonl"],
+        "qoder" => &["~/.qoder/projects/*/*.jsonl"],
+        "qoder-cn" => &["~/.qoder-cn/projects/*/*.jsonl"],
+        "qwen" | "qwen-code" => &["~/.qwen/projects/*/chats/*.jsonl"],
+        "cline" => &["~/.cline/data/sessions/*/*.messages.json"],
+        _ => return None,
+    };
+    Some(HarvestSpec {
+        globs: globs.iter().map(|s| s.to_string()).collect(),
+        compression: "none".into(),
+        format: match id {
+            "gemini" => "gemini",
+            "cline" => "json",
+            _ => "jsonl",
+        }
+        .into(),
+    })
+}
+
+pub(crate) fn mcp_candidates(id: &str) -> &'static [&'static str] {
+    const SHARED: &str = "~/.cline/data/settings/cline_mcp_settings.json";
+    const LEGACY: &str = if cfg!(target_os = "macos") {
+        "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+    } else if cfg!(windows) {
+        "~/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+    } else {
+        "~/.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"
+    };
+    match id {
+        "cline" => &[SHARED, LEGACY],
+        "codebuddy" => &[
+            "~/.codebuddy/.mcp.json",
+            "~/.codebuddy/mcp.json",
+            "~/.codebuddy.json",
+        ],
+        "opencode" => &[
+            "~/.config/opencode/opencode.jsonc",
+            "~/.config/opencode/opencode.json",
+        ],
+        "kilo" => &["~/.config/kilo/kilo.jsonc", "~/.config/kilo/kilo.json"],
+        "codearts" => &[
+            "~/.codeartsdoer/codearts_cli.jsonc",
+            "~/.codeartsdoer/codearts_cli.json",
+        ],
+        _ => &[],
+    }
+}
+
+pub(crate) fn select_mcp_path(id: &str, home: &std::path::Path) -> &'static str {
+    let candidates = mcp_candidates(id);
+    candidates
+        .iter()
+        .copied()
+        .find(|p| crate::surgical::expand_home(p, home).is_file())
+        .unwrap_or_else(|| {
+            if id == "opencode" {
+                candidates[1]
+            } else {
+                candidates[0]
+            }
+        })
 }

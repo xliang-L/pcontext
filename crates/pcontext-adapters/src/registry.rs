@@ -9,8 +9,7 @@ use crate::discovery::backup_bucket_key;
 use crate::error::{AdapterError, Result};
 use crate::surgical::{
     backup_file, expand_home, inspect_skill_sync, remove_json_mcp, remove_managed_fence,
-    remove_toml_mcp, remove_yaml_mcp, render_managed_skill_bundle, sync_skill_links,
-    upsert_json_mcp, upsert_managed_fence, upsert_toml_mcp, upsert_yaml_mcp,
+    render_managed_skill_bundle, sync_skill_links, upsert_managed_fence,
 };
 use crate::surgical::{check_fence, managed_bundle_scenes, read_optional};
 use crate::types::{
@@ -33,7 +32,7 @@ pub struct AdapterRegistry {
 }
 
 impl AdapterRegistry {
-    /// Load built-in Tier-1 adapters plus any declarative `~/.pcontext/adapters/*.toml` specs.
+    /// Saved adapters take precedence over new defaults, including previously saved presets.
     pub fn load(store: &PContextStore, home_dir: PathBuf, pcontext_bin: String) -> Result<Self> {
         let mut adapters = BTreeMap::new();
         for spec in builtin_specs() {
@@ -42,6 +41,28 @@ impl AdapterRegistry {
                 RegisteredAdapter {
                     spec,
                     source: AdapterSource::BuiltIn,
+                },
+            );
+        }
+
+        for mut spec in crate::builtins::harness_templates_for_home(&home_dir) {
+            // Pin only known alternatives. Never accept arbitrary paths from a binding.
+            if !crate::builtins::mcp_candidates(&spec.id).is_empty() {
+                if let Ok(binding) = store.get_binding(&spec.id) {
+                    if let (Some(path), Some(mcp)) =
+                        (binding.last_projected_mcp_path, spec.mcp.as_mut())
+                    {
+                        if crate::builtins::mcp_candidates(&spec.id).contains(&path.as_str()) {
+                            mcp.path = path;
+                        }
+                    }
+                }
+            }
+            adapters.insert(
+                spec.id.clone(),
+                RegisteredAdapter {
+                    spec,
+                    source: AdapterSource::Preset,
                 },
             );
         }
@@ -96,6 +117,43 @@ impl AdapterRegistry {
             .get(id)
             .map(|r| &r.spec)
             .ok_or_else(|| AdapterError::UnknownAdapter(id.to_string()))
+    }
+
+    pub fn is_preset(&self, id: &str) -> bool {
+        self.adapters
+            .get(id)
+            .is_some_and(|r| r.source == AdapterSource::Preset)
+    }
+
+    /// Do not expand the scope of existing scheduled syncs to unbound presets.
+    pub fn default_harvest_ids(&self, store: &PContextStore) -> Result<Vec<String>> {
+        let bindings = store.list_bindings()?;
+        Ok(self
+            .detect_all()
+            .into_iter()
+            .filter(|d| {
+                d.installed
+                    && d.capabilities.iter().any(|c| c == "sessions")
+                    && (d.source != AdapterSource::Preset
+                        || bindings.iter().any(|b| b.harness == d.id))
+            })
+            .map(|d| d.id)
+            .collect())
+    }
+
+    /// Align the compiled footer and persisted permissions with the host's actual capabilities.
+    pub fn constrain_binding(&self, binding: &mut HarnessBinding) -> Result<()> {
+        let spec = self.get(&binding.harness)?;
+        binding.projection.static_instructions &= spec.instructions.is_some();
+        binding.projection.skills &= spec.skills.is_some();
+        binding.projection.mcp &= spec.mcp.is_some();
+        if !binding.projection.mcp && binding.vault.policy != pcontext_core::VaultAccess::Deny {
+            return Err(AdapterError::InvalidConfig(
+                spec.id.clone(),
+                "Vault access requires MCP / 保险库授权需要 MCP".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn list_specs(&self) -> Vec<(AdapterSpec, AdapterSource)> {
@@ -190,6 +248,35 @@ impl AdapterRegistry {
                     installed: !detected_paths.is_empty(),
                     detected_paths,
                     source: reg.source,
+                    capabilities: [
+                        (
+                            reg.spec
+                                .instructions
+                                .as_ref()
+                                .is_some_and(|i| i.mode == InstructionMode::ManagedFence),
+                            "instructions",
+                        ),
+                        (
+                            reg.spec
+                                .instructions
+                                .as_ref()
+                                .is_some_and(|i| i.mode == InstructionMode::SkillBundle),
+                            "bundle",
+                        ),
+                        (reg.spec.skills.is_some(), "skills"),
+                        (reg.spec.mcp.is_some(), "mcp"),
+                        (
+                            reg.spec
+                                .harvest
+                                .as_ref()
+                                .is_some_and(|h| !h.globs.is_empty()),
+                            "sessions",
+                        ),
+                    ]
+                    .into_iter()
+                    .filter(|(enabled, _)| *enabled)
+                    .map(|(_, name)| name.to_owned())
+                    .collect(),
                 }
             })
             .collect()
@@ -230,6 +317,14 @@ impl AdapterRegistry {
             }
         }
 
+        if !binding.projection.static_instructions {
+            for change in changes.iter().filter(|c| c.instructions) {
+                actions.push(PlannedAction::RemoveLegacyInstructions {
+                    path: change.path.clone(),
+                });
+            }
+        }
+
         if binding.projection.skills {
             if let Some(ref skills_spec) = spec.skills {
                 let skills_dir = expand_home(&skills_spec.dir, &self.home_dir);
@@ -264,6 +359,11 @@ impl AdapterRegistry {
         }
 
         if spec.id == "antigravity" {
+            let old_rules = self.home_dir.join(".gemini/GEMINI.md");
+            if binding.projection.static_instructions && changes.iter().any(|c| c.path == old_rules)
+            {
+                actions.push(PlannedAction::RemoveLegacyInstructions { path: old_rules });
+            }
             let legacy = self.home_dir.join(".gemini/antigravity/mcp_config.json");
             if changes.iter().any(|c| c.path == legacy)
                 && spec
@@ -292,11 +392,27 @@ impl AdapterRegistry {
         projection: Option<(&HarnessBinding, &CompiledContext)>,
     ) -> Result<Vec<FileChange>> {
         let mut changes = Vec::new();
-        if let Some(instr) = &spec.instructions {
+        // A client may already use a symlinked or shared rules file. A new
+        // MCP-only attachment must not touch it, even when detaching later.
+        let manage_rules = projection.is_some_and(|(b, _)| b.projection.static_instructions)
+            || store
+                .get_binding(&spec.id)
+                .map_or(projection.is_none(), |b| b.projection.static_instructions);
+        if let Some(instr) = spec.instructions.as_ref().filter(|_| manage_rules) {
             let path = expand_home(&instr.path, &self.home_dir);
             let before = read_optional(&path)?;
             let raw = before.as_deref().unwrap_or("");
             check_fence(raw)?;
+            // Older releases used GEMINI.md for Antigravity. Never let a
+            // second harness replace or remove a different binding's fence.
+            let other_owner = fence_owner(raw).filter(|owner| *owner != spec.id);
+            if let Some(owner) = other_owner
+                .filter(|_| projection.is_some_and(|(b, _)| b.projection.static_instructions))
+            {
+                return Err(AdapterError::InvalidConfig(spec.id.clone(), format!(
+                    "{} contains rules for {owner}. Reapply or detach {owner} first. / 请先重新同步或断开 {owner}。", path.display()
+                )));
+            }
             let after = match (projection, instr.mode) {
                 (Some((binding, comp)), InstructionMode::ManagedFence)
                     if binding.projection.static_instructions =>
@@ -328,6 +444,7 @@ impl AdapterRegistry {
                         &comp.static_markdown,
                     ))
                 }
+                (_, InstructionMode::ManagedFence) if other_owner.is_some() => before.clone(),
                 (_, InstructionMode::ManagedFence) => {
                     let (clean, changed) = remove_managed_fence(raw);
                     if !changed {
@@ -346,6 +463,15 @@ impl AdapterRegistry {
                     }
                 }
             };
+            if matches!(spec.id.as_str(), "mcode" | "trae" | "trae-cn")
+                && after.as_ref().is_some_and(|text| text.len() > 32 * 1024)
+                && projection.is_some_and(|(b, _)| b.projection.static_instructions)
+            {
+                return Err(AdapterError::InvalidConfig(
+                    spec.id.clone(),
+                    "Instructions exceed 32 KiB".into(),
+                ));
+            }
             if after != before {
                 changes.push(FileChange {
                     bucket: backup_bucket_key(&path),
@@ -359,7 +485,6 @@ impl AdapterRegistry {
         if let Some(mcp) = &spec.mcp {
             let path = expand_home(&mcp.path, &self.home_dir);
             let before = read_optional(&path)?;
-            let segs = mcp.key_segments();
             let existing = crate::mcp_config::entry(before.as_deref().unwrap_or(""), mcp)?;
             let args = Self::mcp_args_for_id(store, &spec.id);
             let enabled = projection.is_some_and(|(b, _)| b.projection.mcp);
@@ -384,46 +509,42 @@ impl AdapterRegistry {
                 )));
             }
             let dsh = mcp.format == ConfigFormat::Yaml && mcp.key_path == crate::dsh::KEY;
-            let after = if dsh {
-                crate::dsh::render(
+            let after = if dsh || enabled || existing.is_some() {
+                crate::mcp_config::render(
                     before.as_deref(),
-                    enabled.then_some((&self.pcontext_bin, &args)),
+                    mcp,
+                    &spec.id,
+                    enabled.then_some((self.pcontext_bin.as_str(), args.as_slice())),
                 )?
-            } else if enabled {
-                let raw = before.as_deref();
-                Some(match mcp.format {
-                    ConfigFormat::Json if spec.id == "opencode" => {
-                        crate::surgical::upsert_opencode_mcp(raw, &segs, &self.pcontext_bin, &args)?
-                    }
-                    ConfigFormat::Json if spec.id == "copilot" => {
-                        crate::surgical::upsert_copilot_mcp(raw, &segs, &self.pcontext_bin, &args)?
-                    }
-                    ConfigFormat::Json => upsert_json_mcp(
-                        raw,
-                        &segs,
-                        &self.pcontext_bin,
-                        &args,
-                        mcp.include_transport_field,
-                    )?,
-                    ConfigFormat::Toml => upsert_toml_mcp(raw, &segs, &self.pcontext_bin, &args)?,
-                    ConfigFormat::Yaml => upsert_yaml_mcp(
-                        raw,
-                        &segs,
-                        &self.pcontext_bin,
-                        &args,
-                        mcp.include_transport_field,
-                    )?,
-                })
-            } else if let Some(raw) = before.as_deref() {
-                let (clean, _) = match mcp.format {
-                    ConfigFormat::Json => remove_json_mcp(raw, &segs)?,
-                    ConfigFormat::Toml => remove_toml_mcp(raw, &segs)?,
-                    ConfigFormat::Yaml => remove_yaml_mcp(raw, &segs)?,
-                };
-                Some(clean)
             } else {
-                None
+                before.clone()
             };
+            if spec.id == "antigravity"
+                && spec
+                    .instructions
+                    .as_ref()
+                    .is_some_and(|i| i.path == "~/.gemini/config/AGENTS.md")
+                && existing.is_some()
+                && store.get_binding("antigravity").is_ok()
+            {
+                // The matching server argv above proves this store owns the old projection.
+                let old = self.home_dir.join(".gemini/GEMINI.md");
+                if let Ok(Some(raw)) = read_optional(&old) {
+                    if fence_owner(&raw) == Some("antigravity") {
+                        check_fence(&raw)?;
+                        let (clean, changed) = remove_managed_fence(&raw);
+                        if changed {
+                            changes.push(FileChange {
+                                bucket: backup_bucket_key(&old),
+                                path: old,
+                                before: Some(raw),
+                                after: (!clean.is_empty()).then_some(clean),
+                                instructions: true,
+                            });
+                        }
+                    }
+                }
+            }
             let unchanged = !dsh
                 && enabled
                 && existing.is_some()
@@ -563,6 +684,16 @@ impl AdapterRegistry {
                 .then(|| compiled.content_fingerprint.clone());
             next.last_projected_at = Some(chrono::Utc::now());
             next.last_projected_command = mcp_enabled.then(|| self.pcontext_bin.clone());
+            next.last_projected_mcp_path = self
+                .get(&binding.harness)?
+                .mcp
+                .as_ref()
+                .filter(|_| {
+                    mcp_enabled
+                        && self.is_preset(&binding.harness)
+                        && !crate::builtins::mcp_candidates(&binding.harness).is_empty()
+                })
+                .map(|m| m.path.clone());
             store.save_binding(&next)?;
             Ok(())
         })?;
@@ -669,6 +800,13 @@ impl AdapterRegistry {
             mcp_removed: changes.iter().any(|c| !c.instructions),
         })
     }
+}
+
+fn fence_owner(raw: &str) -> Option<&str> {
+    let (_, marker) = raw.split_once("<!-- pcontext:start")?;
+    let (header, _) = marker.split_once("-->")?;
+    let (_, binding) = header.split_once("binding=\"")?;
+    Some(binding.split_once('"')?.0)
 }
 
 struct FileChange {

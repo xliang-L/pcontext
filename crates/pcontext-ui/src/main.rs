@@ -38,6 +38,7 @@ enum Tab {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HarnessDraft {
+    static_instructions: bool,
     scenes: Vec<String>,
     vault_policy: String,
     max_tokens: usize,
@@ -49,6 +50,7 @@ struct HarnessDraft {
 impl From<&BindingDto> for HarnessDraft {
     fn from(b: &BindingDto) -> Self {
         Self {
+            static_instructions: b.projection.static_instructions,
             scenes: b.scenes.clone(),
             vault_policy: b.vault.policy.clone(),
             max_tokens: b.projection.max_static_tokens,
@@ -67,7 +69,7 @@ impl HarnessDraft {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        let mut body = json!({"scenes":self.scenes,"vault":self.vault_policy,"max_tokens":self.max_tokens,
+        let mut body = json!({"static_instructions":self.static_instructions,"scenes":self.scenes,"vault":self.vault_policy,"max_tokens":self.max_tokens,
           "write_policy":self.write_policy,"ephemeral_ttl_seconds":self.ephemeral_ttl_seconds});
         if !allowed.is_empty() {
             body["allowed_scenes"] = json!(allowed);
@@ -79,6 +81,7 @@ impl HarnessDraft {
 impl Default for HarnessDraft {
     fn default() -> Self {
         Self {
+            static_instructions: true,
             scenes: vec!["core".into(), "coding".into()],
             vault_policy: "deny".into(),
             max_tokens: 2400,
@@ -212,6 +215,7 @@ fn App() -> impl IntoView {
     let (rule_form, set_rule_form) = signal(false);
     let (saving_rule, set_saving_rule) = signal(false);
     let (show_all_tools, set_show_all_tools) = signal(false);
+    let (tool_query, set_tool_query) = signal(String::new());
     let (pending_harness, set_pending_harness) = signal(Option::<String>::None);
     let (config_snapshot, set_config_snapshot) = signal(Option::<(String, HarnessDraft)>::None);
     let (project_issues, set_project_issues) = signal(Vec::<String>::new());
@@ -699,12 +703,27 @@ fn App() -> impl IntoView {
         harness_drafts.get().get(id).cloned().unwrap_or_default()
     };
 
-    let remaining_tools = move || {
-        harnesses
-            .get()
-            .into_iter()
-            .filter(|h| !h.installed && !bindings.get().iter().any(|b| b.harness == h.id))
-            .count()
+    let primary_tool = move |h: &HarnessDto| {
+        h.installed
+            || h.source != "preset"
+            || bindings.with(|bs| bs.iter().any(|b| b.harness == h.id))
+    };
+    let remaining_tools =
+        move || harnesses.with(|hs| hs.iter().filter(|h| !primary_tool(h)).count());
+    let visible_tools = move || {
+        let mut list = sorted_tools();
+        let query = tool_query.get().trim().to_lowercase();
+        if query.is_empty() {
+            if !show_all_tools.get() {
+                list.retain(primary_tool);
+            }
+        } else {
+            list.retain(|h| {
+                let text = format!("{} {}", h.id, h.display_name).to_lowercase();
+                query.split_whitespace().all(|word| text.contains(word))
+            });
+        }
+        list
     };
     let cancel_config = move || {
         if let Some((id, old)) = config_snapshot.get_untracked() {
@@ -1448,28 +1467,37 @@ fn App() -> impl IntoView {
                                 </Show>
 
                                 <div class="row tools-heading">
-                                    <h3>{move||t("本机工具","Tools on this device")}</h3>
-                                    <Show when=move||{remaining_tools()>0 && remaining_tools()<harnesses.get().len()}>
+                                    <h3>{move||format!("{} · {}", t("工具目录","Tools"), harnesses.with(Vec::len))}</h3>
+                                    <div class="search-box" style="max-width:330px">
+                                        {icon_search()}
+                                        <input type="search" id="tool-search" aria-label=move||t("搜索全部工具","Search all tools")
+                                            placeholder=move||t("搜索全部工具名称或 ID","Search all tools by name or ID")
+                                            prop:value=move||tool_query.get() on:input=move|ev|set_tool_query.set(event_target_value(&ev)) />
+                                    </div>
+                                    <Show when=move||{ remaining_tools()>0 && tool_query.get().trim().is_empty() }>
                                         <button class="btn ghost xs" on:click=move |_|set_show_all_tools.update(|v|*v = !*v)>
-                                            {move||if show_all_tools.get(){t("收起未检测到的工具","Hide undetected tools").to_string()}else{format!("{} ({})",t("显示其他工具","Other tools"),remaining_tools())}}
+                                            {move||if show_all_tools.get(){t("收起其他工具","Show fewer tools").to_string()}else{format!("{} ({})",t("显示其他工具","Other tools"),remaining_tools())}}
                                         </button>
                                     </Show>
                                 </div>
+                                <Show when=move||!tool_query.get().is_empty() && visible_tools().is_empty()>
+                                    <p class="muted">{move||t("未找到匹配的工具。可以清空搜索或添加自定义工具。","No matches. Clear the search or add a custom tool.")}</p>
+                                </Show>
                                 <div class="harness-grid">
                                     <For
-                                        each=move || {
-                                            let mut list=sorted_tools();
-                                            if !show_all_tools.get() && remaining_tools()<list.len(){
-                                                list.retain(|h|h.installed || h.source=="declarative" || bindings.get().iter().any(|b|b.harness==h.id));
-                                            }
-                                            list
-                                        }
-                                        key=|h| (h.id.clone(),h.installed,h.display_name.clone())
+                                        each=visible_tools
+                                        key=|h| (h.id.clone(),h.installed,h.display_name.clone(),h.source.clone(),h.capabilities.clone())
                                         children=move |h| {
                                             let hid = h.id.clone();
                                             let dname = h.display_name.clone();
                                             let (av_letter, av_cls) = harness_avatar_meta(&hid);
                                             let is_custom = h.source == "declarative";
+                                            let caps = h.capabilities;
+                                            let has_rules = caps.iter().any(|c| matches!(c.as_str(), "instructions" | "bundle"));
+                                            let is_gemini = hid == "gemini";
+                                            let initials = if av_letter == "✦" && !is_custom {
+                                                dname.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase()
+                                            } else { av_letter.to_string() };
                                             let installed = h.installed;
 
                                             let dirty_key=hid.clone();
@@ -1506,7 +1534,7 @@ fn App() -> impl IntoView {
                                                     // Connection status
                                                     <div class="row">
                                                         <div class="row-start" style="gap:11px;">
-                                                            <span class=av_cls>{av_letter}</span>
+                                                            <span class=av_cls>{initials}</span>
                                                             <div>
                                                                 <div style="font-weight:600; font-size:14px; line-height:1.25;">{dname.clone()}</div>
                                                                 <div class="subtle mono" style="margin-top:2px;">{hid.clone()}</div>
@@ -1537,6 +1565,14 @@ fn App() -> impl IntoView {
                                                         </div>
                                                     </div>
 
+                                                    <div class="subtle">{move||caps.iter().map(|c|match c.as_str(){
+                                                        "instructions"=>t("指令文件","Rules"),
+                                                        "bundle"=>t("按需指令包","Context skill"),
+                                                        "sessions"=>t("会话提炼","Sessions"),
+                                                        "skills"=>"Skills",
+                                                        _=>"MCP",
+                                                    }).collect::<Vec<_>>().join("  ·  ")}</div>
+                                                    {is_gemini.then(||view!{<div class="issue-text">{move||t("Antigravity 也可能读取 GEMINI.md。需要隔离时，在配置中关闭写入指令文件。","Antigravity may also read GEMINI.md. Disable the instruction file in Configure for separate scopes.")}</div>})}
                                                     // Scene selection
                                                     <div>
                                                         <div class="subtle" style="margin-bottom:6px;">
@@ -1602,7 +1638,7 @@ fn App() -> impl IntoView {
                                                         </div>})
                                                     })}
                                                     // Token budget of the last applied configuration.
-                                                    {move || binding_budgets.get().get(&hid_bud).cloned().map(|bud| {
+                                                    {move || binding_budgets.get().get(&hid_bud).filter(|_| has_rules && get_draft(&hid_bud).static_instructions).cloned().map(|bud| {
                                                         let pct = (bud.used * 100).checked_div(bud.max).unwrap_or(0).min(100);
                                                         let cls = if pct >= 90 { "budget-fill danger" } else if pct >= 70 { "budget-fill warn" } else { "budget-fill" };
                                                         let is_zh = lang.get() == Lang::Zh;
@@ -2360,6 +2396,11 @@ fn App() -> impl IntoView {
                 // =============================================================
                 <Show when=move || config_harness_modal.get().is_some()>
                     {move || config_harness_modal.get().map(|(hid, dname)| {
+                        let caps = harnesses.with(|hs| hs.iter().find(|h| h.id == hid).map(|h| h.capabilities.clone()).unwrap_or_default());
+                        let has_rules = caps.iter().any(|c| matches!(c.as_str(), "instructions" | "bundle"));
+                        let has_mcp = caps.iter().any(|c| c == "mcp");
+                        let h_file = hid.clone();
+                        let h_toggle = hid.clone();
                         let h_sc = hid.clone();
                         let h_vp = hid.clone();
                         let h_vp2 = hid.clone();
@@ -2417,11 +2458,18 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
 
+                                    {has_rules.then(||view!{
+                                        <label class="row-start muted" style="margin-bottom:14px;">
+                                            <input type="checkbox" prop:checked=move||get_draft(&h_file).static_instructions
+                                                on:change=move|ev|set_harness_drafts.update(|m|m.entry(h_toggle.clone()).or_default().static_instructions=event_target_checked(&ev)) />
+                                            {move||t("写入指令文件","Write instruction file")}
+                                        </label>
+                                    })}
                                     <div class="form-grid-2">
                                         <div class="field-group">
                                             <label class="field-label">{move || t("L0 保险库权限", "L0 Vault Policy")}</label>
                                             <select
-                                                prop:value=move || current_policy.get()
+                                                disabled=!has_mcp prop:value=move || current_policy.get()
                                                 on:change=move |ev| {
                                                     let v = event_target_value(&ev);
                                                     set_harness_drafts.update(|m| m.entry(h_vp2.clone()).or_default().vault_policy = v);
@@ -2436,7 +2484,7 @@ fn App() -> impl IntoView {
                                             <label class="field-label">{move || t("静态 Token 预算上限", "Max Static Tokens")}</label>
                                             <input
                                                 type="number"
-                                                prop:value=move || get_draft(&h_tok).max_tokens.to_string()
+                                                disabled=!has_rules prop:value=move || get_draft(&h_tok).max_tokens.to_string()
                                                 on:input=move |ev| {
                                                     let v: usize = event_target_value(&ev).parse().unwrap_or(2400);
                                                     set_harness_drafts.update(|m| m.entry(h_tok2.clone()).or_default().max_tokens = v);
@@ -2446,7 +2494,7 @@ fn App() -> impl IntoView {
                                         <div class="field-group">
                                             <label class="field-label">{move || t("MCP 写入策略", "MCP Write Policy")}</label>
                                             <select
-                                                prop:value=move || current_write.get()
+                                                disabled=!has_mcp prop:value=move || current_write.get()
                                                 on:change=move |ev| {
                                                     let v = event_target_value(&ev);
                                                     set_harness_drafts.update(|m| m.entry(h_wp2.clone()).or_default().write_policy = v);
@@ -2525,7 +2573,8 @@ fn App() -> impl IntoView {
                                         let (label,warning)=match key{
                                             "update-instructions"=>(t("指令文件","Instructions"),false),
                                             "upsert-mcp-config"=>(t("MCP 配置","MCP config"),false),
-                                                "remove-legacy-mcp"=>(t("移除旧 MCP 项","Remove old MCP entry"),true),
+                                            "remove-legacy-instructions"=>(t("移除托管指令","Remove managed rules"),true),
+                                            "remove-legacy-mcp"=>(t("移除旧 MCP 项","Remove old MCP entry"),true),
                                             "link-skill"=>(t("链接技能","Link skill"),false),
                                             "skip-skill-conflict"=>(t("同名，跳过","Conflict · skip"),true),
                                             _=>(t("移除旧链接","Remove link"),true)
@@ -2538,8 +2587,12 @@ fn App() -> impl IntoView {
                                         </div>}
                                     }).collect::<Vec<_>>()}
                                 </div>
-                                <h4 class="mini-heading">{move||t("工具将读到的内容","Context the tool will receive")}</h4>
-                                <div class="code-block">{pv.static_markdown}</div>
+                                {if preview_paths.get().iter().any(|a|a["kind"]=="update-instructions") {
+                                    view!{<h4 class="mini-heading">{move||t("工具将读到的内容","Context the tool will receive")}</h4>
+                                        <div class="code-block">{pv.static_markdown}</div>}.into_any()
+                                } else {
+                                    view!{<p class="muted">{move||t("本次不写入静态指令，仅同步上方列出的内容。","No static instructions. Only the changes listed above will be applied.")}</p>}.into_any()
+                                }}
                                 <div class="modal-footer">
                                     <span class="subtle">{move||t("尚未写入。更新已有文件前会自动备份。","Nothing written yet. Existing files are backed up.")}</span>
                                     <div class="row-start">
@@ -2570,20 +2623,18 @@ fn App() -> impl IntoView {
                             </div>
 
                             <Show when=move || editing_adapter_id.get().is_none()>
-                                <div class="preset-bar">
-                                    <span class="subtle">{move || t("一键填充主流预设：", "1-Click Presets:")}</span>
-                                    <For
-                                        each=move || harness_templates.get()
-                                        key=|tpl| tpl.id.clone()
-                                        children=move |tpl| {
-                                            let tpl_click = tpl.clone();
-                                            view! {
-                                                <button class="chip" on:click=move |_| apply_adapter_spec_to_form(tpl_click.clone(), false)>
-                                                    {tpl.display_name}
-                                                </button>
-                                            }
-                                        }
-                                    />
+                                <div class="field-group" style="margin-bottom:14px;">
+                                    <label class="field-label" for="preset-paths">{move||t("自定义工具路径（已挂载的工具请先断开）","Customize paths for an unbound tool")}</label>
+                                    <select id="preset-paths" on:change=move|ev|{
+                                        let id=event_target_value(&ev);
+                                        if let Some(spec)=harness_templates.get().into_iter().find(|s|s.id==id) {
+                                            apply_adapter_spec_to_form(spec,false);
+                                        } else { open_adapter_modal_for_create(); }
+                                    }>
+                                        <option value="">{move||t("新建自定义工具","New custom tool")}</option>
+                                        <For each=move||{harness_templates.get().into_iter().filter(|s|harnesses.with(|hs|hs.iter().any(|h|h.id==s.id && h.source=="preset")) && !bindings.with(|bs|bs.iter().any(|b|b.harness==s.id))).collect::<Vec<_>>() }
+                                            key=|s|s.id.clone() children=move|s|view!{<option value=s.id>{s.display_name}</option>} />
+                                    </select>
                                 </div>
                             </Show>
 

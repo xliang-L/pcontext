@@ -86,6 +86,61 @@ async function trial(label,run) {
   }
 }
 
+async function catalog({page,button,shot,start,home,put,text,cmd}){
+  put('.gemini/settings.json','{"theme":"dark"}');
+  const {api}=await start();
+  const overview=await api('overview');
+  const all=overview.harnesses;
+  assert(all.length>=53);
+  const cards=page.locator('.harness-card');
+  const search=page.locator('#tool-search');
+  const gemini=cards.filter({hasText:'Gemini CLI'});
+  await gemini.getByText('本机已检测',{exact:true}).waitFor();
+  assert((await cards.count())<all.length);
+  await page.getByRole('button',{name:/显示其他工具/}).click();
+  assert.equal(await cards.count(),all.length);
+  await shot('catalog-all-mobile',390,844);
+  await page.setViewportSize({width:1160,height:760});
+  await button('收起其他工具').click();
+  await search.fill('Claude Desktop');
+  assert.equal(await cards.count(),1);
+  await button('预览',cards).click();
+  const modal=page.locator('.modal-panel');
+  await modal.getByText(/claude_desktop_config.json/).waitFor();
+  assert(!(await modal.locator('.code-block').count()));
+  await page.keyboard.press('Escape');
+  await search.fill('no-such-tool');
+  await page.getByText(/未找到匹配的工具/).waitFor();
+  await search.fill('GeMiNi');
+  await button('配置',gemini).click();
+  await modal.getByRole('checkbox',{name:'写入指令文件'}).uncheck();
+  await button('保存并同步',modal).click();
+  await gemini.getByText('已同步',{exact:true}).waitFor();
+  assert(!fs.existsSync(path.join(home,'.gemini/GEMINI.md')));
+  const saved=JSON.parse(text('.gemini/settings.json'));
+  assert(saved.theme==='dark' && saved.mcpServers.pcontext.args.at(-1)==='gemini');
+  assert(JSON.parse(cmd('--json','mcp','test','--binding','gemini')).ok);
+  await button('断开',gemini).click();
+  await button('确认断开',gemini).click();
+  await button('接入此工具',gemini).waitFor();
+  assert(!JSON.parse(text('.gemini/settings.json')).mcpServers.pcontext);
+  await search.fill('qoder-cn');
+  await button('接入此工具',cards).click();
+  await modal.getByText(/qoder-cn.*AGENTS.md/).waitFor();
+  await shot('catalog-preset');
+  await button('确认应用').click();
+  await cards.getByText('已同步',{exact:true}).waitFor();
+  assert(fs.existsSync(path.join(home,'.qoder-cn/AGENTS.md')));
+  assert(!fs.existsSync(path.join(home,'.qoder')));
+  await button('添加其他工具').click();
+  await page.locator('#preset-paths').selectOption('kimi-cli');
+  assert.equal(await page.locator('#preset-paths option[value="qoder-cn"]').count(),0);
+  await button('保存适配器').click();
+  await modal.waitFor({state:'hidden'});
+  assert(text('.pcontext/adapters/kimi-cli.toml').includes('skill-bundle'));
+  pass('catalog search, capability-aware previews, independent editions and custom paths');
+}
+
 async function empty({page,button,nav,shot,start,cmd,home}){
   const {api}=await start();
   const first=await api('overview');
@@ -511,7 +566,7 @@ async function model({page,button,nav,shot,start,put,text}) {
 }
 
 try {
-  for(const [name,run] of Object.entries({empty,experienced,model,demo})){
+  for(const [name,run] of Object.entries({empty,experienced,model,demo,catalog})){
     if(!process.env.PCONTEXT_TEST_CASE || process.env.PCONTEXT_TEST_CASE===name)await trial(name,run);
   }
   assert(results.length>0,'No matching test case');

@@ -37,6 +37,10 @@
 3. 按 `⌘K` 或 `Ctrl+K`，搜索「备份」。支持中文短词、句中词和中英混排。「路由诊断」能查看某个工具的可见范围。
 4. 如已有 `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 或 `.mdc`，直接进入「指令文件」。登记工作区后可以查看手写部分、托管区块、修改差异和历史快照。切换文件时草稿在当前页面会话内保留。刷新或关闭页面前请保存。
 
+**查找其他工具**　「工具与挂载」下方可搜索全部 53 个工具和版本入口，包括本机未检测到的工具。用名称或 ID 搜索即可，例如 `gemini`、`kimi`、`pi` 或 `qoder-cn`。卡片列出指令文件、按需指令包、技能、MCP 和会话提炼等能力。「添加其他工具」可以自定义路径。完整清单见[接入说明](HARNESS-ADAPTERS.md#optional-presets)。
+
+**同时使用 Gemini CLI 和 Antigravity**　两个宿主可能都读取 `~/.gemini/GEMINI.md`。若场景需要隔离，在 Gemini CLI 卡片的「配置」里取消「写入指令文件」，或运行 `pcontext attach gemini --scenes coding --instructions false`。这会保留技能和 MCP。旧版用户先预览并重新同步 Antigravity，再挂载 Gemini CLI。
+
 **想完全隔离试用**，先在新终端创建临时用户目录。示例适用于 macOS 和 Linux。仅设置 `--home` 更换的是资料库，仍然会读取当前用户的工具路径。下列示例同时隔离这两处。
 
 ```bash
