@@ -164,6 +164,7 @@ def test(root):
             pass
 
         def do_POST(self):
+            assert self.headers.get('Authorization') != 'Bearer should-not-be-used'
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             user = json.loads(payload['messages'][1]['content'])['user_messages'][0]
             candidate = dict(title='部署检查', kind='skill', scenes=['coding'], skill_name='release-check',
@@ -180,7 +181,11 @@ def test(root):
         worker.start()
         model = dict(PCONTEXT_LLM_BASE_URL=f'http://127.0.0.1:{provider.server_port}/v1',
                      PCONTEXT_LLM_API_KEY='test-only', PCONTEXT_LLM_MODEL='fixture')
-        preview = request('sync', '--use-env', '--dry-run', extra=model)
+        local = dict(PCONTEXT_LLM_BASE_URL=model['PCONTEXT_LLM_BASE_URL'],
+                     PCONTEXT_LLM_MODEL='fixture', DEEPSEEK_API_KEY='should-not-be-used')
+        remote = dict(model, PCONTEXT_LLM_BASE_URL='https://example.invalid/v1')
+        assert 'requires a local model' in cli('sync', '--use-env', '--offline', extra=remote, ok=False)
+        preview = request('sync', '--offline', '--use-env', '--dry-run', extra=local)
         assert preview['candidates_queued'] == 1 and request('inbox', 'list') == []
         incoming = request('sync', '--use-env', extra=model)['candidates'][0]
         assert incoming['source_quote'] and incoming['source_model']=='fixture'
@@ -203,7 +208,13 @@ def test(root):
     assert request(*reveal, '--allow-non-tty', extra=secret_env) == {'account': value}
     cli('scene', 'delete', 'life-admin', ok=False)
     cli('vault', 'add-record', 'demo', '--label', 'Duplicate', extra=secret_env, ok=False)
-    passed('no-echo PTY input, edit, explicit reveal, duplicate and scene guards')
+    assert request('vault', 'list', extra=secret_env)[0]['policy'] == 'deny'
+    photo = root / 'private-filename.png'
+    photo.write_bytes(b'fixture bytes')
+    meta = request('vault','add-asset','trip',str(photo),'--label','Photo',extra=secret_env)
+    assert meta['policy']=='deny' and meta['blob_filename']=='image.png'
+    assert 'private-filename' not in json.dumps(request('vault','list', extra=secret_env))
+    passed('no-echo PTY input, private defaults, encrypted attachments, explicit reveal and scene guards')
 
     archive = root / 'trial.pctx.enc'
     dest = root / 'new hub'
@@ -216,6 +227,7 @@ def test(root):
     assert not list((dest / 'bindings').glob('*.toml'))
     restored_env = {'PCONTEXT_VAULT_PASSPHRASE': backup_pass}
     assert request('--home', str(dest), *reveal, '--allow-non-tty', extra=restored_env)['account'] == value
+    assert len(request('--home',str(dest),'vault','list',extra=restored_env))==2
     assert (dest / 'skills/review/scripts/check.sh').read_text() == 'echo sample'
     assert request('--home', str(dest), 'memory', 'search', '回滚')
     passed('encrypted export, verification, clean restore and separate unlock passphrase')

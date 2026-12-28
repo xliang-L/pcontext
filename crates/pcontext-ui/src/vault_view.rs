@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gloo_net::http::Request;
@@ -27,6 +27,15 @@ fn kind_label(kind: &str, lang: Lang) -> &'static str {
         _ => lang.t("自定义", "Custom"),
     }
 }
+fn field_label(key: &str, lang: Lang) -> &str {
+    match key {
+        "username" => lang.t("用户名", "Username"),
+        "password" => lang.t("密码", "Password"),
+        "preference" => lang.t("偏好内容", "Preference"),
+        "api_key" => lang.t("API 密钥", "API key"),
+        _ => key,
+    }
+}
 fn template(kind: &str) -> Vec<(String, String)> {
     let keys: &[&str] = match kind {
         "account" => &["username", "password"],
@@ -39,6 +48,43 @@ fn template(kind: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+// Show the already compiled, per-scene limits rather than the tool's requested policy.
+fn tool_visibility(
+    policy: &str,
+    scenes: &[String],
+    bindings: &HashMap<String, TokenBudgetDto>,
+    lang: Lang,
+) -> String {
+    let mut readers = Vec::new();
+    for (tool, binding) in bindings {
+        let access = scenes
+            .iter()
+            .filter_map(|id| binding.vault_scope.get(id))
+            .map(|s| match (policy, s.as_str()) {
+                ("ask-each-time", "ask-each-time") => 2,
+                ("metadata-only" | "ask-each-time", "metadata-only" | "ask-each-time") => 1,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        if access > 0 {
+            let limit = if access == 2 {
+                lang.t("逐次申请", "Ask each time")
+            } else {
+                lang.t("仅目录", "Directory only")
+            };
+            readers.push(format!("{tool} · {limit}"));
+        }
+    }
+    readers.sort();
+    if readers.is_empty() {
+        lang.t("当前没有工具可见", "Hidden from all tools")
+            .to_owned()
+    } else {
+        readers.join("  /  ")
+    }
+}
+
 #[component]
 pub fn VaultView(
     lang: ReadSignal<Lang>,
@@ -49,6 +95,7 @@ pub fn VaultView(
     auto_lock_minutes: ReadSignal<u64>,
     scenes: ReadSignal<Vec<SceneDto>>,
     vault_items: ReadSignal<Vec<VaultItemMetaDto>>,
+    binding_budgets: ReadSignal<HashMap<String, TokenBudgetDto>>,
     audit_events: ReadSignal<Vec<AuditEventDto>>,
     unlock_mode: ReadSignal<String>,
     prefill_hint: ReadSignal<Option<(String, String)>>,
@@ -368,6 +415,8 @@ pub fn VaultView(
                             each=move || vault_items.get()
                             key=|v| format!("{}:{}", v.id, v.updated_at)
                             children=move |v| {
+                                let item_policy = v.policy.clone();
+                                let item_scenes = v.scenes.clone();
                                 let vid_open = v.id.clone();
                                 let vid_edit = v.id.clone();
                                 let vid_del = v.id.clone();
@@ -379,11 +428,12 @@ pub fn VaultView(
                                             <div class="row-start" style="gap:6px; margin-bottom:4px;">
                                                 <span class="pill accent">{kind_label(&v.kind,lang.get())}</span>
                                                 <strong style="font-size:13.5px;">{v.label}</strong>
-                                                <span class="pill">{super::vault_policy_badge(&v.policy,lang.get())}</span>
+                                                <span class="pill">{if v.policy=="deny"{t("仅自己可见","Only me")}else{super::vault_policy_badge(&v.policy,lang.get())}}</span>
                                             </div>
+                                            <div class="vault-readers">{move||binding_budgets.with(|b|tool_visibility(&item_policy,&item_scenes,b,lang.get()))}</div>
                                             <div class="subtle mono">
                                                 {v.scenes.join(" · ")}
-                                                {(!v.field_names.is_empty()).then(|| format!(" · {} {}", t("字段","Fields"),v.field_names.join(", ")))}
+                                                {(!v.field_names.is_empty()).then(|| format!(" · {} {}", t("字段","Fields"),v.field_names.iter().map(|k|field_label(k,lang.get())).collect::<Vec<_>>().join(", ")))}
                                                 {if v.has_blob {
                                                     format!(" · {} ({} B)", v.blob_filename.unwrap_or_default(), v.blob_size.unwrap_or(0))
                                                 } else {
@@ -556,12 +606,20 @@ pub fn VaultView(
                             </Show>
                             <div class="field-group">
                                 <label for="vault-label" class="field-label">{move||t("资料名称","Label")}</label>
-                                <input id="vault-label" type="text" placeholder=move||t("例如，出行习惯。名称请勿包含秘密","e.g. Travel preferences. Keep secrets out of the label.")
+                                <input id="vault-label" type="text" placeholder=move||match rec_kind.get().as_str() {
+                                        "account"=>t("例如，常用邮箱","e.g. Personal email"),
+                                        "asset"=>t("例如，旅行资料","e.g. Travel documents"),
+                                        "preference"=>t("例如，出行习惯","e.g. Travel preferences"),
+                                        _=>t("取一个容易识别的名字","Choose a recognizable name")
+                                    }
                                     prop:value=move||rec_label.get() on:input=move|ev|set_rec_label.set(event_target_value(&ev))/>
+                                <span class="subtle">{move||t("名称和场景以明文保存，请勿填写敏感内容。","Names and scenes are plaintext. Keep private details out of them.")}</span>
                             </div>
                             <Show when=move||rec_kind.get()=="asset" && editing_id.get().is_none()>
                                 <div class="field-group vault-file">
                                     <label class="field-label" for="vault-upload">{move||t("选择图片或 PDF，最大 16 MB","Choose an image or PDF, up to 16 MB")}</label>
+                                    <div class="file-picker">
+                                    <span class="btn secondary sm">{move||t("选择文件","Choose file")}</span>
                                     <input id="vault-upload" type="file" accept="image/png,image/jpeg,image/webp,application/pdf" on:change=move|ev|{
                                         let input=event_target::<HtmlInputElement>(&ev);
                                         selected_file.set(None);
@@ -573,7 +631,8 @@ pub fn VaultView(
                                             selected_file.set(Some(file));
                                         }
                                     }/>
-                                    <span class="subtle">{move||selected_file.get().map(|f|format!("{} · {} KB",f.name(),(f.size()/1024.0).ceil()))}</span>
+                                    <span class="subtle">{move||selected_file.get().map(|f|format!("{} · {} KB",f.name(),(f.size()/1024.0).ceil())).unwrap_or_else(||"PNG · JPEG · WebP · PDF".into())}</span>
+                                    </div>
                                 </div>
                             </Show>
                             <Show when=move||editing_id.get().is_none() && rec_kind.get()=="account">
@@ -747,8 +806,7 @@ pub fn VaultView(
                                 <div class="modal-header">
                                     <div class="row-start">
                                         <span class="pill accent">{kind_label(&dto.meta.kind,lang.get())}</span>
-                                        <h3 style="margin:0;">{dto.meta.label}</h3>
-                                        <span class="subtle mono">{dto.meta.id}</span>
+                                        <h3 style="margin:0;" title=dto.meta.id>{dto.meta.label}</h3>
                                     </div>
                                     <button class="btn ghost sm" on:click=move |_| set_vault_reveal_modal.set(None)>"×"</button>
                                 </div>
@@ -765,8 +823,8 @@ pub fn VaultView(
                                             view! {
                                                 <div class="list-row" style="padding:11px 14px;">
                                                     <div>
-                                                        <div class="subtle mono">{k.clone()}</div>
-                                                        <div class="mono" style="margin-top:2px; font-size:13px;">
+                                                        <div class="subtle">{field_label(&k,lang.get()).to_owned()}</div>
+                                                        <div class="mono" style="margin-top:5px;font-size:14px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere;">
                                                             {move || if revealed_keys.get().contains(&k_check) {
                                                                 v_show.clone()
                                                             } else {
@@ -811,7 +869,7 @@ pub fn VaultView(
                                 })}
 
                                 {dto.secret.notes.map(|n| view! {
-                                    <div class="muted" style="margin-bottom:10px;">"Notes: " {n}</div>
+                                    <div class="muted" style="margin-bottom:10px;">{t("备注","Notes")}" · " {n}</div>
                                 })}
 
                                 {has_blob.then(|| {

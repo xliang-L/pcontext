@@ -197,3 +197,39 @@ fn ungrounded_suggestions_and_transport_errors_do_not_consume_sessions() {
     opts.llm_config.as_mut().unwrap().base_url = "https://example.invalid/v1".into();
     assert!(run_sync(&store, &reg, home.path(), &opts).is_err());
 }
+
+#[test]
+fn a_bounded_successful_scan_does_not_repeat_or_skip_back_over_a_correction() {
+    use pcontext_adapters::AdapterRegistry;
+    use pcontext_core::PContextStore;
+    use pcontext_distill::{run_sync, SyncOptions};
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(home.path().join("hub"));
+    store.init().unwrap();
+    let registry = AdapterRegistry::load(&store, home.path().into(), "pcontext".into()).unwrap();
+    let dir = home.path().join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let correction = "撤回之前的要求。".repeat(710);
+    let recent = "接下来按新约定写报告。";
+    let file = ["早期未修正的偏好。", &correction, recent]
+        .map(|text| json!({"role":"user","content":text}).to_string())
+        .join("\n");
+    std::fs::write(dir.join("long.jsonl"), file).unwrap();
+    let (model, worker) = support::provider(1, move |_, turns| {
+        assert_eq!(turns, vec![recent.to_owned()]);
+        (200, json!({"candidates":[]}))
+    });
+    let opts = SyncOptions {
+        harnesses: vec!["codex".into()],
+        llm_config: Some(model),
+        offline_only: true,
+        ..Default::default()
+    };
+    let run = || run_sync(&store, &registry, home.path(), &opts).unwrap();
+    let first = run();
+    assert_eq!(first.llm_succeeded_sessions, 1);
+    assert!(first.warnings.iter().any(|w| w.contains("2 messages")));
+    worker.join().unwrap();
+    assert_eq!(run().sessions_scanned, 0);
+}

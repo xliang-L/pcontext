@@ -261,6 +261,8 @@ pub struct DistillSettingsDto {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TokenBudgetDto {
+    #[serde(default)]
+    pub vault_scope: BTreeMap<String, String>,
     #[serde(default = "default_deny")]
     pub vault_policy: String,
     pub used: usize,

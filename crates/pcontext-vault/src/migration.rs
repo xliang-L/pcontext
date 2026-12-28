@@ -78,6 +78,9 @@ pub fn export(
     out: &Path,
 ) -> Result<MigrationReport> {
     store.ensure_initialized()?;
+    if passphrase.len() > 4096 {
+        return Err(invalid("Passphrase exceeds 4096 bytes"));
+    }
     if passphrase.chars().count() < 8 || passphrase.trim().is_empty() {
         return Err(invalid(
             "Use at least 8 characters for the backup passphrase",

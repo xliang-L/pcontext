@@ -159,6 +159,7 @@ fn App() -> impl IntoView {
 
     // Core hub state
     let (home_path, set_home_path) = signal(String::new());
+    let (standard_home, set_standard_home) = signal(false);
     let (counts, set_counts) = signal(OverviewCounts::default());
     let demo_step = move || {
         counts.with(|c| {
@@ -305,6 +306,7 @@ fn App() -> impl IntoView {
                     set_demo.set(v["demo"].as_bool().unwrap_or(false));
                     if let Some(h) = v["home"].as_str() {
                         set_home_path.set(h.to_string());
+                        set_standard_home.set(v["standard_home"].as_bool().unwrap_or(false));
                     }
                     if let Ok(c) = serde_json::from_value::<OverviewCounts>(v["counts"].clone()) {
                         set_counts.set(c);
@@ -1105,7 +1107,7 @@ fn App() -> impl IntoView {
                                 </span>
                             </div>
                             <div class="subtle mono home-path" title=move||home_path.get()>
-                                {move || home_path.get()}
+                                {move || if standard_home.get(){"~/.pcontext".to_owned()}else{home_path.get()}}
                             </div>
                         </div>
                     </aside>
@@ -1823,7 +1825,7 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
                                 </div>
-                                <sync_panel::SyncPanel lang=lang sources=harvest_sources provider=distill_cfg demo=demo
+                                <sync_panel::SyncPanel lang=lang sources=harvest_sources provider=distill_cfg demo=demo vault_unlocked=vault_unlocked
                                     on_settings=Callback::new(move |_|set_active_tab.set(Tab::Settings))
                                     on_done=Callback::new(move |_|{fetch_inbox();fetch_overview();}) />
 
@@ -1875,11 +1877,11 @@ fn App() -> impl IntoView {
                                     <Show when=move || inbox.get().is_empty()>
                                         <div class="empty-state">
                                             <div class="empty-icon">{icon_inbox()}</div>
-                                            <div class="empty-title">{move || t("收件箱已清空", "Inbox Zero")}</div>
+                                            <div class="empty-title">{move || t("暂无待审内容", "Nothing to review")}</div>
                                             <div class="empty-sub">
                                                 {move || t(
-                                                    "配置模型后先试一段文字，或从指定工具提炼。也可以在「指令文件」里导入自己的规则。",
-                                                    "Try a passage with a configured model or distill selected sessions. You can also import your own rules from Agent Files."
+                                                    "送审的建议会出现在这里。你可以核对原话、修改或忽略，再决定哪些内容要长期保留。",
+                                                    "When suggestions arrive, check the evidence, edit or dismiss them and decide what to keep."
                                                 )}
                                             </div>
                                         </div>
@@ -1951,7 +1953,7 @@ fn App() -> impl IntoView {
                                                                     view!{<ReadMore text=c.body.clone() lang=lang/>}.into_any()
                                                                 }else{().into_any()}}
                                                                 <div class="subtle mono" style="margin-top:5px;">
-                                                                    {format!("[{}] · {}{}", c.scenes.join(", "), c.proposed_by,c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
+                                                                    {format!("{} · {}{}", c.scenes.join(", "), if c.proposed_by=="distill:preview" {t("试提炼","Passage")} else {c.proposed_by.trim_start_matches("distill:")}, c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
                                                                 </div>
                                                                 <div>{c.source_quote.clone().map(|quote|view!{
                                                                     <details class="source-quote"><summary>{t("核对原话","View evidence")}</summary><blockquote>{quote}</blockquote></details>
@@ -2194,6 +2196,7 @@ fn App() -> impl IntoView {
                                     auto_lock_minutes=vault_auto_lock_mins
                                     scenes=scenes
                                     vault_items=vault_items
+                                    binding_budgets=binding_budgets
                                     audit_events=audit_events
                                     unlock_mode=unlock_mode
                                     prefill_hint=vault_prefill_hint

@@ -72,16 +72,23 @@ impl LlmDistillConfig {
 
     /// Discover optional LLM config from environment variables (OpenAI / DeepSeek / custom compatible endpoint).
     pub fn from_env() -> Option<Self> {
-        if let Ok(key) = std::env::var("PCONTEXT_LLM_API_KEY") {
-            if !key.trim().is_empty() {
-                return Some(Self {
-                    base_url: std::env::var("PCONTEXT_LLM_BASE_URL")
-                        .unwrap_or_else(|_| "https://api.deepseek.com/v1".into()),
-                    api_key: key,
-                    model: std::env::var("PCONTEXT_LLM_MODEL")
-                        .unwrap_or_else(|_| "deepseek-chat".into()),
-                });
+        let base = std::env::var("PCONTEXT_LLM_BASE_URL").ok();
+        let model = std::env::var("PCONTEXT_LLM_MODEL").ok();
+        let api_key = std::env::var("PCONTEXT_LLM_API_KEY").unwrap_or_default();
+        if base.is_some() || model.is_some() || !api_key.trim().is_empty() {
+            // Respect an explicit endpoint, even if it is misconfigured. Never reroute
+            // an intended local request to an unrelated cloud provider.
+            let base_url = base.unwrap_or_else(|| "https://api.deepseek.com/v1".into());
+            let local = Self::validate_url(&base_url).ok()?;
+            let model = model.unwrap_or_else(|| "deepseek-chat".into());
+            if model.trim().is_empty() || (!local && api_key.trim().is_empty()) {
+                return None;
             }
+            return Some(Self {
+                base_url,
+                api_key,
+                model,
+            });
         }
         if let Ok(key) = std::env::var("DEEPSEEK_API_KEY") {
             if !key.trim().is_empty() {
@@ -207,6 +214,7 @@ fn extract_messages(
     let mut result = Extraction::default();
     let mut messages = Vec::new();
     let mut bytes = 0;
+    let mut at_limit = false;
     for turn in turns.iter().rev().filter(|t| t.role == "user") {
         let text = turn.text.trim();
         if text.is_empty()
@@ -215,7 +223,9 @@ fn extract_messages(
         {
             continue;
         }
-        if bytes + text.len() > MAX_TEXT || messages.len() >= 80 {
+        if at_limit || bytes + text.len() > MAX_TEXT || messages.len() >= 80 {
+            // Do not skip over a long correction and send an earlier preference by itself.
+            at_limit = true;
             result.omitted += 1;
             continue;
         }
@@ -227,7 +237,16 @@ fn extract_messages(
     }
     messages.reverse();
     result.sent = messages.len();
-    let catalog=scenes.iter().map(|s|json!({"id":s.id,"name":s.name,"scope":pcontext_vault::scrub_secrets(&s.description).scrubbed_text})).collect::<Vec<_>>();
+    let catalog = scenes
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": pcontext_vault::scrub_secrets(&s.name).scrubbed_text,
+                "scope": pcontext_vault::scrub_secrets(&s.description).scrubbed_text
+            })
+        })
+        .collect::<Vec<_>>();
     let input = json!({"available_scenes":catalog,"user_messages":messages});
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
     let client = model_client(cfg, 90)?;
@@ -272,6 +291,11 @@ fn extract_messages(
     let rows = parsed["candidates"]
         .as_array()
         .ok_or_else(|| DistillError::Distill("Missing candidates array".into()))?;
+    if rows.len() > 6 {
+        return Err(DistillError::Distill(
+            "Too many suggestions in the model response".into(),
+        ));
+    }
     for row in rows {
         if let Some(candidate) = validated_candidate(row, &messages, harness, scenes, cfg) {
             result.candidates.push(candidate);

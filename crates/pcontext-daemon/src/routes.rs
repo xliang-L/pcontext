@@ -109,6 +109,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sync", post(trigger_sync))
         .route("/distill/preview", post(crate::distill_preview::preview))
         .route("/distill/queue", post(crate::distill_preview::queue))
+        .route(
+            "/distill/private",
+            post(crate::distill_preview::save_private),
+        )
         .route("/inbox", get(list_inbox))
         .route("/inbox/batch", post(batch_inbox))
         .route("/inbox/:id/approve", post(approve_inbox))
@@ -515,6 +519,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
 
     Ok(Json(json!({
         "home": state.store.root(),
+        "standard_home":state.store.root() == state.home_dir.join(".pcontext"),
         "demo":state.demo_end.is_some(),
         "counts": {
             "scenes":snapshot.scene_count(),
@@ -1770,7 +1775,7 @@ struct VaultPutRecordReq {
     label: String,
     #[serde(default)]
     scenes: Vec<String>,
-    #[serde(default = "default_ask")]
+    #[serde(default)]
     policy: VaultAccess,
     #[serde(default)]
     fields: BTreeMap<String, String>,
@@ -1784,15 +1789,11 @@ struct VaultUpdateRecordReq {
     label: String,
     #[serde(default)]
     scenes: Vec<String>,
-    #[serde(default = "default_ask")]
+    #[serde(default)]
     policy: VaultAccess,
     #[serde(default)]
     fields: BTreeMap<String, String>,
     notes: Option<String>,
-}
-
-fn default_ask() -> VaultAccess {
-    VaultAccess::AskEachTime
 }
 
 async fn vault_put_record(
@@ -1900,7 +1901,7 @@ struct VaultPutAssetReq {
     label: String,
     #[serde(default)]
     scenes: Vec<String>,
-    #[serde(default = "default_ask")]
+    #[serde(default)]
     policy: VaultAccess,
     filename: String,
     content_base64: String,

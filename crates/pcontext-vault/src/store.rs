@@ -455,7 +455,7 @@ impl VaultStore {
         self.get_metadata(id)
     }
 
-    /// Encrypt and store a binary identity/document asset (e.g., ID card JPG/PNG, passport scan, PDF).
+    /// Encrypt an image, PDF or other private attachment.
     #[allow(clippy::too_many_arguments)]
     pub fn put_asset(
         &self,
@@ -495,8 +495,8 @@ impl VaultStore {
         )
     }
 
-    /// Accept uploaded bytes in memory so the original name is preserved and there is no
-    /// temporary unencrypted upload file to leak across a crash.
+    /// Keep upload bytes in memory. The metadata may be shared, so do not store
+    /// the original filename, which can disclose the contents of a private attachment.
     #[allow(clippy::too_many_arguments)]
     pub fn put_asset_bytes(
         &self,
@@ -518,13 +518,16 @@ impl VaultStore {
                 "Provide a label and non-empty attachment".into(),
             ));
         }
-        let filename = Path::new(filename)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("asset.bin")
-            .to_string();
         let blob_size = raw_bytes.len() as u64;
-        let mime = guess_mime(&filename).to_string();
+        let mime = guess_mime(filename).to_string();
+        let filename = match mime.as_str() {
+            "image/png" => "image.png",
+            "image/jpeg" => "image.jpg",
+            "image/webp" => "image.webp",
+            "application/pdf" => "document.pdf",
+            _ => "attachment.bin",
+        }
+        .to_owned();
 
         let blob_aad = format!("blob:{id}");
         let enc_blob = encrypt_aead(&self.key, blob_aad.as_bytes(), raw_bytes)?;

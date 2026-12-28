@@ -437,7 +437,7 @@ async function demo({page,button,nav,shot,start,home,put,text}) {
   assert(!(await button('添加其他工具').isVisible()));
   await shot('21-demo');
   await shot('22-demo-narrow',860,580);
-  for(const feature of ['settings','vault/init','adapters','settings/test-llm','backup','backup/send','backup/inspect','backup/receive','distill/preview','distill/queue','sync']){
+  for(const feature of ['settings','vault/init','adapters','settings/test-llm','backup','backup/send','backup/inspect','backup/receive','distill/preview','distill/queue','distill/private','sync']){
     const blocked=await page.context().request.post(base+'/api/'+feature,{data:{}});
     assert.equal(blocked.status(),403);
   }
@@ -490,7 +490,9 @@ async function model({page,button,nav,shot,start,put,text}) {
     received.push({url:req.url,body,authorization:req.headers.authorization});
     const check=data.messages[0].role==='user';
     const evidence=check?'':JSON.parse(data.messages[1].content).user_messages[0];
-    const content=check?'OK':JSON.stringify({candidates:[
+    const personal=[{kind:'memory',title:'私人行程偏好',body:'愿意多走十分钟换一条安静的路线。',scenes:['life-admin'],evidence:'我愿意多走十分钟换一条安静的路线。'},
+      {kind:'methodology',title:'检查要求',body:'提交前检查数据库。',scenes:['coding'],evidence:'提交前检查数据库。'}];
+    const content=check?'OK':JSON.stringify({candidates:evidence.startsWith('我愿意多走')?personal:[
       {kind:'methodology',title:'模拟模型建议',body:evidence,scenes:['coding'],evidence},
       ...(evidence==='模型的试提炼示例。'?[{kind:'memory',title:'过滤测试',body:'密码：DROPME9001',scenes:['coding'],evidence}]:[])
     ]});
@@ -578,6 +580,58 @@ async function model({page,button,nav,shot,start,put,text}) {
     const [rescan]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')&&r.ok()),button('确认发送并提炼').click()]);
     assert.equal((await rescan.json()).report.duplicates_skipped,2);
     pass('a model failure queues nothing, an unchanged file is retried and a rescan deduplicates');
+    const passage='我愿意多走十分钟换一条安静的路线。提交前检查数据库。';
+    const body={text:passage,expected_model:'fixture-model',expected_endpoint:base};
+    const locked=await api('distill/preview',body);
+    const post=(route,data)=>page.context().request.post(new URL('/api/'+route,page.url()).href,{data});
+    assert.equal((await post('distill/private',{preview_id:locked.preview_id,index:0})).status(),423);
+    await nav('个人保险库');
+    const inputs=page.locator('.vault-pass input');
+    await inputs.first().fill('new-empty-test-profile');
+    await inputs.nth(1).fill('new-empty-test-profile');
+    await button('用口令创建保险库').click();
+    await button('添加资料').waitFor();
+    await nav('提炼收件箱');
+    await button('试提炼').click();
+    await page.locator('#passage-input').fill(passage);
+    const [res]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/distill/preview') && r.ok()),button('发送并预览').click()]);
+    const {preview_id}=await res.json();
+    const before=(await api('inbox')).candidates.length;
+    assert.equal((await post('distill/private',{preview_id,index:1})).status(),400);
+    assert.equal((await post('distill/queue',{preview_id,indices:[]})).status(),400);
+    assert.equal((await post('distill/queue',{preview_id,indices:[0,4]})).status(),400);
+    await page.locator('.passage-choice input').nth(1).uncheck();
+    await button('仅存入保险库').click();
+    await page.locator('.passage .feedback.ok').waitFor();
+    assert.equal(await page.locator('#passage-input').inputValue(),'');
+    assert.equal(await page.locator('.passage-result').count(),1);
+    assert(await button('加入待审').isDisabled());
+    await page.locator('.passage-choice input').check();
+    assert.equal((await post('distill/queue',{preview_id,indices:[0]})).status(),409);
+    assert.equal((await post('distill/private',{preview_id,index:0})).status(),409);
+    assert.equal((await api('inbox')).candidates.length,before);
+    const {items}=await api('vault/items');
+    assert.equal(items.length,1);
+    assert.equal(items[0].kind,'preference');
+    assert.equal(items[0].policy,'deny');
+    assert(!JSON.stringify(items).includes('私人行程偏好'));
+    assert((await api('vault/items/'+items[0].id+'/secret')).secret.fields.preference.includes('多走十分钟'));
+    await button('加入待审').click();
+    await page.locator('.passage .feedback.ok').filter({hasText:'已加入'}).waitFor();
+    const queued=(await api('inbox')).candidates;
+    assert.equal(queued.length,before+1);
+    assert(!JSON.stringify(queued).includes('多走十分钟'));
+    assert(queued.some(c=>c.title==='检查要求'));
+    pass('an unlocked vault accepts only the selected preview memory, never exposes its title, and invalidates stale requests');
+    await page.locator('#passage-input').fill(passage);
+    await button('发送并预览').click();
+    await page.locator('.passage-choice input').first().uncheck();
+    await button('加入待审').click();
+    await page.locator('.passage .feedback.ok').waitFor();
+    const requeued=(await api('inbox')).candidates;
+    assert.equal(requeued.length,queued.length);
+    assert(!JSON.stringify(requeued).includes('多走十分钟'));
+    pass('only checked preview entries reach the plaintext inbox and a previously queued rule is deduplicated');
   }finally{
     stub.close();
     stub.closeAllConnections();
@@ -635,6 +689,8 @@ async function transfer({page,nav,button,shot,start,cmd,home,put}){
   assert.deepEqual((await api('vault/items?binding=codex')).items.map(x=>x.id),[preference.id]);
   const image=await page.context().request.get(base+'/api/vault/items/'+picture.id+'/blob');
   assert.deepEqual(await image.body(),bytes);
+  await page.locator('.vault-readers').filter({hasText:'codex · 逐次申请'}).waitFor();
+  assert.equal(await page.locator('.vault-readers').filter({hasText:'当前没有工具可见'}).count(),2);
   await shot('27-vault-library');
   pass('one editor, automatic IDs, private defaults, passwords, images and preferences');
   await nav('知识与技能');
@@ -651,8 +707,15 @@ async function transfer({page,nav,button,shot,start,cmd,home,put}){
   assert.equal((await api('vault/items?binding=codex')).items[0].policy,'metadata-only');
   const read=await page.context().request.post(base+'/api/approvals/request',{data:{harness:'codex',item_id:preference.id,fields:['preference'],reason:'fixture'}});
   assert.equal(read.status(),403);
+  await nav('个人保险库');
+  await page.locator('.vault-readers').filter({hasText:'codex · 仅目录'}).waitFor();
+  await nav('知识与技能');
+  await page.locator('.seg-btn').filter({hasText:'场景隔离'}).click();
   await change('deny');
   assert.equal((await page.context().request.get(base+'/api/vault/items?binding=codex')).status(),403);
+  await nav('个人保险库');
+  await page.locator('.vault-readers').nth(2).waitFor();
+  assert.equal(await page.locator('.vault-readers').filter({hasText:'当前没有工具可见'}).count(),3);
   pass('editing the scene immediately narrows the vault catalog and blocks requests');
   await nav('备份与换机');
   const password='test-transfer-phrase';

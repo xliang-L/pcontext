@@ -22,6 +22,7 @@ pub fn SyncPanel(
     sources: ReadSignal<Vec<(String, String)>>,
     provider: ReadSignal<DistillSettingsDto>,
     demo: ReadSignal<bool>,
+    vault_unlocked: ReadSignal<bool>,
     on_settings: Callback<()>,
     on_done: Callback<()>,
 ) -> impl IntoView {
@@ -32,6 +33,7 @@ pub fn SyncPanel(
     let trial = RwSignal::new(false);
     let input = RwSignal::new(String::new());
     let preview = RwSignal::new(None::<Preview>);
+    let checked = RwSignal::new(Vec::<bool>::new());
     let note = RwSignal::new(None::<Result<String, String>>);
     let result = RwSignal::new(Option::<Result<SyncReportDto, String>>::None);
     let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
@@ -86,7 +88,46 @@ pub fn SyncPanel(
                 .and_then(|v| serde_json::from_value::<Preview>(v).map_err(|e| e.to_string()));
             if busy.try_set(false).is_none() {
                 match response {
-                    Ok(v) => preview.set(Some(v)),
+                    Ok(v) => {
+                        checked.set(vec![true; v.candidates.len()]);
+                        preview.set(Some(v));
+                    }
+                    Err(e) => note.set(Some(Err(e))),
+                }
+            }
+        });
+    };
+    let save_private = move |index: usize| {
+        let Some(p) = preview.get_untracked() else {
+            return;
+        };
+        if busy.get_untracked() || !vault_unlocked.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        note.set(None);
+        spawn_local(async move {
+            let response = ux::post(
+                "/api/distill/private",
+                json!({"preview_id":p.preview_id,"index":index}),
+            )
+            .await
+            .and_then(|v| serde_json::from_value::<Preview>(v).map_err(|e| e.to_string()));
+            if busy.try_set(false).is_none() {
+                match response {
+                    Ok(v) => {
+                        input.set(String::new());
+                        checked.update(|items| {
+                            items.remove(index);
+                        });
+                        preview.set((!v.candidates.is_empty()).then_some(v));
+                        note.set(Some(Ok(t(
+                            "偏好已加密保存，仅自己可见。未写入收件箱。",
+                            "Saved privately in your vault. Nothing was added to the inbox.",
+                        )
+                        .into())));
+                        on_done.run(());
+                    }
                     Err(e) => note.set(Some(Err(e))),
                 }
             }
@@ -96,18 +137,29 @@ pub fn SyncPanel(
         let Some(p) = preview.get_untracked() else {
             return;
         };
-        if busy.get_untracked() {
+        let indices = checked.with_untracked(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(index, active)| active.then_some(index))
+                .collect::<Vec<_>>()
+        });
+        if busy.get_untracked() || indices.is_empty() {
             return;
         }
         busy.set(true);
         note.set(None);
         spawn_local(async move {
-            let response = ux::post("/api/distill/queue", json!({"preview_id":p.preview_id})).await;
+            let response = ux::post(
+                "/api/distill/queue",
+                json!({"preview_id":p.preview_id, "indices":indices}),
+            )
+            .await;
             if busy.try_set(false).is_none() {
                 match response {
                     Ok(v) => {
                         let count = v["queued"].as_u64().unwrap_or_default();
                         preview.set(None);
+                        input.set(String::new());
                         let msg = if count == 0 {
                             t(
                                 "这些内容已在资料库或收件箱中。",
@@ -166,12 +218,12 @@ pub fn SyncPanel(
             <Show when=move||trial.get() && !demo.get() && provider.get().enabled>
                 <div class="card passage">
                     <label class="field-label" for="passage-input">{move||t("只发送下方文字和场景说明，不读取历史会话。请勿填写秘密。","Only this passage and scene descriptions will be sent. No session history. Keep secrets out.")}</label>
-                    <textarea id="passage-input" rows="4" disabled=move||busy.get() prop:value=move||input.get() on:input=move|ev|{input.set(event_target_value(&ev));preview.set(None);note.set(None);} />
+                    <textarea id="passage-input" rows="3" disabled=move||busy.get() prop:value=move||input.get() on:input=move|ev|{input.set(event_target_value(&ev));preview.set(None);note.set(None);} />
                     <div class="row">
                         <span class="subtle mono">{move||format!("{}  ·  {}",provider.get().model,provider.get().base_url)}</span>
                         <div class="row-start">
                             <button class="btn ghost sm" disabled=move||busy.get() on:click=move |_|{input.set(sample());preview.set(None);note.set(None);}>{move||t("换回示例","Use example")}</button>
-                            <button class="btn sm" disabled=move||busy.get()||input.get().trim().is_empty() on:click=move |_|try_text()>{move||t("发送并预览","Send and preview")}</button>
+                            <button class="btn sm" disabled=move||busy.get()||input.get().trim().is_empty() on:click=move |_|try_text()>{move||if busy.get(){t("处理中…","Working…")}else{t("发送并预览","Send and preview")}}</button>
                         </div>
                     </div>
                     {move||preview.get().map(|p|{
@@ -180,17 +232,28 @@ pub fn SyncPanel(
                             <div class="passage-results">
                                 {(p.rejected>0).then(||view!{<p class="feedback error">{t("缺少原文或格式不符的建议已过滤。","Suggestions without evidence or in the wrong format were filtered.")}</p>})}
                                 {(count==0).then(||view!{<div class="muted">{t("没有可长期保留的建议。未写入任何内容。","No lasting preferences or rules found. Nothing was saved.")}</div>})}
-                                {p.candidates.into_iter().map(|c|view!{
-                                    <div class="passage-result">
-                                        <div class="row-start"><span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("记忆","Memory")}}</span>
-                                            <strong>{c.title}</strong><span class="pill">{c.scenes.join(", ")}</span></div>
+                                {p.candidates.into_iter().enumerate().map(|(index,c)|view!{
+                                    <div class="passage-result" class:is-memory=c.kind=="memory">
+                                        <label class="row-start passage-choice">
+                                            <input class="checkbox-input" type="checkbox" disabled=move||busy.get()
+                                                prop:checked=move||checked.with(|rows|rows.get(index).copied().unwrap_or(false))
+                                                on:change=move|ev|checked.update(|rows|if let Some(row)=rows.get_mut(index){*row=event_target_checked(&ev)})/>
+                                            <span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("记忆","Memory")}}</span>
+                                            <strong>{c.title}</strong><span class="pill">{c.scenes.join(", ")}</span></label>
                                         <p>{c.body}</p>
-                                        <blockquote>{c.source_quote}</blockquote>
+                                        <blockquote><span>{t("原话","Evidence")}</span>{c.source_quote}</blockquote>
+                                        {(c.kind=="memory" && c.skill_name.is_none()).then(||view!{
+                                            {move||if vault_unlocked.get() {
+                                                view!{<button class="btn secondary sm" disabled=move||busy.get() on:click=move |_|save_private(index)>{t("仅存入保险库","Save privately")}</button>}.into_any()
+                                            }else{
+                                                view!{<div class="subtle">{t("想私密保存？先在个人保险库解锁，再试提炼。","To save privately, unlock the vault before trying a passage.")}</div>}.into_any()
+                                            }}
+                                        })}
                                     </div>
                                 }).collect_view()}
                                 {(count>0).then(||view!{
-                                    <div class="row"><div class="muted">{t("预览未保存。加入后仍需逐条审核。","Preview only. Review each suggestion in the inbox.")}</div>
-                                    <button class="btn sm" disabled=move||busy.get() on:click=move |_|queue()>{t("加入待审","Queue for review")}</button></div>
+                                    <div class="row"><div class="muted">{t("只将勾选的建议和对应原话以明文存入本地收件箱，逐条批准后生效。","Only checked suggestions and their quotes go to the local plaintext inbox. Review before use.")}</div>
+                                    <button class="btn sm" disabled=move||busy.get()||checked.with(|rows| !rows.iter().any(|v|*v)) on:click=move |_|queue()>{t("加入待审","Queue for review")}</button></div>
                                 })}
                             </div>
                         }
@@ -205,7 +268,7 @@ pub fn SyncPanel(
                 <div class="sync-report">
                     <strong>{move||t("确认发送用户消息","Confirm sending user messages")}</strong>
                     <div>{move||chosen().into_iter().map(|(_,n)|n).collect::<Vec<_>>().join(" · ")} " → " {move||format!("{} · {}",provider.get().model,provider.get().base_url)}</div>
-                    <p>{move||t("每个来源最多 20 个会话。仅发送近期用户原话和场景说明，跳过助手回复与检测到的密钥。过滤仍可能遗漏隐私。","Up to 20 sessions per source. Only recent user messages and scene descriptions are sent. Assistant replies and detected secrets are skipped. Filtering can miss private details.")}</p>
+                    <p>{move||t("每个来源最多 20 个会话。仅发送近期用户原话和场景说明，跳过助手回复与检测到的密钥。过滤仍可能遗漏隐私。建议和引用的原话将以明文存入本地收件箱。","Up to 20 sessions per source. Only recent user messages and scene descriptions are sent. Assistant replies and detected secrets are skipped. Filtering may miss private details. Suggestions and quotes are saved locally as plaintext.")}</p>
                     <div class="row-start">
                         <button class="btn sm" on:click=move |_|run()>{move||t("确认发送并提炼","Send and distill")}</button>
                         <button class="btn ghost sm" data-dismiss="" on:click=move |_|confirm.set(false)>{move||t("取消","Cancel")}</button>

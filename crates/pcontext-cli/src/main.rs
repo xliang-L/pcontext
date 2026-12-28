@@ -388,16 +388,16 @@ enum VaultAction {
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// Encrypt and store an account, identity record, or secret
+    /// Encrypt an account, personal preference, or custom record
     AddRecord {
         id: String,
-        #[arg(long, value_enum, default_value_t = VaultKindArg::Identity)]
+        #[arg(long, value_enum, default_value_t = VaultKindArg::Secret)]
         kind: VaultKindArg,
         #[arg(long)]
         label: String,
         #[arg(long, value_delimiter = ',', default_value = "life-admin")]
         scenes: Vec<String>,
-        #[arg(long, value_enum, default_value_t = VaultArg::AskEachTime)]
+        #[arg(long, value_enum, default_value_t = VaultArg::Deny)]
         policy: VaultArg,
         /// Repeat --field NAME for a hidden prompt, or --field NAME=value for automation
         #[arg(long = "field")]
@@ -407,7 +407,7 @@ enum VaultAction {
         #[arg(long)]
         passphrase: Option<String>,
     },
-    /// Encrypt and store a binary identity/document image (ID card, passport, signature)
+    /// Encrypt a picture, PDF or other private attachment
     AddAsset {
         id: String,
         file: PathBuf,
@@ -415,7 +415,7 @@ enum VaultAction {
         label: String,
         #[arg(long, value_delimiter = ',', default_value = "life-admin")]
         scenes: Vec<String>,
-        #[arg(long, value_enum, default_value_t = VaultArg::AskEachTime)]
+        #[arg(long, value_enum, default_value_t = VaultArg::Deny)]
         policy: VaultArg,
         #[arg(long = "field")]
         fields: Vec<String>,
@@ -473,7 +473,7 @@ struct SyncArgs {
     #[arg(long)]
     offline: bool,
     /// Explicitly use an LLM provider from the environment for this run
-    #[arg(long, conflicts_with = "offline")]
+    #[arg(long)]
     use_env: bool,
     /// Preview extracted candidates without queuing into Inbox or updating cursors
     #[arg(long)]
@@ -884,10 +884,10 @@ fn main() -> Result<()> {
                     println!("  (none — run `pcontext attach <harness> --scenes core,coding`)");
                 } else {
                     for b in &bindings {
-                        let sync_tag = snapshot
+                        let (sync_tag, effective_vault) = snapshot
                             .compile(b)
                             .map(|c| {
-                                if b.last_projected_fingerprint.as_deref()
+                                let status = if b.last_projected_fingerprint.as_deref()
                                     == Some(c.content_fingerprint.as_str())
                                     && registry
                                         .projection_issues(&store, b, &c)
@@ -896,14 +896,15 @@ fn main() -> Result<()> {
                                     "synced"
                                 } else {
                                     "out-of-sync (run `pcontext reapply`)"
-                                }
+                                };
+                                (status, c.vault_scope.maximum())
                             })
-                            .unwrap_or("unknown");
+                            .unwrap_or(("unknown", VaultAccess::Deny));
                         println!(
                             "  - {:<14} scenes=[{}]  vault={}  [{}]",
                             b.harness,
                             b.scenes.join(", "),
-                            b.vault.policy,
+                            effective_vault,
                             sync_tag
                         );
                     }
@@ -2029,7 +2030,7 @@ fn main() -> Result<()> {
                     "Attached '{}' (scenes: [{}], vault: {})",
                     report.harness,
                     report.resolved_scenes.join(", "),
-                    binding.vault.policy
+                    compiled.vault_scope.maximum()
                 );
                 if let Some(p) = &report.instructions_path {
                     println!("  Instructions: {}", p.display());

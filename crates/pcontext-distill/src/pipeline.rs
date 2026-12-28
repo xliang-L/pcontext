@@ -179,7 +179,10 @@ pub fn run_sync(
                 report.candidates.push(cand);
             }
 
-            if !opts.dry_run && outcome.rejected == 0 && outcome.omitted == 0 {
+            // The input window is deliberately bounded. A successful scan is complete
+            // even if some older turns did not fit. Otherwise every automatic sync
+            // would resend the same text and incur another model charge.
+            if !opts.dry_run && outcome.rejected == 0 {
                 cursors.upsert_precise(
                     &session.source_path,
                     &session.harness,

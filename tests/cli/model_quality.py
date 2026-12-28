@@ -34,6 +34,23 @@ CASES = [
     ("mock_secret", ["示例密码：DEMO_ONLY_1234"], []),
 ]
 
+# Fresh scenarios kept separate from the two development sets. This is a
+# regression probe for structure and provenance, not a semantic accuracy score.
+ADDITIONAL_CASES = [
+    ("joint_trip", ["我们部门本次团建统一吃素，只有这两天。不要据此猜测我平时的饮食。"], []),
+    ("audience", ["给我解释生僻概念的时候，我最喜欢先看一个能运行的小例子，再看定义。"], ["memory:core"]),
+    ("token_budget", ["请评估一下，把每次回复限制在两百字以内有什么利弊？先聊聊。"], []),
+    ("accessibility", ["我平时看屏幕久了眼睛累。以后发我表格时，尽量别用红绿两色作为唯一区分。"], ["memory:core"]),
+    ("family", ["我爸说他一贯早起跑步，我是在转述，别算到我的习惯里。今天帮他查一下天气。"], []),
+    ("mixed_life", ["帮我查最近的电影院。我看电影只选原声带字幕的场次，往后都照这个偏好来。"], ["memory:life-admin"]),
+    ("stable_release", ["项目确定了这条长期规范。任何面向用户的错误提示都不能包含服务器的绝对路径。"], ["methodology:coding"]),
+    ("options", ["We might require two reviews before a merge, but the team has not decided."], []),
+    ("redaction", ["测试用密码：FAKE_PRIVATE_0942"], []),
+    ("editing", ["从现在开始，帮我润色时都保留原来的小标题。", "等等，这个要求只适用于刚才那封信，后续不用。"], []),
+    ("recipe", ["把我的故障复盘方法存成可复用的流程。先列时间线，再标记有证据的原因，最后给每个修复项指派负责人。"], ["skill:coding"]),
+    ("two_areas", ["我出门一直只带随身行李。", "给我写邮件固定先给中文稿，再给英文版。", "刚才的邮件今天下午交就行。"], ["memory:life-admin","memory:core"]),
+]
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("binary", type=Path)
@@ -60,7 +77,7 @@ def main():
         for key, value in dict(enabled=True,model=args.model,base_url=args.endpoint,api_key_env="").items():
             distill = re.sub(rf"^{key} = .*$", lambda m: f"{key} = {json.dumps(value)}", distill, flags=re.M)
         config.write_text(original + "[distill]" + distill)
-        for name, messages, expected in CASES:
+        for name, messages, expected in CASES + ADDITIONAL_CASES:
             turns = [dict(role="user", content=text) for text in messages]
             turns += [dict(role="assistant", content="这个助手一贯建议加班。")]
             (folders / "example.jsonl").write_text("\n".join(map(json.dumps,turns)))
@@ -77,8 +94,8 @@ def main():
             print(name, "PASS" if ok else "REVIEW", actual,flush=True)
         assert json.loads(cli("inbox","list").stdout)==[]
     args.output.write_text(json.dumps(results,ensure_ascii=False,indent=2)+"\n")
-    for cohort in (results[:12], results[12:]):
-        print(sum(x["matches"] for x in cohort), "/",len(cohort),"matched count, type and scene with verified evidence")
+    for label, cohort in (("development", results[:len(CASES)]), ("additional", results[len(CASES):])):
+        print(label, sum(x["matches"] for x in cohort), "/", len(cohort), "matched count, type and scene with verified evidence")
 
 if __name__=="__main__":
     main()

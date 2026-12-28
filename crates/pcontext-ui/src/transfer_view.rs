@@ -142,12 +142,16 @@ pub fn TransferView(
                 <Show when=move||incoming.get()>
                     <div class="field-group">
                         <label for="transfer-file" class="field-label">{move||t("选择换机包","Select your .pctx.enc file")}</label>
+                        <div class="file-picker">
+                        <span class="btn secondary sm">{move||t("选择文件","Choose file")}</span>
+                        <span class="subtle">{move||selected.get().map(|f|f.name()).unwrap_or_else(||"PContext-….pctx.enc".into())}</span>
                         <input id="transfer-file" type="file" accept=".enc,.pctx.enc" disabled=move||busy.get()
                             on:change=move|ev|{
                                 outcome.set(None);error.set(String::new());
                                 let input=event_target::<HtmlInputElement>(&ev);
                                 selected.set(input.files().and_then(|files|files.get(0)));
                             }/>
+                        </div>
                     </div>
                 </Show>
                 <div class="form-grid">
