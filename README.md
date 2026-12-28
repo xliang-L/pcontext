@@ -7,7 +7,7 @@
   <p>
     <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp;
     <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-    <a href="docs/media/local-model-zh.mp4">44s demo</a> &nbsp;·&nbsp;
+    <a href="docs/media/connected-tools-zh.mp4">39s tool demo</a> &nbsp;·&nbsp;
     <a href="#tools-and-permissions">53 profiles</a> &nbsp;·&nbsp;
     <a href="docs/GUIDE.md">User guide</a>
   </p>
@@ -37,13 +37,15 @@ From the repository root, with [Rust and rustup](https://rustup.rs/), a C/C++ to
 
 Open **Review Inbox**, update the sample release checklist, sync both tools and inspect their instruction files. This walkthrough uses prepared suggestions and temporary tool directories. It needs no API key. Choose **End demo** to clean up.
 
+**Want to try a signed-in tool?** Run `./target/release/pcontext demo --with-tools` or double-click **PContext 工具提炼体验.command** in the macOS package. The temporary inbox starts empty. A model is called only when you send a passage. [Watch Antigravity extract a rule for Codex](docs/media/connected-tools-zh.mp4) (Chinese, model wait at 8×).
+
 Run `./target/release/pcontext web` to start your own library. Existing users can check the [upgrade notes](docs/GUIDE.md#upgrading) first.
 
 ## From conversation to personal context
 
 > When I travel I prefer direct trains and need forty minutes between connections. For every release, verify the backup and assign a reviewer. Format today's report for me.
 
-Here is what a local Qwen3 4B model returned for this passage. It kept the connection time and the release rule and skipped today's formatting task.
+Here is what a local Qwen3 4B model returned. [Watch the local model walkthrough](docs/media/local-model-zh.mp4) in Chinese. It kept the connection time and the release rule and skipped today's formatting task.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/model-en-dark.png">
@@ -54,7 +56,11 @@ Here is what a local Qwen3 4B model returned for this passage. It kept the conne
 - **Queue for review** saves the selected release rule and its quote as local plaintext. Check the evidence, edit or dismiss the suggestion, then sync approved changes.
 - Add passwords and private images directly in **Personal vault**. Keep them out of model prompts.
 
-Choose a signed-in **Codex CLI or Claude Code**, a local model, or a compatible API. Model calls and scheduled scans start disabled. A signed-in CLI may send selected material to its provider and use your quota. [Try one passage first](docs/GUIDE.md#distill-with-a-model).
+**Already using Codex, Claude Code or Antigravity?** Choose **Distill with tool** on its connected card, check the passage and click **Send and preview**. The installed client uses its own login. You can check each suggestion against your words before keeping it.
+
+[Try a connected tool](docs/GUIDE.md#use-an-installed-cli) · [Choose a local model or compatible API](docs/GUIDE.md#distill-with-a-model)
+
+Your tool’s model service receives the selected material and may count it against your quota. Scheduled scans start disabled.
 
 ## When a similar task comes up
 

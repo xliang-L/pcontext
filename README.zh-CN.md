@@ -7,7 +7,7 @@
   <p>
     <a href="README.md">English</a> &nbsp;·&nbsp;
     <a href="#快速试用">快速试用</a> &nbsp;·&nbsp;
-    <a href="docs/media/local-model-zh.mp4">44 秒实录</a> &nbsp;·&nbsp;
+    <a href="docs/media/connected-tools-zh.mp4">39 秒工具实录</a> &nbsp;·&nbsp;
     <a href="#工具与权限">工具目录</a> &nbsp;·&nbsp;
     <a href="docs/GUIDE.zh-CN.md">使用指南</a>
   </p>
@@ -37,13 +37,15 @@ PContext 把你确认过的偏好、规则和技能存进本地资料库。给�
 
 打开 **提炼收件箱**，审核示例「发布检查」，回到 **工具与挂载** 同步，再查看两份指令文件。这个体验使用预置建议和临时工具目录，无需 API 密钥。点击「结束体验」清理示例。
 
+**想用已登录的工具实际试一次？** 运行 `./target/release/pcontext demo --with-tools`，或双击 macOS 包里的 **PContext 工具提炼体验.command**。临时资料库从零条建议开始。只有点击发送才会调用模型。[看 Antigravity 提炼，Codex 接收](docs/media/connected-tools-zh.mp4)（等待段 8 倍速）。
+
 要接入自己的资料，运行 `./target/release/pcontext web`。已有资料库的用户请先看[升级说明](docs/GUIDE.zh-CN.md#从旧版升级)。
 
 ## 从对话到个人 Context
 
 > 我出差订车票时一向选直达，换乘的话至少留四十分钟。团队以后每次发布前都要验证备份，并指定复核人。今天先帮我把周报排个版。
 
-下面是本机 Qwen3 4B 在「试提炼」里对这段话的实际回复。它保留了换乘时间和发版要求，跳过了今天的临时任务。
+下面是[本机 Qwen3 4B 实录](docs/media/local-model-zh.mp4)中的一组建议。它保留了换乘时间和发版要求，跳过了今天的临时任务。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/model-zh-dark.png">
@@ -54,7 +56,11 @@ PContext 把你确认过的偏好、规则和技能存进本地资料库。给�
 - **发版要求**勾选后进入收件箱。核对原话、修改或忽略，批准后再同步给工具。
 - **普通建议及引文**以明文保存在本地。密码和私密图片请从保险库直接添加。
 
-提炼可选本机已登录的 **Codex CLI、Claude Code**、本地模型或兼容 API。提炼和定时扫描默认关闭。使用已登录的命令行工具仍可能把材料发给服务商并消耗额度。可以先[只试一段文字](docs/GUIDE.zh-CN.md#用大模型提炼)。
+**已经在用 Codex、Claude Code 或 Antigravity？** 在「工具与挂载」上点 **用它提炼**。看清将要发送的文字，再点「发送并预览」。工具沿用自己的登录状态，PContext 无需另填 API 密钥。每条建议都可以核对原话。
+
+[用已挂载的工具试一段话](docs/GUIDE.zh-CN.md#用已有的命令行工具提炼) · [改用本地模型或兼容 API](docs/GUIDE.zh-CN.md#用大模型提炼)
+
+工具的模型服务会收到所选材料，可能消耗额度。定时提炼默认关闭。
 
 ## 下次做同类任务时
 

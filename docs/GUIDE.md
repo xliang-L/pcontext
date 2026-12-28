@@ -6,7 +6,7 @@ This guide covers **0.6.0-rc.1**. If you already use PContext, read [Upgrading](
 
 ## Try before connecting your tools
 
-The demo uses prepared examples. For live inference, see [Distill with a model](#distill-with-a-model) or the [44-second recording](media/local-model-zh.mp4) in Chinese.
+The default demo uses prepared examples. To try real inference, [use a signed-in client](#use-an-installed-cli) or watch the [44-second local model recording](media/local-model-zh.mp4) in Chinese.
 
 Extract the macOS package and double-click **PContext 体验.command**, run `pcontext demo` with an installed CLI, or use `./target/release/pcontext demo` after building. The browser opens a temporary example profile.
 
@@ -92,14 +92,14 @@ The default `coding` and `life-admin` scenes inherit `core`. Only put shared inf
 
 ### Try a single passage
 
-1. Run `pcontext web` outside the demo. In **Settings**, choose Codex CLI, Claude Code, MLX, Ollama or another compatible service. Enter the base URL and model name for an API. For a CLI, the model name is optional. Test the connection, enable distillation and save. The test sends one short message. Actual extraction also requires JSON output.
+1. Run `pcontext web` outside the demo. You can [start directly from a connected tool](#use-an-installed-cli). For a default, choose Codex CLI, Claude Code, Antigravity, MLX, Ollama or a compatible API under **Settings**. Enter the base URL and model name for an API. For a CLI, the model name is optional. Test the connection, enable distillation and save. The test sends one short message. Actual extraction also requires JSON output.
 2. To store a preference privately, unlock **Vault** first. Go to **Review Inbox → Try a passage**. Check the model, endpoint and input before selecting **Send and preview**. The model receives only your text and the scene catalog for this trial. Keep secrets out.
 3. Compare each suggestion with the original quote. **Save privately** encrypts a memory's title and body in the vault, with tool access denied by default. It bypasses the inbox. Uncheck suggestions you do not want.
 4. **Queue for review** writes checked suggestions and quotes to the local plaintext inbox. Review, edit, approve or dismiss each suggestion. The server keeps a single preview in memory for up to ten minutes. Generating another preview replaces it.
 
 ### Use real sessions
 
-Select a source and check the destination before confirming. A scan processes up to 20 changed sessions per source by default. Each model call includes up to 80 recent, whole user messages within 14,000 bytes. Assistant replies and messages flagged by the local secret filter are skipped. Session scans save valid suggestions in the **plaintext inbox**. The CLI flag `--dry-run` previews them without saving or advancing progress. It still calls the model.
+Select a source and check the destination before confirming. A connected tool starts with one changed session. In the console you can raise this to 5 or 20. Other modes default to 20 changed sessions per source. Each model call includes up to 80 recent, whole user messages within 14,000 bytes. Assistant replies and messages flagged by the local secret filter are skipped. Session scans save valid suggestions in the **plaintext inbox**. The CLI flag `--dry-run` previews them without saving or advancing progress. It still calls the model.
 
 The model decides what to keep, how to write it, the type of suggestion and its scene. The service checks the format, scene and exact quote against messages actually sent. Unverified suggestions are discarded. Missing configuration, connection errors or invalid JSON never trigger keyword extraction. Failed sessions can be retried. A matching quote does not guarantee a correct interpretation. Check the scope, speaker and any later corrections.
 
@@ -124,12 +124,31 @@ PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model 
 
 ### Use an installed CLI
 
-Select the source independently of the distiller. These commands only change the current invocation. The first two send synthetic text. The last sends recent Codex messages to Claude Code. Check the provider before using real data.
+[Watch a 39-second trial](media/connected-tools-zh.mp4) in Chinese. Antigravity extracted and independently checked a sample release rule in about 55 seconds. The recording speeds up the wait by 8× and shows the rule in a temporary Codex instruction file.
+
+**Try without connecting your own library.** Double-click **PContext 工具提炼体验.command** in the extracted macOS package or run `pcontext demo --with-tools`. Choose a client you have signed into. Only sending a passage calls a real model. The trial uses disposable connections and instruction files. Session scans, project paths and API settings stay disabled. End the demo or press Ctrl+C for cleanup. Your client or its provider may retain its own records.
+
+**Try it once.** Open **Workspace** and choose **Distill with tool** on a connected card. Check the destination, scenes and sample. Only **Send and preview** starts a model call. Your default API, scheduled scans and session history stay untouched. Use **Queue for review → Review now** and expand **View evidence** on each suggestion.
+
+> Try “For every release of this project, verify the database backup can be restored and assign a reviewer. Format today’s report for me.”
+>
+> Check whether the model kept just the lasting rule. The `coding` scene defaults to project scope for suggestions from a connected tool. When the project is unknown, enter its absolute directory in your regular library. Leave it blank and choose **Save locally** to keep it out of tool context until you assign a project under **Experience**. Choose **Share across projects** explicitly before approving and syncing a rule for all projects in the selected scenes.
+
+**Connect your client.** PContext starts a separate request in a temporary directory and reads the final structured result. It leaves the chat you have open alone. Install and sign in to the corresponding client first. A detected executable does not confirm account access. Use the connection test in **Settings**.
+
+| Destination | Executable | Test after connecting |
+| --- | --- | --- |
+| [Codex](https://developers.openai.com/codex/noninteractive/) | `codex` | `pcontext distill --via codex --test` |
+| [Claude Code](https://code.claude.com/docs/en/cli-reference) | `claude` | `pcontext distill --via claude-code --test` |
+| [Antigravity](https://antigravity.google/docs/cli/headless/) | `agy` or T3’s active installation | `pcontext distill --via antigravity --test` |
+
+**Set a default.** Select the tool and **Use this connection** in Settings. Available scenes include inherited ones. Review scheduling after changing the destination. Disconnecting stops work through that connection and invalidates its pending preview. Stopping cannot retract material already sent or remove suggestions from earlier completed sessions. Antigravity may retain a task history.
+
+**From a terminal.** `--via` requires an active connection. `--provider` runs a standalone client independently of connection scope. Both affect only the current command. The first example sends sample text. The second sends the most recent changed Codex session to a connected Claude Code client. Check the destination before sending real material. A connected tool accepts one source at a time, defaulting to its own sessions.
 
 ```bash
-pcontext distill --provider codex --test
-printf '%s\n' 'For project reports, always lead with the result and then give the evidence.' | pcontext distill --provider codex
-pcontext sync --from codex --provider claude-code --review true --dry-run
+printf '%s\n' 'For project reports, always lead with the result and give the evidence.' | pcontext distill --via codex
+pcontext sync --from codex --via claude-code --max-sessions 1 --dry-run
 ```
 
 - The CLI receives material on stdin in a temporary directory. PContext does not read or copy the CLI’s login files. The client uses its own authentication environment or login, may send content to its provider and may consume quota. Codex ignores user configuration during extraction. Claude Code uses safe mode. Test custom aliases and provider routing before use. `--offline` accepts a loopback model endpoint only.
