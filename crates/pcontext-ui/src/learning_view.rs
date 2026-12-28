@@ -347,7 +347,7 @@ fn LessonRow(w: Workspace, item: Lesson) -> impl IntoView {
     let type_name = if key.get_value().starts_with("skill:") {
         "Skill"
     } else if key.get_value().starts_with("memory:") {
-        t("记忆", "Memory")
+        t("偏好", "Preference")
     } else {
         t("规则", "Rule")
     };

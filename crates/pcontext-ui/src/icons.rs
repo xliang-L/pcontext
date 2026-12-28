@@ -129,3 +129,21 @@ pub fn icon_sparkles() -> impl IntoView {
         </svg>
     }
 }
+
+pub fn icon_album() -> impl IntoView {
+    view! {
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 4v15M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            <circle cx="13.5" cy="11" r="3.5"/>
+            <path d="m11 14-1 3 3.5-1.5L17 17l-1-3"/>
+        </svg>
+    }
+}
+pub fn icon_pin() -> impl IntoView {
+    view! {
+        <svg class="icon sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 0 1 16 0Z"/>
+            <circle cx="12" cy="10" r="2.6"/>
+        </svg>
+    }
+}

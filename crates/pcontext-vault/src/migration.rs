@@ -28,6 +28,8 @@ pub struct MigrationReport {
     pub inbox: usize,
     pub vault_items: usize,
     pub attachments: usize,
+    pub personal_memories: usize,
+    pub memory_photos: usize,
 }
 
 fn invalid(msg: &str) -> VaultError {
@@ -116,6 +118,7 @@ pub fn export(
     if let Some(vault) = vault {
         let items = vault.list_metadata(None)?;
         report.vault_items = items.len();
+        (report.personal_memories, report.memory_photos) = vault.moment_counts()?;
         report.attachments = items.iter().filter(|v| v.has_blob).count();
         vault.portable_snapshot(&snapshot.path().join("vault"), passphrase)?;
     }
@@ -263,6 +266,17 @@ pub fn import(
     report.skills = store.list_skills()?.len();
     if report.with_vault {
         let vault = VaultStore::unlock_with_passphrase(&store, passphrase)?;
+        (report.personal_memories, report.memory_photos) = vault.moment_counts()?;
+        for moment in vault.moments()? {
+            store.validate_scenes(std::slice::from_ref(&moment.scene))?;
+            for photo in moment.photos {
+                for thumbnail in [true, false] {
+                    let original =
+                        Zeroizing::new(vault.moment_photo(&moment.id, &photo, thumbnail)?);
+                    crate::moments::photo_mime(&original)?;
+                }
+            }
+        }
         for item in vault.list_metadata(None)? {
             report.vault_items += 1;
             report.attachments += usize::from(item.has_blob);

@@ -84,7 +84,18 @@ pub fn BackupView(
                     } else {
                         t(" 不含保险库。", " No vault included.")
                     };
-                    set_feedback.set(Some((true, format!("{msg}{vault_msg}"))));
+                    let count = v["report"]["personal_memories"]
+                        .as_u64()
+                        .unwrap_or_default();
+                    let photos = v["report"]["memory_photos"].as_u64().unwrap_or_default();
+                    let album = if !with_vault {
+                        String::new()
+                    } else if zh {
+                        format!(" 其中个人记忆 {count} 条，记忆照片 {photos} 张。")
+                    } else {
+                        format!(" Personal memories {count} · Photos {photos}.")
+                    };
+                    set_feedback.set(Some((true, format!("{msg}{vault_msg}{album}"))));
                     set_verified.set(action == "verify");
                     if action != "verify" {
                         set_pass.set(String::new());
@@ -135,7 +146,7 @@ pub fn BackupView(
             <div class="row-start">
                 <Show when=move||!restore.get() && initialized.get()>
                     <label class="row-start muted"><input type="checkbox" class="checkbox-input" prop:checked=move||include.get() on:change=move |_|set_include.update(|v|*v = !*v)/>
-                        {move||t("包含保险库","Include vault")}</label>
+                        {move||t("包含保险库、个人记忆与照片","Include vault, personal memories and photos")}</label>
                 </Show>
                 <button class="btn secondary sm" disabled=move||busy.get() on:click=move |_|run(if restore.get(){"verify"}else{"export"})>
                     {move||if busy.get(){t("处理中…","Working…")}else if restore.get(){t("验证备份","Verify backup")}else{t("导出加密备份","Export encrypted backup")}}

@@ -71,6 +71,9 @@ pub struct AppState {
     pub demo_end: Option<Arc<tokio::sync::Notify>>,
     /// Explicit --with-tools trial. Only direct passage previews are permitted.
     pub demo_tools: bool,
+    pub demo_memories: bool,
+    pub(crate) personal: Arc<Mutex<crate::moments::Session>>,
+    pub(crate) moments_token: Arc<String>,
     pub home_dir: PathBuf,
     pub pcontext_bin: String,
     pub vault: Arc<Mutex<Option<VaultStore>>>,
@@ -87,6 +90,9 @@ pub struct AppState {
 
 impl AppState {
     pub fn stop_distillation(&self) {
+        if let Ok(mut session) = self.personal.lock() {
+            session.clear();
+        }
         if let Ok(calls) = self.calls.lock() {
             for job in calls.values().filter_map(std::sync::Weak::upgrade) {
                 job.cancel();
@@ -104,6 +110,9 @@ impl AppState {
             store,
             demo_end: None,
             demo_tools: false,
+            demo_memories: false,
+            personal: Default::default(),
+            moments_token: Arc::new(generate_session_token()),
             home_dir,
             pcontext_bin,
             vault: Arc::new(Mutex::new(initial_vault)),
@@ -133,7 +142,15 @@ impl AppState {
 
     /// Constant-time comparison against the per-boot cryptographic admin session token.
     pub fn verify_admin_token(&self, candidate: &str) -> bool {
-        let a = self.admin_token.as_bytes();
+        Self::token_matches(&self.admin_token, candidate)
+    }
+
+    pub(crate) fn verify_moments_token(&self, candidate: &str) -> bool {
+        Self::token_matches(&self.moments_token, candidate)
+    }
+
+    fn token_matches(expected: &str, candidate: &str) -> bool {
+        let a = expected.as_bytes();
         let b = candidate.as_bytes();
         if a.len() != b.len() {
             return false;
@@ -156,6 +173,11 @@ impl AppState {
     }
 
     pub fn emit(&self, ev: DaemonEvent) {
+        if matches!(ev, DaemonEvent::VaultStateChanged { .. }) {
+            if let Ok(mut session) = self.personal.lock() {
+                session.clear();
+            }
+        }
         let _ = self.events_tx.send(ev);
     }
 }

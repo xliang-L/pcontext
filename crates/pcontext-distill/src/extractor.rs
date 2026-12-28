@@ -465,7 +465,20 @@ fn extract_messages(
     let mut input = json!({"available_scenes":catalog,"user_messages":messages});
     // Keep the lightweight API prompt focused on evidence. Small local models
     // follow it more reliably when annotation is a separate (opt-in) step.
-    let mut system = String::from(include_str!("distill-prompt.txt"));
+    // Adapt the examples for non-CJK input. The model still selects all
+    // evidence, fact boundaries and scenes, including for bilingual records.
+    let cjk = messages.iter().any(|s| {
+        s.chars()
+            .any(|c| matches!(c as u32,0x3040..=0x30ff|0x3400..=0x9fff|0xac00..=0xd7af))
+    });
+    let mut system = include_str!("distill-prompt.txt").replace(
+        "{{language_example}}",
+        if cjk {
+            ""
+        } else {
+            include_str!("distill-example-en.txt")
+        },
+    );
     if project.is_some() {
         system.push_str(include_str!("project-prompt.txt"));
     }
@@ -537,6 +550,9 @@ pub(crate) fn call_model(
 ) -> Result<Value> {
     if cfg.provider != ModelSource::Api {
         return native::request(cfg, system, input, schema, 100);
+    }
+    if let Some(job) = &cfg.progress {
+        job.start(schema["properties"]["verdicts"].is_object())?;
     }
     LlmDistillConfig::validate_url(&cfg.base_url)?;
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
@@ -621,8 +637,18 @@ pub(crate) fn verify_proposals(
     let body = json!({"source":input,"proposals":proposals});
     let mut system = include_str!("review-prompt.txt").to_owned();
     if proposals.len() > 1 {
+        // A fixed three-row example can cause a small model to invent an
+        // extra verdict for a later clarification. Match the output skeleton
+        // to these proposal indexes, including for providers without schemas.
+        let shape = (0..proposals.len()).map(|index|json!({"index":index,"classification":"...","supported":false,"trigger":"","except":"","rationale":"","cues":[],"project_only":false})).collect::<Vec<_>>();
+        system.push_str(&format!(
+            "按此结构逐条判定，每个字段都按真实证据填写。{}\n",
+            json!({"verdicts":shape})
+        ));
         let required: Vec<_> = (0..proposals.len()).collect();
         system.push_str(&format!("本轮只有 {} 个待审提案，verdicts 的 index 必须恰好是 {required:?}。不要为原始消息、示例或后续说明另行生成裁决。",proposals.len()));
+    } else {
+        system.push_str(include_str!("review-example.txt"));
     }
     let response = call_model(cfg, &system, &body, &schema)?;
     let invalid =
@@ -672,7 +698,7 @@ fn unassigned_project(evidence: &str) -> ProjectScope {
 /// Keep verbatim matches from taking a prefix or suffix of a different
 /// identifier (e.g. "pnp" or "npm" within "pnpm"). Chinese phrases may
 /// legitimately start or end without spaces.
-fn complete_quote(source: &str, text: &str) -> bool {
+pub(crate) fn complete_quote(source: &str, text: &str) -> bool {
     fn partial(a: Option<char>, b: Option<char>) -> bool {
         let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
         a.is_some_and(word) && b.is_some_and(word)

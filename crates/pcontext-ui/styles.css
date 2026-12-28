@@ -1327,12 +1327,12 @@ input,select,.form-grid>*,.field-group,.editor-pane,.harness-card,.row>*,.row-st
 .transfer-report {display:grid;gap:12px;overflow-wrap:anywhere;line-height:1.55;}
 .transfer-report>strong {color:var(--ok-fg);}
 .transfer-path {display:block;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.5 ui-monospace,monospace;padding:12px;background:var(--bg-subtle);border:1px solid var(--border);border-radius:var(--radius-sm);user-select:all;}
-.transfer-counts{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;}
+.transfer-counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;}
 .transfer-counts div{display:grid;padding:10px;gap:3px;border-radius:8px;background:var(--bg-subtle);}
 .transfer-counts b{font-size:19px;}
 .transfer-advanced {margin-top:18px;}
 .transfer-advanced>summary {cursor:pointer;color:var(--text-secondary);font-size:13px;margin-bottom:12px;}
-@media(max-width:900px){.transfer-counts{grid-template-columns:repeat(3,minmax(0,1fr));}}
+@media(max-width:900px){.transfer-counts{grid-template-columns:repeat(2,minmax(0,1fr));}}
 @media(max-width:600px){.transfer-mode{gap:6px;}.transfer-mode button{padding:10px;}.transfer-mode button span{display:none;}.transfer-card input[type=file]{max-width:100%;}.transfer-card>*{min-width:0;}}
 
 /* Model selection, event settings and the local experience inspector. */

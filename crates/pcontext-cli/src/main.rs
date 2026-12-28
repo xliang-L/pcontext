@@ -51,6 +51,15 @@ enum Commands {
         /// Enable explicit passage previews with installed clients using a disposable library.
         #[arg(long)]
         with_tools: bool,
+        /// Open a separate album of fictional memories and example photographs.
+        #[arg(long, conflicts_with = "with_tools")]
+        memories: bool,
+        /// Model name on a local, keyless OpenAI-compatible server for the album trial.
+        #[arg(long, requires = "memories")]
+        local_model: Option<String>,
+        /// Local API base URL for --local-model (defaults to http://127.0.0.1:8080/v1).
+        #[arg(long, requires = "local_model")]
+        local_endpoint: Option<String>,
         /// Print the private one-time URL instead of opening the browser
         #[arg(long)]
         no_open: bool,
@@ -86,7 +95,7 @@ enum Commands {
         action: SceneAction,
     },
 
-    /// Manage L1 long-term memories
+    /// Manage L1 preferences and working context (plaintext)
     Memory {
         #[command(subcommand)]
         action: MemoryAction,
@@ -104,7 +113,7 @@ enum Commands {
         action: SkillAction,
     },
 
-    /// Manage L0 encrypted vault (accounts, passwords, identity fields, ID photos)
+    /// Manage encrypted accounts, images, private preferences and custom fields
     Vault {
         #[command(subcommand)]
         action: VaultAction,
@@ -884,6 +893,12 @@ fn test_mcp(store: &PContextStore, binding: &str, as_json: bool) -> Result<()> {
             != (compiled.vault_scope.maximum() != VaultAccess::Deny)
         || names.contains(&"pcontext_vault_request")
             != (compiled.vault_scope.maximum() == VaultAccess::AskEachTime)
+        || scope["private_assets"] != json!(compiled.private_assets)
+        || names.contains(&"pcontext_moments_request")
+            != (compiled.vault_scope.maximum() == VaultAccess::AskEachTime)
+        || names.contains(&"pcontext_moments_propose")
+            != (compiled.vault_scope.maximum() == VaultAccess::AskEachTime
+                && b.write_policy == pcontext_core::WritePolicy::Propose)
         || names.contains(&"pcontext_memory_propose")
             != (b.write_policy == pcontext_core::WritePolicy::Propose)
     {
@@ -922,9 +937,20 @@ fn main() -> Result<()> {
     if let Commands::Demo {
         no_open,
         with_tools,
+        memories,
+        ref local_model,
+        ref local_endpoint,
     } = cli.command
     {
-        return demo::launch(no_open, with_tools);
+        let model = local_model.as_deref().map(|name| {
+            (
+                name,
+                local_endpoint
+                    .as_deref()
+                    .unwrap_or("http://127.0.0.1:8080/v1"),
+            )
+        });
+        return demo::launch(no_open, with_tools, memories, model);
     }
     let store = open_store(cli.home)?;
 

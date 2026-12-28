@@ -49,7 +49,7 @@ fn template(kind: &str) -> Vec<(String, String)> {
 }
 
 // Show the already compiled, per-scene limits rather than the tool's requested policy.
-fn tool_visibility(
+pub(crate) fn tool_visibility(
     policy: &str,
     scenes: &[String],
     bindings: &HashMap<String, TokenBudgetDto>,
@@ -105,9 +105,6 @@ pub fn VaultView(
 ) -> impl IntoView {
     let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
 
-    let (vault_pass, set_vault_pass) = signal(String::new());
-    let (confirm_pass, set_confirm_pass) = signal(String::new());
-    let (unlocking, set_unlocking) = signal(false);
     let (from_hint, set_from_hint) = signal(Option::<String>::None);
 
     // One editor for all encrypted items.
@@ -204,59 +201,6 @@ pub fn VaultView(
         set_from_hint.set(None);
         clear_draft();
     };
-    let unlock = move |keychain: bool| {
-        if unlocking.get() {
-            return;
-        }
-        let init = !vault_initialized.get();
-        let pass = vault_pass.get();
-        if !keychain && init && (pass.chars().count() < 8 || pass != confirm_pass.get()) {
-            set_toast.set(Some(
-                t(
-                    "请使用至少 8 个字符的口令，两次输入需一致",
-                    "Use at least 8 characters and confirm the same passphrase",
-                )
-                .into(),
-            ));
-            return;
-        }
-        let body = if keychain {
-            json!({"use_keychain":true})
-        } else {
-            json!({"passphrase":pass})
-        };
-        let msg = t("保险库已解锁", "Vault unlocked").to_string();
-        let bad = t("口令错误，请重试", "Incorrect passphrase. Try again.").to_string();
-        set_unlocking.set(true);
-        spawn_local(async move {
-            let result = ux::post(
-                if init {
-                    "/api/vault/init"
-                } else {
-                    "/api/vault/unlock"
-                },
-                body,
-            )
-            .await;
-            set_unlocking.set(false);
-            match result {
-                Ok(_) => {
-                    set_vault_pass.set(String::new());
-                    set_confirm_pass.set(String::new());
-                    set_toast.set(Some(msg));
-                    on_hub_changed.run(());
-                }
-                Err(e) => set_toast.set(Some(
-                    if !keychain && !init && e.contains("decryption failed") {
-                        bad
-                    } else {
-                        e
-                    },
-                )),
-            }
-        });
-    };
-
     view! {
         <div>
             <div class="page-header vault-header">
@@ -264,8 +208,8 @@ pub fn VaultView(
                     <h2 class="page-title">{move || t("个人保险库","Personal vault")}</h2>
                     <div class="page-desc">
                         {move || t(
-                            "资料在本机加密。工具申请资料时，由你逐次决定是否提供。",
-                            "Stored on this device. Review each request before sharing."
+                            "工具只看到获准的资产目录和使用方法。具体字段和图片由你逐次批准。",
+                            "Tools see a scoped directory and how to ask. Approve each release of fields or images."
                         )}
                     </div>
                 </div>
@@ -307,7 +251,7 @@ pub fn VaultView(
                         class=move || if subtab.get() == VaultSubTab::Items { "seg-btn active" } else { "seg-btn" }
                         on:click=move |_| set_subtab.set(VaultSubTab::Items)
                     >
-                        <span>{move || t("加密资产", "Vault Catalog")}</span>
+                        <span>{move || t("保险库资料", "Vault items")}</span>
                         <Show when=move ||vault_unlocked.get()><span class="pill">{move || vault_items.get().len()}</span></Show>
                     </button>
                     <button
@@ -357,8 +301,8 @@ pub fn VaultView(
                                 {move || t("字段和图片在本机加密", "Per-item AEAD encryption at rest")}
                             </div>
                             <div class="vault-feat">
-                                <strong>{move || t("独立于提示词", "Separate from prompts")}</strong>
-                                {move || t("不写入工具的常驻指令", "Never injected into system prompts")}
+                                <strong>{move || t("提示词可见目录", "Asset directory")}</strong>
+                                {move || t("只显示授权类别、数量与用法", "Permitted categories, counts and usage only")}
                             </div>
                             <div class="vault-feat">
                                 <strong>{move || t("按次审批", "Approve each request")}</strong>
@@ -369,43 +313,27 @@ pub fn VaultView(
                         <Show when=move||prefill_hint.get().is_some()>
                             <p class="hint-copy">{move||t("原提示会留在收件箱，直至你保存记录。","The reminder stays in your inbox until you save a record.")}</p>
                         </Show>
-                        <Show when=move||!vault_initialized.get() || unlock_mode.get()!="keychain">
-                            <div class="vault-pass">
-                                <input type="password" data-enter="vault-submit" aria-label=move||t("主口令","Passphrase")
-                                    placeholder=move||if vault_initialized.get(){t("输入主口令","Master passphrase")}else{t("设置主口令，至少 8 个字符","New passphrase, 8+ characters")}
-                                    prop:value=move||vault_pass.get() on:input=move|e|set_vault_pass.set(event_target_value(&e))/>
-                                <Show when=move||!vault_initialized.get()>
-                                    <input type="password" data-enter="vault-submit" autocomplete="new-password" placeholder=move||t("再次输入主口令","Repeat passphrase")
-                                      prop:value=move||confirm_pass.get() on:input=move|e|set_confirm_pass.set(event_target_value(&e))/>
-                                </Show>
-                                <button id="vault-submit" class="btn" disabled=move||unlocking.get()||vault_pass.get().is_empty()
-                                    on:click=move |_|unlock(false)>{move||if vault_initialized.get(){t("口令解锁","Unlock")}else{t("用口令创建保险库","Create vault")}}</button>
-                            </div>
-                        </Show>
-                        <Show when=move||!vault_initialized.get() || unlock_mode.get()=="keychain">
-                            <button class="btn secondary sm" style="width:100%;max-width:340px;" disabled=move||unlocking.get() on:click=move |_|unlock(true)>
-                                {move||if vault_initialized.get(){t("使用系统钥匙串解锁","Unlock with keychain")}else{t("使用系统钥匙串创建","Create with system keychain")}}
-                            </button>
-                        </Show>
+                        <VaultUnlock lang=lang vault_initialized=vault_initialized unlock_mode=unlock_mode set_toast=set_toast on_hub_changed=on_hub_changed/>
                     </div>
                 </Show>
 
                 // Unlocked Clean Catalog List (No Giant Forms Blocking View!)
                 <Show when=move || vault_unlocked.get()>
+                    <VaultDirectory lang=lang budgets=binding_budgets/>
                     <div class="card card-flush">
                         <div class="card-header">
-                            <h3>{move || t("加密资产目录（仅展示元数据）", "Encrypted Catalog (Metadata Only)")}</h3>
+                            <h3>{move || t("我的加密资料", "My encrypted items")}</h3>
                             <span class="subtle">{move || t("点击「查看」在内存解密并支持一键复制", "Click Reveal to decrypt in-memory")}</span>
                         </div>
 
                         <Show when=move || vault_items.get().is_empty()>
                             <div class="empty-state">
                                 <div class="empty-icon">{icon_shield()}</div>
-                                <div class="empty-title">{move || t("保险库中还没有资料", "Your Vault is Empty")}</div>
+                                <div class="empty-title">{move || t("还没添加密码、图片或偏好", "No passwords, images or preferences yet")}</div>
                                 <div class="empty-sub">
                                     {move || t(
-                                        "把常用密码、图片资料和私人生活偏好加到这里。新资料默认仅自己可见。",
-                                        "Keep passwords, images and personal preferences here. New items are private by default."
+                                        "新资料默认仅自己可见。生活经历和随附的照片可在「个人记忆」中查看。",
+                                        "New items are private by default. Find experiences and their photos under Personal memories."
                                     )}
                                 </div>
                             </div>
@@ -769,16 +697,21 @@ pub fn VaultView(
                                                 .await
                                         };
                                         let result=ux::read_response(resp).await;
+                                        // Keep the modal in its saving state until a pending hint has
+                                        // also been dismissed. A fast SSE refresh can already show the
+                                        // stored item while the inbox is still being updated.
+                                        let dismissed=match (result.is_ok(),hint) {
+                                            (true,Some(candidate))=>ux::post(&format!("/api/inbox/{candidate}/dismiss"),json!({})).await.err(),
+                                            _=>None
+                                        };
                                         if saving.try_set(false).is_some(){return;}
                                         match result{
                                             Ok(_)=>{
                                                 close_record();
-                                                if let Some(candidate)=hint{
-                                                    if let Err(e)=ux::post(&format!("/api/inbox/{candidate}/dismiss"),json!({})).await{
-                                                        set_toast.set(Some(format!("{ok_msg} · {e}")));on_hub_changed.run(());return;
-                                                    }
-                                                }
-                                                set_toast.set(Some(ok_msg));on_hub_changed.run(());
+                                                set_toast.set(Some(match dismissed{
+                                                    Some(e)=>format!("{ok_msg} · {e}"),None=>ok_msg
+                                                }));
+                                                on_hub_changed.run(());
                                             }
                                             Err(e)=>set_toast.set(Some(e)),
                                         }
@@ -890,6 +823,185 @@ pub fn VaultView(
                     }
                 })}
             </Show>
+        </div>
+    }
+}
+
+#[component]
+pub fn VaultUnlock(
+    lang: ReadSignal<Lang>,
+    vault_initialized: ReadSignal<bool>,
+    unlock_mode: ReadSignal<String>,
+    set_toast: WriteSignal<Option<String>>,
+    on_hub_changed: Callback<()>,
+) -> impl IntoView {
+    let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
+    let (vault_pass, set_vault_pass) = signal(String::new());
+    let (confirm_pass, set_confirm_pass) = signal(String::new());
+    let (unlocking, set_unlocking) = signal(false);
+    let unlock = move |keychain: bool| {
+        if unlocking.get() {
+            return;
+        }
+        let init = !vault_initialized.get();
+        let pass = vault_pass.get();
+        if !keychain && init && (pass.chars().count() < 8 || pass != confirm_pass.get()) {
+            set_toast.set(Some(
+                t(
+                    "请使用至少 8 个字符的口令，两次输入需一致",
+                    "Use at least 8 characters and confirm the same passphrase",
+                )
+                .into(),
+            ));
+            return;
+        }
+        let body = if keychain {
+            json!({"use_keychain":true})
+        } else {
+            json!({"passphrase":pass})
+        };
+        let msg = t("保险库已解锁", "Vault unlocked").to_string();
+        let bad = t("口令错误，请重试", "Incorrect passphrase. Try again.").to_string();
+        set_unlocking.set(true);
+        spawn_local(async move {
+            let result = ux::post(
+                if init {
+                    "/api/vault/init"
+                } else {
+                    "/api/vault/unlock"
+                },
+                body,
+            )
+            .await;
+            set_unlocking.try_set(false);
+            match result {
+                Ok(_) => {
+                    set_vault_pass.try_set(String::new());
+                    set_confirm_pass.try_set(String::new());
+                    set_toast.set(Some(msg));
+                    on_hub_changed.run(());
+                }
+                Err(e) => set_toast.set(Some(
+                    if !keychain && !init && e.contains("decryption failed") {
+                        bad
+                    } else {
+                        e
+                    },
+                )),
+            }
+        });
+    };
+
+    view! {
+                        <Show when=move||!vault_initialized.get() || unlock_mode.get()!="keychain">
+                            <div class="vault-pass">
+                                <input type="password" data-enter="vault-submit" aria-label=move||t("主口令","Passphrase")
+                                    placeholder=move||if vault_initialized.get(){t("输入主口令","Master passphrase")}else{t("设置主口令，至少 8 个字符","New passphrase, 8+ characters")}
+                                    prop:value=move||vault_pass.get() on:input=move|e|set_vault_pass.set(event_target_value(&e))/>
+                                <Show when=move||!vault_initialized.get()>
+                                    <input type="password" data-enter="vault-submit" autocomplete="new-password" placeholder=move||t("再次输入主口令","Repeat passphrase")
+                                      prop:value=move||confirm_pass.get() on:input=move|e|set_confirm_pass.set(event_target_value(&e))/>
+                                </Show>
+                                <button id="vault-submit" class="btn" disabled=move||unlocking.get()||vault_pass.get().is_empty()
+                                    on:click=move |_|unlock(false)>{move||if vault_initialized.get(){t("口令解锁","Unlock")}else{t("用口令创建保险库","Create vault")}}</button>
+                            </div>
+                        </Show>
+                        <Show when=move||!vault_initialized.get() || unlock_mode.get()=="keychain">
+                            <button class="btn secondary sm" style="width:100%;max-width:340px;" disabled=move||unlocking.get() on:click=move |_|unlock(true)>
+                                {move||if vault_initialized.get(){t("使用系统钥匙串解锁","Unlock with keychain")}else{t("使用系统钥匙串创建","Create with system keychain")}}
+                            </button>
+                        </Show>
+
+    }
+}
+
+#[component]
+pub(crate) fn VaultDirectory(
+    lang: ReadSignal<Lang>,
+    budgets: ReadSignal<HashMap<String, TokenBudgetDto>>,
+) -> impl IntoView {
+    let t = move |zh: &'static str, en: &'static str| lang.get().t(zh, en);
+    let selected = RwSignal::new(String::new());
+    let options = move || {
+        let mut tools = budgets.with(|map| {
+            map.iter()
+                .map(|(id, b)| (id.clone(), b.vault_policy == "deny"))
+                .collect::<Vec<_>>()
+        });
+        tools.sort_by_key(|(id, denied)| (*denied, id.clone()));
+        tools
+    };
+    let current = move || {
+        let selected = selected.get();
+        let tools = options();
+        if tools.iter().any(|(id, _)| id == &selected) {
+            selected
+        } else {
+            tools.first().map(|(id, _)| id.clone()).unwrap_or_default()
+        }
+    };
+    view! {
+        <div class="card pc-asset-directory">
+            <div class="row">
+                <div class="row-start">{icon_shield()}<strong>{move||t("工具能看到什么","What a tool can see")}</strong></div>
+                <Show when=move||!options().is_empty()>
+                    <select aria-label=move||t("按工具预览目录","Preview directory by tool") id="vault-directory-tool"
+                        prop:value=current on:change=move|ev|selected.set(event_target_value(&ev))>
+                        {move||options().into_iter().map(|(id,_)|{
+                            let value=id.clone();
+                            view!{<option value=value.clone() selected=move||current()==value>{id}</option>}
+                        }).collect_view()}
+                    </select>
+                </Show>
+            </div>
+            {move||{
+                let b=budgets.with(|m|m.get(&current()).cloned()).unwrap_or_default();
+                let denied=b.vault_policy=="deny"||current().is_empty();
+                let ask=b.vault_policy=="ask-each-time";
+                let description=if denied{
+                    t("该工具看不到任何条目或数量。要开放目录，请在「工具与挂载」配置保险库和场景权限。","No items or counts are visible. To share a directory, configure vault access and scenes in Workspace.")
+                }else if b.private_assets.unavailable{
+                    t("目录暂时不可用，请稍后刷新。","The directory is unavailable. Refresh and try again.")
+                }else if b.private_assets.categories.is_empty(){
+                    t("当前场景没有已授权资料。仅自己可见的条目不计入目录。","No shared assets in these scenes. Private items are excluded.")
+                }else{
+                    t("常驻指令只列授权类别、数量和调用方法。资料名称、字段值、经历原文和照片不会写入提示词。","Instructions include these categories, counts and usage. Labels, quotes, values and photos stay out of the prompt.")
+                };
+                view!{
+                    <p>{description}</p>
+                    <div class="pc-asset-counts">{b.private_assets.categories.into_iter().map(|c|{
+                        let name=match c.kind.as_str() {
+                            "memories"=>t("个人记忆","Memories"),"images"=>t("图片","Images"),
+                            "accounts"=>t("账号密码","Accounts"),"preferences"=>t("生活偏好","Preferences"),
+                            "identity"=>t("个人资料","Personal details"),"files"=>t("文件","Files"),_=>t("自定义","Custom")
+                        };
+                        let label=if c.requestable>0 {format!("{} {}",c.requestable,t("项可申请","by request"))}else{t("仅目录","Directory only").to_owned()};
+                        view!{<span><strong>{name}" × "{c.total}</strong><small>{label}</small></span>}
+                    }).collect_view()}</div>
+                    {(!denied).then(||view!{
+                        <details><summary>{t("查看工具调用方式","How tools use it")}</summary>
+                            <p><code>"pcontext_scenes"</code>{t(" 查看最新目录，"," refreshes counts. ")}<code>"pcontext_vault_list"</code>{t(" 可查授权资料的名称和字段名。"," lists permitted labels and field names.")}</p>
+                            {ask.then(||view!{<p><code>"pcontext_vault_request"</code>{t(" 申请指定字段或临时文件。"," requests fields or a temporary file. ")}<code>"pcontext_moments_request"</code>{t(" 申请回忆，由你逐条勾选。"," asks you to choose memories to share.")}</p>})}
+                        </details>
+                    })}
+                    {(!b.asset_instructions.is_empty()).then(||view!{
+                        <details class="pc-prompt-preview">
+                            <summary>{t("预览工具收到的指令","Preview tool instructions")}</summary>
+                            {(!b.short_asset_instructions.is_empty()).then(||view!{
+                                <p>{t("同步后的短指令","Short form in the synced file")}</p>
+                                <pre>{b.short_asset_instructions.trim().to_string()}</pre>
+                            })}
+                            <p>{if b.asset_in_file{
+                                t("以下片段用于同步后的工具指令和 MCP 初始化。","Used in synced instructions and MCP initialization.")
+                            }else{
+                                t("MCP 初始化时会提供以下完整说明。","MCP initialization supplies the full instructions below.")
+                            }}</p>
+                            <pre>{b.asset_instructions.trim().to_string()}</pre>
+                        </details>
+                    })}
+                    {b.out_of_sync.then(||view!{<p class="pc-dir-stale">{t("这是最新权限下的目录。请到「工具与挂载」同步更新旧指令文件。","These are current permissions. Sync in Workspace to refresh stale instruction files.")}</p>})}
+                }
+            }}
         </div>
     }
 }

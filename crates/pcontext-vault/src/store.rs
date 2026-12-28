@@ -16,6 +16,9 @@ use crate::crypto::{decrypt_aead, derive_key_argon2id, encrypt_aead, random_salt
 use crate::error::{Result, VaultError};
 use crate::model::{EphemeralLease, VaultItemKind, VaultItemMeta, VaultItemSecret};
 
+#[path = "moments.rs"]
+pub mod moments;
+
 const KEYRING_SERVICE: &str = "dev.pcontext.vault";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +119,17 @@ impl VaultStore {
             let count:u64=conn.query_row(
                 "SELECT COUNT(*) FROM vault_items WHERE EXISTS (SELECT 1 FROM json_each(vault_items.scenes_json) WHERE value=?1)",
                 [id], |row|row.get(0))?;
+            let has_moments:bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_moments')", [], |r|r.get(0))?;
+            let count = count
+                + if has_moments {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM personal_moments WHERE scene=?1",
+                        [id],
+                        |r| r.get::<_, u64>(0),
+                    )?
+                } else {
+                    0
+                };
             if count > 0 {
                 return Err(pcontext_core::CoreError::SceneInUse {
                     id: id.to_string(),
@@ -760,6 +774,7 @@ fn open_vault_db(path: &Path) -> Result<Connection> {
         );
         ",
     )?;
+    moments::init(&conn)?;
     Ok(conn)
 }
 

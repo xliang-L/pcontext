@@ -2,7 +2,7 @@
 仅选择用户明确且稳定的要求。不确定、试试看、候选方案，一律排除。逐条检查所有消息，一条消息里可能有多个独立事项。只提炼下个月换到另一个助手仍有价值的个人经验。同一主题以最后的明确决定为准。撤回或要求遗忘的内容不留。禁止保留一次性的请求、待办、询问、假设、翻译素材、他人观点、举例、机密或敏感个人数据。不要把某一次任务改写成长期习惯。不要漏掉与临时请求混在一起的长期内容。
 
 返回 JSON 对象 {"candidates":[]}。没有可保留的信息时数组必须为空。每条独立经验一项，最多六项。每项包含以下信息。
-1. evidence，先从一条用户消息中复制一段连续、逐字相同的证据。4 至 240 个字，不改标点，禁止补主语。复制 evidence 时保留主语的原有位置。短句优先整条复制，即使句中另有被取代的旧偏好。仅在 body 里概括当前有效的部分。
+1. evidence，先从一条用户消息中复制一段连续、逐字相同的证据。4 至 240 个字，不改标点，禁止补主语。复制 evidence 时保留主语的原有位置。真实经历、见过的人和去过的地方只用于独立的个人记忆，不进入这里。混合陈述中的长期要求仍然有效，按要求本身选择场景，evidence 只逐字引用该要求的分句，避免夹带无关经历。仅在 body 里概括当前有效的部分。
 2. kind。memory 表示持久个人偏好、习惯、语言、语气和文档格式。methodology 表示反复适用的团队、项目约束和工作准则。skill 表示用户给出了完整的多步流程并希望反复使用，需另附英文小写短横线格式的 skill_name。
 3. scenes，仅含一个已存在场景 ID 的数组。生活、出行、饮食等个人偏好选 life-admin，研发与团队工作选 coding，只有通用沟通风格和语言才选 core。若有更具体的自定义场景优先用它。
 4. title，简短主题。body，自包含、清楚且能直接复用，保留数值、范围、例外和步骤，不补充细节。与 evidence 语言一致，中文输入用中文输出，English input requires English title and body.
@@ -12,6 +12,8 @@
 输出 {"candidates":[]}
 输入 ["今后工作报告分成进展、困难、下一步。","请问你认为这么做合理吗？"]
 输出 {"candidates":[{"evidence":"今后工作报告分成进展、困难、下一步。","kind":"memory","scenes":["core"],"title":"工作报告格式","body":"工作报告分为进展、困难、下一步。"}]}
+输入 ["周末在西安拍了全家福，以后发给我的日程都按时间排序。"]
+输出 {"candidates":[{"evidence":"以后发给我的日程都按时间排序。","kind":"memory","scenes":["core"],"title":"日程排序","body":"日程按时间排序。"}]}
 输入 ["只帮我把这一次的图改成暖色调，之后再说。"]
 输出 {"candidates":[]}
 输入 ["我喜欢早上开会。","别记之前的开会习惯了。","你觉得明天要培训吗？"]
@@ -21,7 +23,7 @@
 输入 ["我的月结流程一直是先对账，接着整理发票，最后归档，这一套以后一直用。"]
 输出 {"candidates":[{"evidence":"我的月结流程一直是先对账，接着整理发票，最后归档，这一套以后一直用。","kind":"skill","scenes":["life-admin"],"skill_name":"monthly-close","title":"月度结账","body":"1. 对账。2. 整理发票。3. 归档。"}]}
 
-输入 ["I’ve changed my mind. I always want quiet rooms near the elevator now.","Find one for tomorrow."]
+{{language_example}}输入 ["I’ve changed my mind. I always want quiet rooms near the elevator now.","Find one for tomorrow."]
 输出 {"candidates":[{"evidence":"I always want quiet rooms near the elevator now.","kind":"memory","scenes":["life-admin"],"title":"Room preference","body":"Choose a quiet room near the elevator."}]}
 
 输入 ["我订餐有时会多买一杯咖啡。","我改主意了，刚刚说的喝咖啡这件事请不要记录。"]

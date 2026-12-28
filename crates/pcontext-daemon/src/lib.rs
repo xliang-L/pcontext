@@ -3,6 +3,7 @@ mod distill_preview;
 pub mod launch;
 mod learning;
 mod migration;
+mod moments;
 pub mod routes;
 pub mod state;
 mod transfer;

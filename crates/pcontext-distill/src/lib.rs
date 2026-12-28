@@ -2,6 +2,7 @@ pub mod cursor;
 pub mod error;
 pub mod extractor;
 pub mod harvest;
+pub mod moments;
 pub mod native;
 pub mod pipeline;
 mod workflow;

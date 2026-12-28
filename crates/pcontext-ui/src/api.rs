@@ -289,7 +289,27 @@ pub struct DistillSettingsDto {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct AssetCountDto {
+    pub kind: String,
+    pub total: usize,
+    pub requestable: usize,
+}
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DirectoryDto {
+    pub categories: Vec<AssetCountDto>,
+    pub unavailable: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct TokenBudgetDto {
+    #[serde(default)]
+    pub asset_instructions: String,
+    #[serde(default)]
+    pub asset_in_file: bool,
+    #[serde(default)]
+    pub short_asset_instructions: String,
+    #[serde(default)]
+    pub private_assets: DirectoryDto,
     #[serde(default)]
     pub resolved_scenes: Vec<String>,
     #[serde(default)]

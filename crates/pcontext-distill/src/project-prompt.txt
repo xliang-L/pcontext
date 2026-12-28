@@ -1,7 +1,7 @@
 这段对话发生在一个技术项目里。特别区分这些情况。
 - 依赖管理器、测试命令、构建方式、开发环境选择属于 methodology，场景 coding。技术工具的明确纠正也属于该项目的规则，不能归为个人语言风格。不能把已弃用的旧命令复写到 body，旧命令只应出现在原文证据里。body 只写仍有效的要求，evidence 保留完整原话，特别要注意原文中命令前后的空格。
 - 用户明确在定义可重复工作流、操作手册、SOP 或标准步骤，且给出多个有先后顺序的步骤时，保存为 skill。只列出项目要求的几个检查项，仍是 methodology。
-- 对于出行、饮食、表达风格等个人喜好，继续按内容选择 life-admin 或 core。
+- 在项目中讨论个人偏好也必须遵守场景边界。旅行和饮食偏好应当选择 memory 和 life-admin，沟通风格选 memory 和 core。A work trip or a meal is personal travel or dining context, even inside a repository. Keep these preferences in life-admin.
 - 任何只在本轮生效、随后恢复常规、为演示破例或要求遗忘的事项都返回空数组。
 示例
 输入 ["临时先关掉检查，等演示结束后恢复。"] 输出 {"candidates":[]}

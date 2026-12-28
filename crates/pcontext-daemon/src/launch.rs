@@ -78,6 +78,12 @@ impl LocalDaemon {
             .prefix(&endpoint.instance)
             .rand_bytes(0)
             .tempdir_in(&runtime)?;
+        // A dedicated local capability for proposals and human-reviewed reads.
+        // It cannot authorize other APIs. A new process always rotates it.
+        files::write_atomic(
+            &runtime.join("moments-bridge"),
+            state.moments_token.as_bytes(),
+        )?;
         files::write_atomic(
             &runtime.join("daemon.json"),
             serde_json::to_vec(&endpoint).map_err(io::Error::other)?,

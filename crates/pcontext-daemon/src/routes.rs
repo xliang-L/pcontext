@@ -49,11 +49,35 @@ pub fn build_router(state: AppState) -> Router {
         // GET /vault/items (without binding) and POST /vault/items enforce Admin Session Token inline.
         .route("/vault/items", get(vault_list_items).post(vault_put_record))
         // MCP JIT approval request: never reveals data without human approval in authenticated UI.
+        .route(
+            "/moments/agent/request",
+            post(crate::moments::agent::request),
+        )
+        .route(
+            "/moments/agent/propose",
+            post(crate::moments::agent::propose),
+        )
         .route("/approvals/request", post(request_vault_approval));
 
     let admin_api = Router::new()
         // Overview & settings
         .route("/overview", get(overview))
+        .route("/moments", get(crate::moments::list))
+        .route(
+            "/moments/write",
+            post(crate::moments::write)
+                .layer(axum::extract::DefaultBodyLimit::max(34 * 1024 * 1024)),
+        )
+        .route(
+            "/moments/inspect",
+            post(crate::moments::inspect)
+                .layer(axum::extract::DefaultBodyLimit::max(17 * 1024 * 1024)),
+        )
+        .route("/moments/remove", post(crate::moments::delete))
+        .route("/moments/:id/photo/:photo", get(crate::moments::image))
+        .route("/moments/passages", post(crate::moments::passages))
+        .route("/moments/generate", post(crate::moments::generate))
+        .route("/moments/decide", post(crate::moments::agent::decide))
         .route("/demo/finish", post(finish_demo))
         .route("/settings", get(get_settings).post(save_settings))
         .route("/learning", get(crate::learning::overview))
@@ -177,13 +201,22 @@ async fn enforce_loopback_origin(
     if state.demo_end.is_some() {
         let path = req.uri().path().trim_start_matches("/api/");
         let feature = path.trim_start_matches('/').split('/').next().unwrap_or("");
+        let progress = state.demo_memories
+            && matches!(
+                path.trim_start_matches('/'),
+                "distill/cancel" | "distill/status"
+            );
         let passage_only = state.demo_tools
             && matches!(
                 path.trim_start_matches('/'),
                 "distill/preview" | "distill/status" | "distill/cancel" | "distill/queue"
             );
         if matches!(feature, "backup" | "vault" | "adapters" | "sync")
-            || (feature == "distill" && !passage_only)
+            || (feature == "moments"
+                && (!state.demo_memories
+                    || path.ends_with("/passages")
+                    || path.contains("/agent/")))
+            || (feature == "distill" && !passage_only && !progress)
             || (feature == "settings" && req.method() != axum::http::Method::GET)
         {
             return api_err(
@@ -385,6 +418,47 @@ pub(crate) fn maybe_auto_reproject(state: &AppState) {
     state.emit(DaemonEvent::ContextChanged);
 }
 
+/// A private edit can change *counts*, never a work rule, project file or
+/// skill. Refresh only affected tools and leave their mount revision alone
+/// when the generated instructions stay identical.
+pub(crate) fn directory_changed(state: &AppState, affected: &[String]) {
+    if !affected.is_empty() && state.store.load_config().is_ok_and(|c| c.auto_reproject) {
+        let store = &state.store;
+        if let (Ok(bindings), Ok(registry), Ok(snapshot)) = (
+            store.list_bindings(),
+            AdapterRegistry::load(store, state.home_dir.clone(), state.pcontext_bin.clone()),
+            pcontext_core::CompilationSnapshot::load(store),
+        ) {
+            for mut b in bindings
+                .into_iter()
+                .filter(|b| b.enabled && b.projection.mcp)
+            {
+                let Ok(compiled) = snapshot.compile(&b) else {
+                    continue;
+                };
+                if b.last_projected_fingerprint.as_deref() == Some(&compiled.content_fingerprint)
+                    || !affected
+                        .iter()
+                        .any(|id| compiled.vault_scope.access(id) != VaultAccess::Deny)
+                {
+                    continue;
+                }
+                // A failed automatic refresh remains visible as out of sync.
+                let _ = registry.attach_and_save(store, &mut b, &compiled);
+            }
+        }
+    }
+    state.emit(DaemonEvent::ContextChanged);
+}
+
+fn visible_scenes(item: &pcontext_vault::VaultItemMeta) -> &[String] {
+    if item.policy == VaultAccess::Deny {
+        &[]
+    } else {
+        &item.scenes
+    }
+}
+
 fn reproject_all_sync(
     store: &pcontext_core::PContextStore,
     home_dir: &std::path::Path,
@@ -517,12 +591,32 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
                 if is_stale {
                     out_of_sync_harnesses.push(b.harness.clone());
                 }
+                let prompt = comp
+                    .private_assets
+                    .instructions(b, comp.vault_scope.maximum());
+                let in_file = b.projection.static_instructions
+                    && !prompt.is_empty()
+                    && comp.static_markdown.contains(&prompt);
+                let compact = comp.private_assets.compact(comp.vault_scope.maximum());
+                let short_preview = if b.projection.static_instructions
+                    && !in_file
+                    && !compact.is_empty()
+                    && comp.static_markdown.contains(&compact)
+                {
+                    compact
+                } else {
+                    String::new()
+                };
                 binding_budgets.insert(
                     b.harness.clone(),
                     json!({
                         "resolved_scenes": comp.resolved_scenes,
                         "vault_policy":comp.vault_scope.maximum(),
                         "vault_scope":comp.vault_scope,
+                        "private_assets":comp.private_assets,
+                        "asset_instructions":prompt,
+                        "asset_in_file":in_file,
+                        "short_asset_instructions":short_preview,
                         "used": comp.estimated_tokens,
                         "max": b.projection.max_static_tokens,
                         "included_items": comp.included_items,
@@ -540,6 +634,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         "standard_home":state.store.root() == state.home_dir.join(".pcontext"),
         "demo":state.demo_end.is_some(),
         "demo_tools":state.demo_tools,
+        "demo_memories":state.demo_memories,
         "counts": {
             "scenes":snapshot.scene_count(),
             "memories": active_memories,
@@ -1917,6 +2012,8 @@ async fn vault_put_record(
             pcontext_vault::RecordWrite::Create,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    drop(guard);
+    directory_changed(&state, visible_scenes(&meta));
     Ok(Json(json!({ "item": meta })))
 }
 
@@ -1969,6 +2066,18 @@ async fn vault_update_record(
                 e.to_string(),
             )
         })?;
+    drop(guard);
+    let same = existing.kind == meta.kind
+        && existing.policy == meta.policy
+        && existing.scenes == meta.scenes;
+    if same {
+        state.emit(DaemonEvent::ContextChanged);
+    } else {
+        directory_changed(
+            &state,
+            &[visible_scenes(&existing), visible_scenes(&meta)].concat(),
+        );
+    }
     Ok(Json(json!({ "item": meta })))
 }
 
@@ -2031,6 +2140,8 @@ async fn vault_put_asset(
             req.notes,
         )
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    drop(guard);
+    directory_changed(&state, visible_scenes(&meta));
     Ok(Json(json!({ "item": meta })))
 }
 
@@ -2084,9 +2195,14 @@ async fn vault_delete_item(
     let Some(ref vault) = *guard else {
         return Err(api_err(StatusCode::LOCKED, "vault is locked"));
     };
+    let old = vault.get_metadata(&id).ok();
     let deleted = vault
         .delete_item(&id)
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    drop(guard);
+    if deleted {
+        directory_changed(&state, old.as_ref().map(visible_scenes).unwrap_or_default());
+    }
     Ok(Json(json!({ "deleted": deleted, "id": id })))
 }
 
@@ -2095,7 +2211,12 @@ async fn vault_delete_item(
 async fn list_pending_approvals(State(state): State<AppState>) -> Json<Value> {
     let map = state.pending_approvals.lock().await;
     let list: Vec<PendingApprovalView> = map.values().map(|e| e.view.clone()).collect();
-    Json(json!({ "pending": list }))
+    let personal = state
+        .personal
+        .lock()
+        .map(|s| s.request_count())
+        .unwrap_or(0);
+    Json(json!({ "pending": list, "memory_requests":personal }))
 }
 
 /// Queue a non-blocking demo JIT approval card so users can test real-time SSE + Desktop popups.

@@ -137,6 +137,21 @@ def verify(package, home, shared, helper, output):
             capture_output=True, text=True, timeout=10, check=True)
         tools = json.loads(response.stdout)['result']['tools']
         assert sorted(t['name'] for t in tools) == sorted(check['tools'])
+        assert not any(t['name'].startswith('pcontext_moments') for t in tools)
+        # Exercise the packaged admin API and desktop stdio bridge together.
+        request('vault/init',dict(passphrase=str(uuid.uuid4())))
+        request('harnesses/codex/attach',{'scenes':['life-admin'],'vault':'ask-each-time'})
+        proposal={'jsonrpc':'2.0','id':2,'method':'tools/call','params':{
+            'name':'pcontext_moments_propose',
+            'arguments':dict(scene='life-admin',title='A fictional hike',story='I went hiking in the hills.')}}
+        reply=subprocess.run([desktop,'--home',store,'mcp','--binding','codex'],
+            input=json.dumps(proposal)+'\n',env=env,cwd=home,capture_output=True,text=True,timeout=10,check=True)
+        assert not json.loads(reply.stdout)['result'].get('isError')
+        [pending]=request('moments')['moments']
+        assert pending['pending'] and pending['policy']=='deny' and pending['origin']['source']=='agent:codex'
+        assert 'fictional hike' not in (home/'.codex/AGENTS.md').read_text()
+        request('vault/lock',{})
+        print('OK desktop submits an encrypted private-only proposal with owner review pending',flush=True)
         label = 'shared' if shared else 'standalone'
         shot = str(output / f'desktop-{label}.png') if output else '-'
         subprocess.run([helper, str(app.pid), shot, label], timeout=12, check=True)

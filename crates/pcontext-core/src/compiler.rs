@@ -13,6 +13,8 @@ pub struct CompiledContext {
     pub resolved_scenes: Vec<String>,
     #[serde(default)]
     pub vault_scope: crate::VaultScope,
+    #[serde(default)]
+    pub private_assets: crate::AssetDirectory,
     pub static_markdown: String,
     pub skills: Vec<SkillMeta>,
     pub estimated_tokens: usize,
@@ -78,7 +80,11 @@ fn fingerprint_projection(scenes: &[String], md: &str, skills: &[SkillMeta]) -> 
 }
 
 /// Keep the list in sync with the binding's MCP permissions.
-fn mcp_instructions(binding: &HarnessBinding, access: VaultAccess) -> String {
+fn mcp_instructions(
+    binding: &HarnessBinding,
+    access: VaultAccess,
+    directory: &crate::AssetDirectory,
+) -> String {
     if !binding.projection.mcp {
         return String::new();
     }
@@ -86,14 +92,7 @@ fn mcp_instructions(binding: &HarnessBinding, access: VaultAccess) -> String {
     if binding.write_policy == WritePolicy::Propose {
         text.push_str(" Suggest lessons for review with `pcontext_memory_propose`.");
     }
-    if access != VaultAccess::Deny {
-        text.push_str(" `pcontext_vault_list` lists permitted metadata.");
-        if access == VaultAccess::AskEachTime {
-            text.push_str(
-                " Use `pcontext_vault_request` only for required fields with human approval.",
-            );
-        }
-    }
+    text.push_str(&directory.instructions(binding, access));
     text.push('\n');
     text
 }
@@ -152,6 +151,7 @@ pub(crate) fn resolve_graph(
 /// Read the library once per dashboard refresh, even for many bindings and projects.
 /// The snapshot is deliberately scoped to the caller. A later request reads fresh files.
 pub struct CompilationSnapshot {
+    catalog: crate::catalog::Catalog,
     scenes: HashMap<String, Scene>,
     items: Vec<ContextItem>,
     skills: Vec<SkillMeta>,
@@ -160,6 +160,7 @@ pub struct CompilationSnapshot {
 impl CompilationSnapshot {
     pub fn load(store: &PContextStore) -> Result<Self> {
         Ok(Self {
+            catalog: crate::catalog::Catalog::load(store),
             scenes: store
                 .list_scenes()?
                 .into_iter()
@@ -272,14 +273,29 @@ fn compile_snapshot(
         vault_scope.maximum()
     ));
 
-    let mut footer = mcp_instructions(binding, vault_scope.maximum());
+    let private_assets = snapshot.catalog.directory(&vault_scope);
+    let mut footer = mcp_instructions(binding, vault_scope.maximum(), &private_assets);
     if estimate_tokens(&md) + estimate_tokens(&footer) > max_tokens {
         md = format!("# PContext · {}\n\n", binding.harness);
+    }
+    if binding.projection.mcp
+        && vault_scope.maximum() != VaultAccess::Deny
+        && estimate_tokens(&md) + estimate_tokens(&footer) > max_tokens
+    {
+        footer = private_assets.compact(vault_scope.maximum());
+        let hint = "\nUse `pcontext_search` for work preferences and rules.\n";
+        if estimate_tokens(&md) + estimate_tokens(&footer) + estimate_tokens(hint) <= max_tokens {
+            footer.push_str(hint);
+        }
     }
     if estimate_tokens(&md) + estimate_tokens(&footer) > max_tokens {
         footer.clear();
         if binding.projection.mcp && max_tokens >= 24 {
-            footer.push_str("\nUse `pcontext_search` for more context.\n");
+            footer.push_str(if vault_scope.maximum() != VaultAccess::Deny {
+                "\nCheck `pcontext_scenes` for private asset counts and access.\n"
+            } else {
+                "\nUse `pcontext_search` for more context.\n"
+            });
         }
         if estimate_tokens(&md) + estimate_tokens(&footer) > max_tokens {
             md.clear();
@@ -398,6 +414,7 @@ fn compile_snapshot(
         harness: binding.harness.clone(),
         resolved_scenes,
         vault_scope,
+        private_assets,
         static_markdown: md,
         skills,
         estimated_tokens,

@@ -1,0 +1,2 @@
+输入 ["I always prefer small independent hotels on road trips. Could you book one this week?"]
+输出 {"candidates":[{"evidence":"I always prefer small independent hotels on road trips.","kind":"memory","scenes":["life-admin"],"title":"Hotel preference","body":"Prefer small independent hotels on road trips."}]}

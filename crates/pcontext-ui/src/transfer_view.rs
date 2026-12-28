@@ -171,7 +171,7 @@ pub fn TransferView(
                 <Show when=move||!incoming.get() && initialized.get()>
                     <div class="row-start">
                         <label class="row-start"><input class="checkbox-input" type="checkbox" disabled=move||busy.get() prop:checked=move||include.get() on:change=move|ev|include.set(event_target_checked(&ev))/>
-                            {move||t("包含个人保险库及其图片","Include the vault and attachments")}</label>
+                            {move||t("包含保险库、个人记忆与照片","Include the vault, personal memories and photos")}</label>
                         <Show when=move||include.get() && !unlocked.get()>
                             <button class="btn secondary xs" on:click=move |_|on_vault.run(())>{move||t("去解锁","Unlock vault")}</button>
                         </Show>
@@ -185,7 +185,7 @@ pub fn TransferView(
                 let output=data["path"].as_str().unwrap_or_default().to_owned();
                 let active=data["active"]==true;
                 let report=&data["report"];
-                let counts=[("memories","记忆","Memories"),("rules","规则","Rules"),("skills","技能","Skills"),("scenes","场景","Scenes"),("inbox","收件箱","Inbox"),("vault_items","保险库资料","Vault items")];
+                let counts=[("memories","长期偏好","Preferences"),("rules","规则","Rules"),("skills","技能","Skills"),("scenes","场景","Scenes"),("inbox","收件箱","Inbox"),("vault_items","保险库资料","Vault items"),("personal_memories","个人记忆","Personal memories"),("memory_photos","记忆照片","Photos")];
                 let title=if review(){t("校验通过，请确认内容","Verified. Review before importing.")}
                     else if active{t("迁入完成，资料库已启用","Your library is active")}
                     else if incoming.get(){t("已恢复到独立目录","Restored separately")}else{t("换机包已生成并校验","Archive created and verified")};

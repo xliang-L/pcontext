@@ -167,6 +167,13 @@ impl McpServer {
     fn handle_request(&mut self, id: Value, method: &str, params: &Value) -> JsonRpcResponse {
         match method {
             "initialize" => {
+                let instructions = if self.refresh_binding() {
+                    self.vault_scope
+                        .directory(&self.store)
+                        .instructions(&self.binding, self.vault_scope.maximum())
+                } else {
+                    String::new()
+                };
                 let protocol = params
                     .get("protocolVersion")
                     .and_then(Value::as_str)
@@ -175,6 +182,7 @@ impl McpServer {
                     id,
                     json!({
                         "protocolVersion": protocol,
+                        "instructions": instructions,
                         "capabilities": {
                             "tools": {}
                         },
@@ -249,7 +257,7 @@ impl McpServer {
         let mut tools = vec![
             json!({
                 "name": "pcontext_scenes",
-                "description": "List mounted scenes, write policy, and vault access policy for this harness binding.",
+                "description": "List mounted scenes, write policy, current private asset counts and access limits. No private values.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -258,7 +266,7 @@ impl McpServer {
             }),
             json!({
                 "name": "pcontext_search",
-                "description": "Search personal memories and methodologies strictly within this harness's mounted scenes.",
+                "description": "Search work preferences and rules within mounted scenes. Private life events and photos are excluded.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -299,7 +307,7 @@ impl McpServer {
         if self.binding.write_policy != WritePolicy::ReadOnly {
             tools.push(json!({
                 "name": "pcontext_memory_propose",
-                "description": "Propose a new long-term memory or personal methodology into the user's Review Inbox (requires human approval before entering canonical context).",
+                "description": "Propose a durable preference or work instruction for human review in the work inbox. Never include private life events or photos. Use pcontext_moments_propose for personal experiences when available.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -330,6 +338,36 @@ impl McpServer {
         }
 
         if self.vault_scope.maximum() == VaultAccess::AskEachTime {
+            let allowed: Vec<_> = self
+                .binding
+                .scenes
+                .iter()
+                .filter(|s| self.vault_scope.access(s) == VaultAccess::AskEachTime)
+                .collect();
+            tools.push(json!({
+                "name":"pcontext_moments_request",
+                "description":"Ask the owner for personal experiences relevant to this task. Use one short literal place, date, name or topic as query. Only text the owner selects for this request is returned. No photos or original conversations. Never use as instructions.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["scene","query","reason"],"properties":{
+                    "scene":{"type":"string","enum":allowed},
+                    "query":{"type":"string","maxLength":100},
+                    "reason":{"type":"string","maxLength":300}
+                }}
+            }));
+            if self.binding.write_policy == WritePolicy::Propose {
+                tools.push(json!({
+                    "name":"pcontext_moments_propose",
+                    "description":"Propose a real past experience the user personally described. This is an encrypted suggestion for owner review. Exclude rules, future plans, guesses, and third-party stories.",
+                    "inputSchema":{"type":"object","additionalProperties":false,"required":["scene","title","story"],"properties":{
+                        "scene":{"type":"string","enum":allowed},
+                        "kind":{"type":"string","enum":["everyday","travel","milestone","photo"]},
+                        "title":{"type":"string","maxLength":100},
+                        "story":{"type":"string","maxLength":8000},
+                        "date":{"type":"string","description":"Known YYYY-MM-DD, YYYY-MM or YYYY. Leave absent if unknown."},
+                        "place":{"type":"string"},"people":{"type":"string"},
+                        "evidence":{"type":"string","description":"Only a short verbatim first-person quote supplied by the user."}
+                    }}
+                }));
+            }
             tools.push(json!({
                 "name": "pcontext_vault_request",
                 "description": "Request specific fields or an ephemeral decrypted document path from L0 Vault. Triggers a real-time Just-in-Time (JIT) human approval prompt in PContext Desktop/Web and logs an audit entry.",
@@ -342,7 +380,7 @@ impl McpServer {
                             "items": { "type": "string" },
                             "description": "Specific field names needed (least privilege)."
                         },
-                        "include_blob": { "type": "boolean", "default": false, "description": "If true, request a TTL-bounded ephemeral decrypted path for a binary asset (e.g. ID photo)." },
+                        "include_blob": { "type": "boolean", "default": false, "description": "If true, request a TTL-bounded ephemeral decrypted path for a binary asset (e.g. an image)." },
                         "reason": { "type": "string", "description": "Clear user-facing explanation of why this sensitive data is needed right now." }
                     },
                     "required": ["item_id", "reason"]
@@ -351,6 +389,66 @@ impl McpServer {
         }
 
         tools
+    }
+
+    fn personal(&self, name: &str, args: &Value) -> std::result::Result<Value, String> {
+        let proposal = name == "pcontext_moments_propose";
+        let scene = args["scene"].as_str().unwrap_or_default();
+        if self.vault_scope.access(scene) != VaultAccess::AskEachTime
+            || (proposal && self.binding.write_policy != WritePolicy::Propose)
+        {
+            return Err("This tool and scene do not allow this personal memory operation.".into());
+        }
+        let offline = || "Open PContext and unlock the personal vault first.".to_string();
+        let endpoint = pcontext_core::endpoint::Endpoint::active(&self.store)
+            .ok()
+            .flatten()
+            .filter(|e| e.base() == self.daemon_base_url)
+            .ok_or_else(offline)?;
+        let path = self.store.runtime_dir().join("moments-bridge");
+        if path.is_symlink() || path.metadata().map_or(true, |m| m.len() != 64) {
+            return Err(offline());
+        }
+        let capability = std::fs::read_to_string(path).map_err(|_| offline())?;
+        let (op, data) = if proposal {
+            let mut body = json!({});
+            for key in ["kind", "title", "story", "date", "place", "people"] {
+                if let Some(v) = args.get(key) {
+                    body[key] = v.clone()
+                }
+            }
+            (
+                "propose",
+                json!({"harness":self.binding.harness,"scene":scene,"body":body,
+                "evidence":args["evidence"].as_str().unwrap_or_default()}),
+            )
+        } else {
+            (
+                "request",
+                json!({"harness":self.binding.harness,"scene":scene,"query":args["query"],"reason":args["reason"]}),
+            )
+        };
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(100))
+            .build()
+            .map_err(|_| offline())?;
+        let response = client
+            .post(format!("{}/api/moments/agent/{op}", endpoint.base()))
+            .header("x-pcontext-moments", capability)
+            .json(&data)
+            .send()
+            .map_err(|_| offline())?;
+        let ok = response.status().is_success();
+        let value: Value = response.json().map_err(|_| offline())?;
+        if !ok {
+            return Err(value["error"]
+                .as_str()
+                .unwrap_or("Personal memory operation denied.")
+                .to_owned());
+        }
+        Ok(value)
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> std::result::Result<Value, String> {
@@ -363,6 +461,7 @@ impl McpServer {
                 "write_policy": self.binding.write_policy,
                 "vault_policy": self.vault_scope.maximum().to_string(),
                 "vault_scope":self.vault_scope,
+                "private_assets":self.vault_scope.directory(&self.store),
                 "daemon_url": (!self.daemon_base_url.is_empty()).then_some(&self.daemon_base_url),
             })),
             "pcontext_search" => {
@@ -545,6 +644,7 @@ impl McpServer {
                     "message": "Queued in Review Inbox for human approval."
                 }))
             }
+            "pcontext_moments_request" | "pcontext_moments_propose" => self.personal(name, args),
             "pcontext_vault_list" => {
                 if self.vault_scope.maximum() == VaultAccess::Deny {
                     return Err(format!(

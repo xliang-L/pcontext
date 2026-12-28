@@ -43,6 +43,9 @@ pub enum VaultError {
     )]
     Changed,
 
+    #[error("已有相同的记忆，请检查时间线或待确认区 / This memory already exists.")]
+    DuplicateMoment,
+
     #[error("invalid vault input: {0}")]
     InvalidInput(String),
 }

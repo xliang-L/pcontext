@@ -60,7 +60,7 @@ pub(crate) struct Delivery {
     job_id: Option<String>,
     #[serde(skip)]
     progress: Arc<Progress>,
-    expected_binding_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) expected_binding_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 // A blocking task outlives a disconnected HTTP handler. Keep this guard in
@@ -74,6 +74,10 @@ impl Drop for RequestGuard {
 }
 
 impl Delivery {
+    pub(crate) fn tracker(&self) -> Arc<Progress> {
+        self.progress.clone()
+    }
+
     pub(crate) fn guard(&self) -> RequestGuard {
         RequestGuard(self.progress.clone())
     }
@@ -86,6 +90,23 @@ impl Delivery {
         &self,
         store: &pcontext_core::PContextStore,
         calls: &Calls,
+    ) -> pcontext_distill::Result<LlmDistillConfig> {
+        self.resolve_tracked(store, calls, false)
+    }
+
+    pub(crate) fn resolve_personal(
+        &self,
+        store: &pcontext_core::PContextStore,
+        calls: &Calls,
+    ) -> pcontext_distill::Result<LlmDistillConfig> {
+        self.resolve_tracked(store, calls, true)
+    }
+
+    fn resolve_tracked(
+        &self,
+        store: &pcontext_core::PContextStore,
+        calls: &Calls,
+        allow_api_progress: bool,
     ) -> pcontext_distill::Result<LlmDistillConfig> {
         use pcontext_distill::DistillError;
         let mut cfg = store.load_config()?.distill;
@@ -120,14 +141,14 @@ impl Delivery {
                 ));
             }
         }
-        if target.provider != pcontext_core::ModelSource::Api {
+        if allow_api_progress || target.provider != pcontext_core::ModelSource::Api {
             self.progress.check()?;
             target.progress = Some(self.progress.clone());
         }
         if let Some(id) = &self.job_id {
             let id = uuid::Uuid::parse_str(id)
                 .map_err(|_| DistillError::Distill("Invalid request ID".into()))?;
-            if target.provider == pcontext_core::ModelSource::Api {
+            if !allow_api_progress && target.provider == pcontext_core::ModelSource::Api {
                 return Err(DistillError::Distill("Expected a native tool".into()));
             }
             let mut registry = calls

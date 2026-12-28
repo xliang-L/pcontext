@@ -569,7 +569,7 @@ pub fn SyncPanel(
                                             <input class="checkbox-input" type="checkbox" disabled=move||busy.get()
                                                 prop:checked=move||checked.with(|rows|rows.get(index).copied().unwrap_or(false))
                                                 on:change=move|ev|checked.update(|rows|if let Some(row)=rows.get_mut(index){*row=event_target_checked(&ev)})/>
-                                            <span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("记忆","Memory")}}</span>
+                                            <span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("偏好","Preference")}}</span>
                                             <strong>{c.title}</strong><span class="pill">{c.scenes.join(", ")}</span></label>
                                         <p>{c.body}</p>
                                         {c.guidance.reviewed.then(||view!{<span class="pill ok">{t("模型已复核","Model reviewed")}</span>})}

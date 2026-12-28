@@ -89,6 +89,12 @@ def verify(home):
         assert info['enabled'] and info['transport']['command'] == PC
         expected = json.loads(run(PC, '--json', 'mcp', 'test', '--binding', 'codex'))['tools']
         assert sorted(expected) == codex_tools(options)
+        personal={'pcontext_moments_request','pcontext_moments_propose'}
+        assert not personal.intersection(expected)
+        run(PC, 'attach','codex','--scenes','life-admin','--vault','ask-each-time')
+        allowed=codex_tools(options)
+        assert personal.issubset(allowed) and 'pcontext_vault_request' in allowed
+        print("OK Codex app-server discovers both personal memory tools only after direct permission")
         run(PC, 'detach', 'codex')
         assert 'pcontext' not in [s['name'] for s in json.loads(run(CODEX, 'mcp', 'list', '--json'))]
         print('OK', run(CODEX, '--version').strip(), 'actual MCP inventory and detach', sorted(expected))

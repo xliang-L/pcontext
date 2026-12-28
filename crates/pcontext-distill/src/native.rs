@@ -1,7 +1,7 @@
 //! Run a user-selected, installed CLI once. No shell interpolation, prompt on stdin,
 //! isolated cwd, bounded response and timeout. No client transcript or raw stderr is logged.
 use crate::{DistillError, LlmDistillConfig, Result};
-use pcontext_core::{resolve_scenes, ModelSource, PContextStore};
+use pcontext_core::{resolve_scenes, ModelSource, PContextStore, VaultAccess, VaultScope};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -39,7 +39,7 @@ impl Progress {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
-    fn start(&self, review: bool) -> Result<()> {
+    pub(crate) fn start(&self, review: bool) -> Result<()> {
         self.stage
             .store(if review { 2 } else { 1 }, Ordering::Relaxed);
         self.check()
@@ -63,6 +63,9 @@ pub struct Mount {
     profile: String,
     projected: Option<chrono::DateTime<chrono::Utc>>,
     pub(crate) scenes: Vec<String>,
+    // Only set for an owner-initiated recap of stored memories. An inherited
+    // working scene does not grant access to its private records.
+    required_private_scenes: Vec<String>,
 }
 
 impl Mount {
@@ -83,7 +86,13 @@ impl Mount {
             profile: binding.profile,
             projected: binding.last_projected_at,
             scenes,
+            required_private_scenes: vec![],
         })
+    }
+
+    pub fn require_private_scenes(&mut self, scenes: Vec<String>) -> Result<()> {
+        self.required_private_scenes = scenes;
+        self.check_current()
     }
 
     pub fn projected_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -104,6 +113,17 @@ impl Mount {
             return Err(err(
                 "工具挂载已变更，请重新确认 / Connection changed. Review and try again.",
             ));
+        }
+        if !self.required_private_scenes.is_empty() {
+            let binding = self.store.get_binding(provider.id())?;
+            let scope = VaultScope::load(&self.store, &binding)?;
+            if self
+                .required_private_scenes
+                .iter()
+                .any(|scene| scope.access(scene) != VaultAccess::AskEachTime)
+            {
+                return Err(err("请为此工具和所选记忆的每个场景开启逐次申请，或改选已授权的工具 / Allow requests for this tool and every selected scene, or choose an authorized tool."));
+            }
         }
         Ok(())
     }

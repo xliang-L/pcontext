@@ -36,6 +36,7 @@ ditto apps/pcontext-desktop/target/release/bundle/macos/PContext.app "$dest/PCon
 cp target/release/pcontext LICENSE README.zh-CN.md README.md "$dest/"
 cp scripts/demo.command "$dest/PContext 体验.command"
 cp scripts/try-tools.command "$dest/PContext 工具提炼体验.command"
+cp scripts/try-memories.command "$dest/PContext 个人记忆体验.command"
 cp -R docs "$dest/"
 codesign --force --sign - "$dest/pcontext"
 codesign --force --sign - "$dest/PContext.app"
@@ -51,7 +52,7 @@ ditto -c -k --sequesterRsrc --keepParent "$dest" "$stage/$name.zip"
     hdiutil verify -quiet "$name.dmg"
     packages+=("$name.dmg")
   fi
-  shasum -a 256 "${packages[@]}" "$name/PContext 体验.command" "$name/PContext 工具提炼体验.command" "$name/pcontext" "$name/PContext.app/Contents/MacOS/pcontext-desktop" > "$name.sha256"
+  shasum -a 256 "${packages[@]}" "$name/PContext 体验.command" "$name/PContext 工具提炼体验.command" "$name/PContext 个人记忆体验.command" "$name/pcontext" "$name/PContext.app/Contents/MacOS/pcontext-desktop" > "$name.sha256"
   shasum -a 256 -c "$name.sha256"
 )
 for product in "$stage/$name"*; do mv "$product" "$out/"; done

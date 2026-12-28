@@ -7,6 +7,7 @@ mod assets_view;
 mod i18n;
 mod icons;
 mod learning_view;
+mod moments_view;
 mod sync_panel;
 mod ux;
 mod vault_view;
@@ -32,6 +33,7 @@ use web_sys::{EventSource, MessageEvent};
 enum Tab {
     Overview,
     Learning,
+    Moments,
     Inbox,
     Assets,
     AgentFiles,
@@ -171,6 +173,9 @@ fn App() -> impl IntoView {
     let (toast, set_toast) = signal(Option::<String>::None);
     let (demo, set_demo) = signal(false);
     let (demo_tools, set_demo_tools) = signal(false);
+    let (demo_memories, set_demo_memories) = signal(false);
+    let memory_tick = RwSignal::new(0u64);
+    let memory_requests = RwSignal::new(0usize);
     let (demo_finished, set_demo_finished) = signal(false);
     let (ending_demo, set_ending_demo) = signal(false);
     let events = StoredValue::new_local(Option::<EventSource>::None);
@@ -330,7 +335,14 @@ fn App() -> impl IntoView {
     };
 
     // Parallel, non-waterfall data fetchers
+    // A delayed overview issued before a lock cannot reopen a private view.
+    let lock_epoch = RwSignal::new(0u64);
+    let hide_private = move || {
+        lock_epoch.update(|n| *n = n.wrapping_add(1));
+        set_vault_unlocked.set(false);
+    };
     let fetch_overview = move || {
+        let epoch = lock_epoch.get_untracked();
         spawn_local(async move {
             if let Ok(resp) = Request::get("/api/overview").send().await {
                 if resp.status() == 401 {
@@ -338,6 +350,11 @@ fn App() -> impl IntoView {
                     return;
                 }
                 if let Ok(v) = resp.json::<Value>().await {
+                    let album = v["demo_memories"].as_bool().unwrap_or(false);
+                    if album && !demo_memories.get_untracked() {
+                        set_active_tab.set(Tab::Moments);
+                    }
+                    set_demo_memories.set(album);
                     set_demo_tools.set(v["demo_tools"].as_bool().unwrap_or(false));
                     set_demo.set(v["demo"].as_bool().unwrap_or(false));
                     if let Some(h) = v["home"].as_str() {
@@ -365,7 +382,9 @@ fn App() -> impl IntoView {
                     );
                     set_vault_initialized.set(v["vault"]["initialized"].as_bool().unwrap_or(false));
                     let unlocked = v["vault"]["unlocked"].as_bool().unwrap_or(false);
-                    set_vault_unlocked.set(unlocked);
+                    if lock_epoch.get_untracked() == epoch {
+                        set_vault_unlocked.set(unlocked);
+                    }
                     if unlocked {
                         set_unlock_alert.set(None);
                     }
@@ -438,6 +457,8 @@ fn App() -> impl IntoView {
                     if let Ok(p) =
                         serde_json::from_value::<Vec<PendingApprovalDto>>(v["pending"].clone())
                     {
+                        memory_requests
+                            .set(v["memory_requests"].as_u64().unwrap_or_default() as usize);
                         set_approvals.set(p);
                     }
                 }
@@ -635,6 +656,10 @@ fn App() -> impl IntoView {
         fetch_scenes();
         match active_tab.get_untracked() {
             Tab::Overview | Tab::Learning => {}
+            Tab::Moments => {
+                memory_tick.update(|x| *x += 1);
+                fetch_settings();
+            }
             Tab::Inbox => {
                 fetch_inbox();
                 fetch_settings();
@@ -658,12 +683,14 @@ fn App() -> impl IntoView {
         if let Ok(es) = EventSource::new("/api/events") {
             let on_open = Closure::<dyn FnMut()>::new(move || {
                 set_sse_connected.set(true);
+                fetch_overview();
             });
             es.set_onopen(Some(on_open.as_ref().unchecked_ref()));
             on_open.forget();
 
             let on_err = Closure::<dyn FnMut()>::new(move || {
                 set_sse_connected.set(false);
+                hide_private();
             });
             es.set_onerror(Some(on_err.as_ref().unchecked_ref()));
             on_err.forget();
@@ -672,6 +699,11 @@ fn App() -> impl IntoView {
                 set_sse_connected.set(true);
                 if let Some(txt) = ev.data().as_string() {
                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                        if v["type"].as_str() == Some("vault-state-changed")
+                            && v["unlocked"] == false
+                        {
+                            hide_private();
+                        }
                         if v["type"].as_str() == Some("vault-unlock-required") {
                             let h = v["harness"].as_str().unwrap_or("agent").to_string();
                             let it = v["item_id"].as_str().unwrap_or("").to_string();
@@ -734,6 +766,11 @@ fn App() -> impl IntoView {
         }
         match tab {
             Tab::Overview | Tab::Learning => fetch_overview(),
+            Tab::Moments => {
+                fetch_overview();
+                fetch_settings();
+                fetch_scenes();
+            }
             Tab::Inbox => {
                 fetch_inbox();
                 fetch_settings();
@@ -1097,6 +1134,13 @@ fn App() -> impl IntoView {
                         </button>
 
                         <div class="nav-section">{move || t("资产", "Assets")}</div>
+                        <Show when=move||!demo.get() || demo_memories.get()>
+                            <button class=move||if active_tab.get()==Tab::Moments{"nav-btn active"}else{"nav-btn"}
+                                on:click=move |_|set_active_tab.set(Tab::Moments)>
+                                <span class="nav-btn-left">{icon_album()}<span>{move||t("个人记忆","Personal memories")}</span></span>
+                                <Show when=move||{memory_requests.get()>0}><span class="pill warn">{move||memory_requests.get()}</span></Show>
+                            </button>
+                        </Show>
 
                         <button
                             class=move || if active_tab.get() == Tab::Assets { "nav-btn active" } else { "nav-btn" }
@@ -1177,8 +1221,11 @@ fn App() -> impl IntoView {
                             <Show when=move||demo.get()>
                                 <div class="demo-note">
                                     <div>
-                                        <strong>{move||if demo_tools.get(){t("工具提炼体验 · 临时资料库","Tool trial · Temporary profile")}else{t("体验模式 · 临时示例","Demo · Temporary profile")}}</strong>
+                                        <strong>{move||if demo_memories.get(){t("个人记忆体验 · 虚构示例","Personal memories · Fictional examples")}else if demo_tools.get(){t("工具提炼体验 · 临时资料库","Tool trial · Temporary profile")}else{t("体验模式 · 临时示例","Demo · Temporary profile")}}</strong>
                                         <div>{move||if ending_demo.get(){t("退出后将删除这次体验中的修改。","Your changes to this demo will be deleted.")}
+                                            else if demo_memories.get(){
+                                                t("示例照片由 AI 生成。退出后清空临时资料，只有确认发送文字才会调用真实模型。","AI-generated samples. Demo data is removed on exit. Only sending text calls a real model.")
+                                            }
                                             else if demo_tools.get(){
                                                 if counts.get().out_of_sync>0 {t("已批准。同步后可以查看三个临时指令文件。","Approved. Sync and compare three temporary instruction files.")}
                                                 else if counts.get().pending_inbox>0 {t("先核对原话。勾选跨项目共享并批准，就能在临时工具里查看效果。","Check the quote. Share across projects and approve to try it with these temporary tools.")}
@@ -1192,7 +1239,7 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="row-start">
                                         <Show when=move||ending_demo.get() fallback=move||view!{
-                                            <Show when=move||active_tab.get()!=demo_step() && (!demo_tools.get() || counts.get().out_of_sync>0 || demo_step()!=Tab::Overview)>
+                                            <Show when=move||!demo_memories.get() && active_tab.get()!=demo_step() && (!demo_tools.get() || counts.get().out_of_sync>0 || demo_step()!=Tab::Overview)>
                                                 <button class="btn sm" on:click=move |_|set_active_tab.set(demo_step())>
                                                     {move||match demo_step(){Tab::Inbox=>t("去审核","Review"),Tab::Overview=>t("去同步","Go to sync"),_=>t("看文件","View files")}}
                                                 </button>
@@ -1212,13 +1259,27 @@ fn App() -> impl IntoView {
                                         </Show>
                                     </div>
                                 </div>
-                                <Show when=move||matches!(active_tab.get(),Tab::Settings|Tab::Vault)>
+                                <Show when=move||demo_memories.get() && active_tab.get()==Tab::Vault>
+                                    <div class="page-header">
+                                        <div><h2 class="page-title">{move||t("个人保险库","Personal vault")}</h2>
+                                        <div class="page-desc">{move||t("切换工具，对比同一份虚构资料在不同权限下的目录。管理真实资料请打开正式资料库。","Switch tools to compare permissions on the same fictional collection. Manage your own items in a regular profile.")}</div></div>
+                                        <button class="btn secondary sm" on:click=move |_|set_active_tab.set(Tab::Moments)>{move||t("回到个人记忆","Back to memories")}</button>
+                                    </div>
+                                    <vault_view::VaultDirectory lang=lang budgets=binding_budgets/>
+                                </Show>
+                                <Show when=move||active_tab.get()==Tab::Settings || (active_tab.get()==Tab::Vault && !demo_memories.get())>
                                     <div class="card">
                                         <h3>{move||t("仅在正式资料库中开放","Available in your regular profile")}</h3>
-                                        <p class="muted">{move||if demo_tools.get(){t("此体验仅开放短文提炼。会话、默认提炼设置和保险库保留在正式资料库。","This trial only processes your passage. Sessions, settings and vault remain in your own profile.")}else{t("体验模式使用预置的示例和待审建议。请在正式资料库试用模型提炼、保险库和换机。","The demo uses prepared examples. Try model distillation, the vault and migration in your own profile.")}}</p>
-                                        <button class="btn sm" on:click=move |_|set_active_tab.set(Tab::Inbox)>{move||t("试用收件箱","Try the inbox")}</button>
+                                        <p class="muted">{move||if demo_memories.get(){t("个人记忆体验可用已安装的客户端整理示例文字。模型 API 和换机请在正式资料库中设置。","Use installed clients for this trial. Configure API access and transfer in your regular profile.")}else if demo_tools.get(){t("此体验仅开放短文提炼。会话、默认提炼设置和保险库保留在正式资料库。","This trial only processes your passage. Sessions, settings and vault remain in your own profile.")}else{t("体验模式使用预置的示例和待审建议。请在正式资料库试用模型提炼、保险库和换机。","The demo uses prepared examples. Try model distillation, the vault and migration in your own profile.")}}</p>
+                                        <button class="btn sm" on:click=move |_|set_active_tab.set(if demo_memories.get(){Tab::Moments}else{Tab::Inbox})>{move||if demo_memories.get(){t("回到个人记忆","Back to memories")}else{t("试用收件箱","Try the inbox")}}</button>
                                     </div>
                                 </Show>
+                            </Show>
+                            <Show when=move||{memory_requests.get()>0 && active_tab.get()!=Tab::Moments && vault_unlocked.get()}>
+                                <div class="approval-banner row">
+                                    <strong>{move||t("有工具申请查看个人记忆。你可以逐条选择允许发送的内容。","A tool requested personal memories. Choose what to share.")}</strong>
+                                    <button class="btn sm" on:click=move |_|set_active_tab.set(Tab::Moments)>{move||t("查看记忆申请","Review memory request")}</button>
+                                </div>
                             </Show>
                             // Vault Unlock Required Alert
                             <Show when=move || unlock_alert.get().is_some()>
@@ -1231,7 +1292,7 @@ fn App() -> impl IntoView {
                                         <div class="row-start">
                                             <button class="btn sm" on:click=move |_| {
                                                 set_vault_subtab.set(VaultSubTab::Items);
-                                                set_active_tab.set(Tab::Vault);
+                                                set_active_tab.set(if unlock_alert.get_untracked().is_some_and(|(_,id,_)|id=="personal-memory"){Tab::Moments}else{Tab::Vault});
                                             }>{move || t("前往解锁", "Unlock Vault")}</button>
                                             <button class="btn ghost sm" on:click=move |_| set_unlock_alert.set(None)>"×"</button>
                                         </div>
@@ -1309,8 +1370,8 @@ fn App() -> impl IntoView {
                                         <h2 class="page-title">{move || t("工具与挂载", "Workspace")}</h2>
                                         <div class="page-desc">
                                             {move || t(
-                                                "选择每个 AI 工具可以使用的规则、记忆和技能。",
-                                                "Choose the rules, memories and skills each tool can use."
+                                                "选择每个 AI 工具可以使用的规则、偏好和技能。",
+                                                "Choose the rules, preferences and skills each tool can use."
                                             )}
                                         </div>
                                     </div>
@@ -1391,7 +1452,7 @@ fn App() -> impl IntoView {
                                         set_assets_subtab.set(AssetsSubTab::Context);
                                         set_active_tab.set(Tab::Assets);
                                     }>
-                                        <div class="metric-label">{move || t("规则与记忆", "Rules & Memories")}</div>
+                                        <div class="metric-label">{move || t("规则与偏好", "Rules & Preferences")}</div>
                                         <div class="metric-val">{move || counts.get().methodologies + counts.get().memories}</div>
                                     </button>
                                     <button class="metric-cell" on:click=move |_| {
@@ -1525,7 +1586,7 @@ fn App() -> impl IntoView {
                                                         {res.vault_scope.into_iter().map(|(id,policy)|view!{<span class="pill">{id}" · "{vault_policy_badge(&policy,lang.get())}</span>}).collect_view()}
                                                     </div>
                                                     {res.draft.then(||view!{<p class="subtle">{move||t("按尚未应用的场景模拟，实际挂载未更改。","Simulated with the draft. No binding changed.")}</p>})}
-                                                    {res.matched_items.is_empty().then(||view!{<p class="muted">{move||t("当前场景没有命中规则或记忆。试试更短的关键词。","No matching entries here. Try a shorter search term.")}</p>})}
+                                                    {res.matched_items.is_empty().then(||view!{<p class="muted">{move||t("当前场景没有命中规则或偏好。试试更短的关键词。","No matching entries here. Try a shorter search term.")}</p>})}
                                                     {res.matched_items.into_iter().map(|hit| view! {
                                                         <div class="list-row" style="padding:8px 0;">
                                                             <div>
@@ -2033,7 +2094,7 @@ fn App() -> impl IntoView {
                                                                         view! { <span class="pill warn">{move || t("敏感凭证提示", "Vault Hint")}</span> }.into_any()
                                                                     } else {
                                                                         let k = c.kind.clone();
-                                                                        view! { <span class="pill accent">{move|| if k=="methodology"{t("行为准则","Rule")}else{t("记忆","Memory")}}</span> }.into_any()
+                                                                        view! { <span class="pill accent">{move|| if k=="methodology"{t("行为准则","Rule")}else{t("偏好","Preference")}}</span> }.into_any()
                                                                     }}
                                                                     <span class="pill">{crate::ux::priority(&c.priority,lang.get())}</span>
                                                                     {(!is_pending).then(|| view! { <span class="pill ok">{c.status.clone()}</span> })}
@@ -2237,7 +2298,7 @@ fn App() -> impl IntoView {
                                                                             }
                                                                         >
                                                                             <option value="methodology" selected=move||selected_kind.get()=="methodology">{move || t("行为准则 (L2)", "Methodology (L2)")}</option>
-                                                                            <option value="memory" selected=move||selected_kind.get()=="memory">{move || t("长期记忆 (L1)", "Memory (L1)")}</option>
+                                                                            <option value="memory" selected=move||selected_kind.get()=="memory">{move || t("长期偏好 (L1)", "Preference (L1)")}</option>
                                                                         </select>
                                                                         <select
                                                                             prop:value=move || selected_priority.get()
@@ -2311,6 +2372,13 @@ fn App() -> impl IntoView {
                             </Show>
 
                             // =================================================
+                            <Show when=move||active_tab.get()==Tab::Moments && (!demo.get() || demo_memories.get())>
+                                <moments_view::Memories lang=lang demo=demo_memories initialized=vault_initialized unlocked=vault_unlocked
+                                    unlock_mode=unlock_mode set_toast=set_toast scenes=scenes bindings=bindings budgets=binding_budgets
+                                    saved=saved_distill installed=native_status sources=harvest_sources tick=memory_tick
+                                    refresh=Callback::new(move |_|refresh_active())
+                                    settings=Callback::new(move |_|set_active_tab.set(Tab::Settings))/>
+                            </Show>
                             <Show when=move||active_tab.get()==Tab::Learning>
                                 <learning_view::LearningView lang=lang demo=demo
                                     changed=Callback::new(move |_|fetch_overview())

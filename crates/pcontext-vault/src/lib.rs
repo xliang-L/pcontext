@@ -13,6 +13,7 @@ pub use model::{
     AuditEvent, AuditOutcome, EphemeralLease, VaultItemKind, VaultItemMeta, VaultItemSecret,
 };
 pub use scrubber::{scrub_secrets, RedactionRecord, ScrubResult};
+pub use store::moments;
 pub use store::{zeroize_and_remove_file, RecordWrite, UnlockMode, VaultHeader, VaultStore};
 
 #[cfg(test)]

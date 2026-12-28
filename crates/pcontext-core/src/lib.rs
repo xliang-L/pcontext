@@ -1,3 +1,5 @@
+mod catalog;
+pub use catalog::{AssetCount, AssetDirectory};
 pub mod compiler;
 pub mod endpoint;
 pub mod error;

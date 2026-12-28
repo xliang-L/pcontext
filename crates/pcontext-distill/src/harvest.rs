@@ -64,7 +64,7 @@ pub fn harvest_adapter_sessions(
     Ok(sessions)
 }
 
-pub(crate) fn harvest_with_warnings(
+pub fn harvest_with_warnings(
     spec: &AdapterSpec,
     home_dir: &Path,
     cursors: &CursorStore,

@@ -24,3 +24,5 @@ zeroize.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
 zstd.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+kamadak-exif = "0.6"

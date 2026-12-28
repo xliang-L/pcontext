@@ -174,8 +174,8 @@ pub fn AssetsView(
                     <h2 class="page-title">{move || t("知识与技能", "Context & Skills")}</h2>
                     <div class="page-desc">
                         {move || t(
-                            "统一维护你的长期记忆、行为准则、Skills 技能包与隔离场景，改完可一键同步至所有 AI 工具。",
-                            "Maintain your memories, methodologies, portable skills, and isolation scenes from a single source of truth."
+                            "管理长期偏好、工作准则和技能，按场景同步到工具。经历和照片请放在「个人记忆」。",
+                            "Manage preferences, rules and skills by scene. Keep experiences and photos in Personal memories."
                         )}
                     </div>
                 </div>
@@ -184,7 +184,7 @@ pub fn AssetsView(
                         AssetsSubTab::Context => view! {
                             <button class="btn sm" on:click=move |_| open_new_item_modal()>
                                 {icon_plus()}
-                                <span>{move || t("新建规则 / 记忆", "New Rule / Memory")}</span>
+                                <span>{move || t("新建规则 / 偏好", "New Rule / Preference")}</span>
                             </button>
                         }.into_any(),
                         AssetsSubTab::Skills => view! {
@@ -209,7 +209,7 @@ pub fn AssetsView(
                     class=move || if subtab.get() == AssetsSubTab::Context { "seg-btn active" } else { "seg-btn" }
                     on:click=move |_| set_subtab.set(AssetsSubTab::Context)
                 >
-                    <span>{move || t("记忆与准则", "Memories & Rules")}</span>
+                    <span>{move || t("偏好与准则", "Preferences & Rules")}</span>
                     <span class="pill">{move || items.get().len()}</span>
                 </button>
                 <button
@@ -238,7 +238,7 @@ pub fn AssetsView(
                         <input
                             type="text"
                             id="context-query" data-enter="context-submit"
-                            placeholder=move || t("搜索规则或记忆，按回车检索", "Full-text search memories & rules...")
+                            placeholder=move || t("搜索规则或偏好，按回车检索", "Search preferences and rules")
                             prop:value=move || search_query.get()
                             on:input=move |ev| {set_search_query.set(event_target_value(&ev));set_search_hits.set(None);}
                         />
@@ -333,7 +333,7 @@ pub fn AssetsView(
                     <Show when=move || items.get().is_empty()>
                         <div class="empty-state">
                             <div class="empty-icon">{icon_layers()}</div>
-                            <div class="empty-title">{move || t("还没有长期记忆或行为准则", "No Memories or Rules Yet")}</div>
+                            <div class="empty-title">{move || t("还没有长期偏好或行为准则", "No preferences or rules yet")}</div>
                             <div class="empty-sub">
                                 {move || t(
                                     "点击右上角新建一条跨工具复用的准则，或前往「指令文件」反向吸收已有的 CLAUDE.md / AGENTS.md。",
@@ -376,7 +376,7 @@ pub fn AssetsView(
                                             <span class=if i.kind == "methodology" { "pill accent" } else { "pill" }>
                                                 {
                                                     let is_meth = i.kind == "methodology";
-                                                    move || if is_meth { t("准则 L2", "Rule L2") } else { t("记忆 L1", "Memory L1") }
+                                                    move || if is_meth { t("准则 L2", "Rule L2") } else { t("偏好 L1", "Preference L1") }
                                                 }
                                             </span>
                                             <span class=if i.priority == "critical" { "pill danger" } else if i.priority == "high" { "pill warn" } else { "pill" }>
@@ -801,9 +801,9 @@ pub fn AssetsView(
                         <div class="modal-header">
                             <h3>
                                 {move || if editing_item.get().is_some() {
-                                    t("编辑规则 / 记忆", "Edit Rule / Memory")
+                                    t("编辑规则 / 偏好", "Edit Rule / Preference")
                                 } else {
-                                    t("新建规则 / 记忆", "New Rule / Memory")
+                                    t("新建规则 / 偏好", "New Rule / Preference")
                                 }}
                             </h3>
                             <button class="btn ghost sm" on:click=move |_| set_show_item_modal.set(false)>"×"</button>
@@ -817,7 +817,7 @@ pub fn AssetsView(
                                     on:change=move |ev| set_item_kind.set(event_target_value(&ev))
                                 >
                                     <option value="methodology" selected=move||item_kind.get()=="methodology">{move || t("行为准则 (L2)", "Methodology (L2)")}</option>
-                                    <option value="memory" selected=move||item_kind.get()=="memory">{move || t("长期记忆 (L1)", "Memory (L1)")}</option>
+                                    <option value="memory" selected=move||item_kind.get()=="memory">{move || t("长期偏好 (L1)", "Preference (L1)")}</option>
                                 </select>
                             </div>
                             <div class="field-group">
