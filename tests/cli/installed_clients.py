@@ -16,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
+
+from moments import Trial
 
 binary = pl.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/pcontext").resolve(
     strict=True
@@ -24,6 +27,12 @@ quote = "游戏发布前必须在真机上实测，不能只看浏览器。"
 marker = "PC_SYNTHETIC_MOBILE_8945"
 body = "游戏发布需要验证 " + marker
 query = "这次游戏发布要检查哪些准备工作？"
+discovery = "PC_CONTEXT_DIRECTORY_PROBE_4239"
+private = "PC_NEVER_IN_PROMPT_92323"
+revoked = "PC_CONTEXT_REVOKED_PROBE_7852"
+found_directories = {}
+revoked_paths = set()
+disclosures = set()
 
 
 class Handler(http.BaseHTTPRequestHandler):
@@ -101,6 +110,24 @@ class Handler(http.BaseHTTPRequestHandler):
             response = {"candidates": [entry]}
         else:
             response = {"reply": "OK"}
+        if discovery in wire or revoked in wire:
+            # Record only presence and placement of synthetic markers.
+            # Fail in the parent test even if the client retries a request.
+            if private in wire:
+                disclosures.add(path)
+            markers = ("personal memories: 1", "accounts: 1", "pcontext_moments_request")
+            if revoked in wire:
+                revoked_paths.add(path)
+                if any(key in wire for key in markers[:2]):
+                    disclosures.add(path)
+            else:
+                keys = [
+                    key
+                    for key, value in d.items()
+                    if all(marker in json.dumps(value) for marker in markers)
+                ]
+                if keys:
+                    found_directories[path] = sorted(keys)
         if query in wire:
             results.append((path, marker in wire))
         txt = json.dumps(response, ensure_ascii=False)
@@ -368,7 +395,7 @@ with (
         signal.alarm(0)
         appserver.terminate()
         appserver.wait(timeout=7)
-    for argv in [
+    clients = [
         [
             "claude",
             "-p",
@@ -391,11 +418,49 @@ with (
             "--ephemeral",
             "-",
         ],
-    ]:
+    ]
+    for argv in clients:
         r = call(argv, query)
         assert r.returncode == 0, argv[0]
     assert ("/v1/messages", True) in results
     assert ("/v1/responses", False) in results
     assert pc("learning", "list")["lessons"][0]["stats"]["shown"] == 1
     print("Claude received its context. Codex skipped untrusted events.")
+    # The same isolated clients now have a life-admin mount. Exercise the
+    # actual host instructions at a loopback model, with no tool read.
+    with Trial(root, root / "hub") as session:
+        session.api("vault/init", {"passphrase": str(uuid.uuid4())})
+        session.api(
+            "moments/write",
+            dict(
+                scene="life-admin",
+                policy="ask-each-time",
+                body=dict(title=private, story=private, place=private),
+            ),
+        )
+        session.api(
+            "vault/items",
+            dict(
+                id="fixture-account",
+                kind="account",
+                label=private,
+                fields={"user": private},
+                scenes=["life-admin"],
+                policy="ask-each-time",
+            ),
+        )
+        for policy, prompt in [("ask-each-time", discovery), ("deny", revoked)]:
+            for client in ("codex", "claude-code"):
+                pc(
+                    "attach", client, "--instructions", "true",
+                    "--scenes", "life-admin", "--vault", policy,
+                    "--recall", "false", "--learn-workflows", "false",
+                )
+            for argv in clients:
+                result = call(argv, prompt)
+                assert result.returncode == 0, argv[0]
+        print("Asset directory appears in host requests", found_directories, flush=True)
+        assert set(found_directories) == revoked_paths == {"/v1/responses", "/v1/messages"}
+        assert not disclosures and not session.api("moments")["requests"]
+        print("PASSED private text absent, permission revocation clears both directories")
     app.shutdown()
