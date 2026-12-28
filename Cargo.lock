@@ -1148,11 +1148,12 @@ dependencies = [
 
 [[package]]
 name = "pcontext-adapters"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "dirs",
  "pcontext-core",
+ "pcontext-vault",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1160,11 +1161,12 @@ dependencies = [
  "thiserror 2.0.27",
  "toml",
  "toml_edit",
+ "walkdir",
 ]
 
 [[package]]
 name = "pcontext-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1181,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -1196,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1222,7 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-distill"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "glob",
@@ -1240,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "pcontext-core",
@@ -1253,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-vault"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "base64 0.22.1",

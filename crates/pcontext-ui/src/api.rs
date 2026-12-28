@@ -152,5 +152,85 @@ pub struct DistillSettingsDto {
     pub auto_sync_interval_minutes: u64,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TokenBudgetDto {
+    pub used: usize,
+    pub max: usize,
+    pub included_items: usize,
+    pub omitted_items: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscoveredAgentFileDto {
+    pub path: String,
+    pub display_path: String,
+    pub harness: String,
+    pub scope: String,
+    pub project_name: Option<String>,
+    pub kind: String,
+    pub exists: bool,
+    pub line_count: usize,
+    pub estimated_tokens: usize,
+    pub has_managed_block: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BackupSnapshotDto {
+    pub filename: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InspectedAgentFileDto {
+    pub path: String,
+    pub display_path: String,
+    pub exists: bool,
+    pub user_content: String,
+    pub managed_block: Option<String>,
+    pub managed_scenes: Vec<String>,
+    pub estimated_tokens: usize,
+    pub duplicate_lines: Vec<String>,
+    pub backups: Vec<BackupSnapshotDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiffLineDto {
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiffPreviewDto {
+    pub added: usize,
+    pub removed: usize,
+    pub changed: bool,
+    pub lines: Vec<DiffLineDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscoveredExternalSkillDto {
+    pub name: String,
+    pub description: String,
+    pub source_harness: String,
+    pub source_dir: String,
+    pub display_path: String,
+    pub already_in_pcontext: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteSkillDto {
+    pub name: String,
+    pub highlighted: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RouteCheckResultDto {
+    pub resolved_scenes: Vec<String>,
+    pub vault_policy: String,
+    pub token_budget: TokenBudgetDto,
+    pub matched_items: Vec<SearchHitDto>,
+    pub mounted_skills: Vec<RouteSkillDto>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct EmptyJson {}

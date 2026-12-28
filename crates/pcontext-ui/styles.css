@@ -407,3 +407,98 @@ input:focus, textarea:focus, select:focus { outline: none; border-color: var(--a
 table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
 th { color: var(--muted); font-weight: 600; }
+
+.budget-wrap {
+  margin-top: 2px;
+}
+
+.budget-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.budget-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #4f8cff, #68b5ff);
+  transition: width 0.25s ease;
+}
+
+.budget-fill.warn { background: linear-gradient(90deg, #f5a623, #ffcc66); }
+.budget-fill.danger { background: linear-gradient(90deg, #f05a57, #ff8280); }
+
+.workbench-grid {
+  display: grid;
+  grid-template-columns: 315px 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.file-list {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px;
+  max-height: 76vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.file-row {
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 9px 11px;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text);
+  width: 100%;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.file-row:hover { border-color: var(--border-strong); }
+.file-row.selected {
+  background: var(--accent-soft);
+  border-color: rgba(82, 139, 255, 0.55);
+}
+
+.editor-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.code-editor {
+  width: 100%;
+  min-height: 260px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.diff-viewer {
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  max-height: 300px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+
+.diff-line {
+  padding: 2px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.diff-line.add { background: rgba(46, 204, 113, 0.15); color: #8af5b5; }
+.diff-line.del { background: rgba(240, 90, 87, 0.16); color: #ff9c9a; }
+.diff-line.ctx { color: var(--muted); }
+

@@ -1,11 +1,22 @@
 pub mod builtins;
+pub mod discovery;
 pub mod error;
 pub mod registry;
+pub mod skills_radar;
 pub mod surgical;
 pub mod types;
 
+pub use discovery::{
+    absorb_agent_file, compute_unified_diff, deduplicate_user_vs_managed, inspect_agent_file,
+    list_file_backups, restore_file_backup, save_agent_file_safely, scan_agent_files,
+    starter_agent_template, validate_agent_file_path, AbsorbReport, AgentFileScope, BackupSnapshot,
+    DiffLine, DiffPreview, DiscoveredAgentFile, InspectedAgentFile,
+};
 pub use error::{AdapterError, Result};
 pub use registry::AdapterRegistry;
+pub use skills_radar::{
+    adopt_external_skills, scan_external_skills, AdoptSkillsReport, DiscoveredExternalSkill,
+};
 pub use types::{
     AdapterSource, AdapterSpec, AttachPlan, AttachReport, ConfigFormat, DetachReport,
     HarnessDetection, InstructionMode, PlannedAction,
@@ -14,6 +25,7 @@ pub use types::{
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use pcontext_core::{
         compile_for_binding, new_context_item, ContextKind, HarnessBinding, PContextStore,
@@ -211,5 +223,115 @@ key_path = "mcpServers.pcontext"
         assert_eq!(report.skills_linked, vec!["cargo-audit"]);
         assert!(home.join(".future-agent/AGENTS.md").is_file());
         assert!(home.join(".future-agent/mcp.json").is_file());
+    }
+
+    #[test]
+    fn agent_files_radar_diff_dedup_backup_restore_absorb_and_path_guard() {
+        let (_pctx_dir, fake_home, store) = setup_store_and_home();
+        let home = fake_home.path();
+
+        // Seed global CLAUDE.md + project AGENTS.md + an existing external skill in ~/.gemini/config/skills
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join("work/alpha")).unwrap();
+        fs::create_dir_all(home.join(".gemini/config/skills/my-deploy")).unwrap();
+        fs::write(
+            home.join(".gemini/config/skills/my-deploy/SKILL.md"),
+            "---\nname: my-deploy\ndescription: Deploy Rust service cleanly\n---\n\n# Deploy\nRun tests first.\n",
+        )
+        .unwrap();
+
+        let claude_md = home.join(".claude/CLAUDE.md");
+        fs::write(
+            &claude_md,
+            "# Global Rules\n\n## Rust Testing\n- Always run cargo clippy before pushing.\n- Never leak key sk-ant-api03-secret1234567890abcdef.\n",
+        )
+        .unwrap();
+
+        let proj_agents = home.join("work/alpha/AGENTS.md");
+        fs::write(
+            &proj_agents,
+            "## Alpha Conventions\n- Keep diffs surgical.\n",
+        )
+        .unwrap();
+
+        let ws_roots = vec![home.join("work").display().to_string()];
+        let registry =
+            AdapterRegistry::load(&store, home.to_path_buf(), "pcontext".into()).unwrap();
+
+        // 1. Scan finds both global CLAUDE.md and project work/alpha/AGENTS.md
+        let found = scan_agent_files(&registry, home, &ws_roots);
+        assert!(found.iter().any(|f| f.path == claude_md && f.exists));
+        assert!(found
+            .iter()
+            .any(|f| f.path == proj_agents && f.scope == AgentFileScope::Project));
+
+        // 2. Path safety guard rejects arbitrary sensitive files & traversal
+        assert!(
+            validate_agent_file_path(Path::new("/etc/passwd"), &registry, home, &ws_roots).is_err()
+        );
+        assert!(
+            validate_agent_file_path(&home.join(".ssh/id_rsa"), &registry, home, &ws_roots)
+                .is_err()
+        );
+        assert!(validate_agent_file_path(
+            &home.join("work/../.ssh/AGENTS.md"),
+            &registry,
+            home,
+            &ws_roots
+        )
+        .is_err());
+        assert!(validate_agent_file_path(&claude_md, &registry, home, &ws_roots).is_ok());
+        assert!(validate_agent_file_path(&proj_agents, &registry, home, &ws_roots).is_ok());
+
+        // 3. Attach claude-code so managed block exists, then edit user section safely + verify backup & restore
+        let b = HarnessBinding::new("claude-code", vec!["coding".into()], VaultAccess::Deny);
+        let c = compile_for_binding(&store, &b).unwrap();
+        registry.attach(&store, &b, &c).unwrap();
+
+        let inspected = inspect_agent_file(&claude_md, home, &store.backups_dir()).unwrap();
+        assert!(inspected.managed_block.is_some());
+        assert!(inspected.user_content.contains("Rust Testing"));
+
+        let diff =
+            compute_unified_diff(&inspected.user_content, "## New Rule\n- Use Rust 1.101.\n");
+        assert!(diff.changed && diff.added > 0 && diff.removed > 0);
+
+        let (bak, saved_raw) = save_agent_file_safely(
+            &claude_md,
+            "## New Rule\n- Use Rust 1.101.\n",
+            true,
+            &store.backups_dir(),
+        )
+        .unwrap();
+        assert!(bak.is_some());
+        assert!(saved_raw.contains("<!-- pcontext:start")); // managed block preserved!
+        assert!(saved_raw.contains("Use Rust 1.101"));
+
+        let backups = list_file_backups(&claude_md, &store.backups_dir());
+        assert!(!backups.is_empty());
+        restore_file_backup(&claude_md, &backups[0].filename, &store.backups_dir()).unwrap();
+        assert!(fs::read_to_string(&claude_md)
+            .unwrap()
+            .contains("Rust Testing"));
+
+        // 4. Reverse absorb extracts rules & scrubs secret before queueing in Inbox
+        let absorbed = absorb_agent_file(&store, &claude_md, &["coding".into()], false).unwrap();
+        assert_eq!(absorbed.candidates_created, 1);
+        assert_eq!(absorbed.secrets_scrubbed, 1);
+        assert!(!absorbed.candidates[0].body.contains("sk-ant-api03-secret"));
+
+        // 5. External skills radar discovers & safely adopts `~/.gemini/config/skills/my-deploy`
+        let ext = scan_external_skills(&store, &registry, home);
+        let target = ext.iter().find(|s| s.name == "my-deploy").unwrap();
+        assert!(!target.already_in_pcontext);
+        let adopt_rep = adopt_external_skills(
+            &store,
+            &registry,
+            home,
+            &[(target.source_dir.clone(), vec!["coding".into()])],
+        )
+        .unwrap();
+        assert_eq!(adopt_rep.adopted, vec!["my-deploy"]);
+        assert!(store.skills_dir().join("my-deploy/SKILL.md").is_file());
     }
 }

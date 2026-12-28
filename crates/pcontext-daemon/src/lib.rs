@@ -1,10 +1,14 @@
+pub mod agent_files_api;
 pub mod routes;
 pub mod state;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use pcontext_adapters::AdapterRegistry;
 use pcontext_core::PContextStore;
+use pcontext_distill::{run_sync, SyncOptions};
 use tokio::net::TcpListener;
 
 pub use routes::build_router;
@@ -19,6 +23,50 @@ pub enum DaemonError {
     Core(#[from] pcontext_core::CoreError),
 }
 
+/// Spawn a lightweight background loop that checks `HubConfig.distill.auto_sync_interval_minutes`
+/// and runs incremental cross-harness harvesting + secret scrubbing automatically when enabled.
+pub fn spawn_auto_sync_loop(state: AppState) {
+    tokio::spawn(async move {
+        let mut elapsed_minutes: u64 = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let interval = state
+                .store
+                .load_config()
+                .map(|c| c.distill.auto_sync_interval_minutes)
+                .unwrap_or(0);
+            if interval == 0 {
+                elapsed_minutes = 0;
+                continue;
+            }
+            elapsed_minutes += 1;
+            if elapsed_minutes < interval {
+                continue;
+            }
+            elapsed_minutes = 0;
+
+            let store = state.store.clone();
+            let home = state.home_dir.clone();
+            let bin = state.pcontext_bin.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
+                run_sync(&store, &registry, &home, &SyncOptions::default())
+            })
+            .await;
+
+            if let Ok(Ok(report)) = res {
+                if report.candidates_queued > 0 {
+                    if let Ok(pending) = state.store.list_inbox(true) {
+                        state.emit(DaemonEvent::InboxUpdated {
+                            pending_count: pending.len(),
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub async fn serve(
     store: PContextStore,
     home_dir: PathBuf,
@@ -27,6 +75,7 @@ pub async fn serve(
 ) -> Result<(), DaemonError> {
     store.ensure_initialized()?;
     let state = AppState::new(store, home_dir, pcontext_bin);
+    spawn_auto_sync_loop(state.clone());
     let router = build_router(state);
     let listener = TcpListener::bind(addr).await?;
     axum::serve(listener, router).await?;
@@ -291,5 +340,150 @@ mod tests {
         assert!(preview.status().is_success());
         let pv: Value = preview.json().await.unwrap();
         assert_eq!(pv["compiled"]["resolved_scenes"], json!(["core", "coding"]));
+    }
+
+    #[tokio::test]
+    async fn agent_files_workbench_skills_radar_and_route_check_api() {
+        let pctx_dir = TempDir::new().unwrap();
+        let fake_home = TempDir::new().unwrap();
+        let home = fake_home.path();
+        let store = PContextStore::new(pctx_dir.path().to_path_buf());
+        store.init().unwrap();
+
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        let claude_md = home.join(".claude/CLAUDE.md");
+        fs::write(
+            &claude_md,
+            "# Existing\n\n## Code Style\n- Keep diffs small and verified.\n",
+        )
+        .unwrap();
+        fs::create_dir_all(home.join(".codex/skills/rust-check")).unwrap();
+        fs::write(
+            home.join(".codex/skills/rust-check/SKILL.md"),
+            "---\nname: rust-check\ndescription: Run clippy and tests\n---\n\n# Rust Check\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(store.clone(), home.to_path_buf(), "pcontext".into());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Agent files radar blocks arbitrary /etc/passwd
+        let bad_inspect = client
+            .post(format!("{base}/api/agent-files/inspect"))
+            .json(&json!({ "path": "/etc/passwd" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_inspect.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // 2. Inspect, diff, save with auto-backup, and absorb global CLAUDE.md
+        let insp: Value = client
+            .post(format!("{base}/api/agent-files/inspect"))
+            .json(&json!({ "path": claude_md }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(insp["file"]["user_content"]
+            .as_str()
+            .unwrap()
+            .contains("Code Style"));
+
+        let diff: Value = client
+            .post(format!("{base}/api/agent-files/diff"))
+            .json(&json!({
+                "path": claude_md,
+                "user_content": "# Existing\n\n## Code Style\n- Keep diffs minimal and fast.\n",
+                "preserve_managed": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(diff["diff"]["changed"], true);
+
+        let saved: Value = client
+            .post(format!("{base}/api/agent-files/save"))
+            .json(&json!({
+                "path": claude_md,
+                "user_content": "# Existing\n\n## Code Style\n- Keep diffs minimal and fast.\n",
+                "preserve_managed": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved["saved"], true);
+        assert!(!saved["file"]["backups"].as_array().unwrap().is_empty());
+
+        let abs: Value = client
+            .post(format!("{base}/api/agent-files/absorb"))
+            .json(&json!({ "path": claude_md, "scenes": ["coding"], "auto_approve": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(abs["report"]["candidates_created"], 1);
+
+        // 3. External skills radar discovers & adopts ~/.codex/skills/rust-check
+        let disc: Value = client
+            .get(format!("{base}/api/skills/discover"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let src_dir = disc["skills"][0]["source_dir"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let adopted: Value = client
+            .post(format!("{base}/api/skills/adopt"))
+            .json(&json!({
+                "selections": [{ "source_dir": src_dir, "scenes": ["coding"] }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(adopted["report"]["adopted"], json!(["rust-check"]));
+
+        // 4. Attach codex & run Route Check diagnostic
+        let _ = client
+            .post(format!("{base}/api/harnesses/codex/attach"))
+            .json(&json!({ "scenes": ["coding"], "vault": "deny" }))
+            .send()
+            .await
+            .unwrap();
+        let route: Value = client
+            .post(format!("{base}/api/route-check"))
+            .json(&json!({ "harness": "codex", "query": "clippy minimal diffs" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(route["harness"], "codex");
+        assert!(route["token_budget"]["used"].as_u64().unwrap() > 0);
+        assert_eq!(route["matched_items"].as_array().unwrap().len(), 1);
     }
 }

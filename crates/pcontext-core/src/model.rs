@@ -97,6 +97,9 @@ pub struct HubConfig {
     pub default_scene: String,
     #[serde(default)]
     pub distill: DistillSettings,
+    /// Workspace root directories scanned for project-level AGENTS.md / CLAUDE.md / GEMINI.md files.
+    #[serde(default)]
+    pub workspace_roots: Vec<String>,
 }
 
 fn default_core_scene() -> String {
@@ -111,6 +114,7 @@ impl Default for HubConfig {
             daemon_port: 4720,
             default_scene: default_core_scene(),
             distill: DistillSettings::default(),
+            workspace_roots: Vec::new(),
         }
     }
 }

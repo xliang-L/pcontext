@@ -1,8 +1,10 @@
+mod agent_files_view;
 mod api;
 mod i18n;
 
 use std::collections::{BTreeMap, HashMap};
 
+use agent_files_view::AgentFilesView;
 use api::*;
 use gloo_net::http::Request;
 use i18n::Lang;
@@ -16,6 +18,7 @@ use web_sys::{EventSource, FileReader, HtmlInputElement, MessageEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
+    AgentFiles,
     Inbox,
     Context,
     Skills,
@@ -48,6 +51,12 @@ fn App() -> impl IntoView {
     let (scenes, set_scenes) = signal(Vec::<SceneDto>::new());
     let (items, set_items) = signal(Vec::<ContextItemDto>::new());
     let (skills, set_skills) = signal(Vec::<SkillMetaDto>::new());
+    let (ext_skills, set_ext_skills) = signal(Vec::<DiscoveredExternalSkillDto>::new());
+    let (adopt_scene, set_adopt_scene) = signal("coding".to_string());
+    let (binding_budgets, set_binding_budgets) = signal(HashMap::<String, TokenBudgetDto>::new());
+    let (route_harness, set_route_harness) = signal("claude-code".to_string());
+    let (route_query, set_route_query) = signal(String::new());
+    let (route_result, set_route_result) = signal(Option::<RouteCheckResultDto>::None);
     let (vault_items, set_vault_items) = signal(Vec::<VaultItemMetaDto>::new());
     let (audit_events, set_audit_events) = signal(Vec::<AuditEventDto>::new());
 
@@ -93,6 +102,11 @@ fn App() -> impl IntoView {
                         });
                         set_bindings.set(bs);
                     }
+                    if let Ok(budgets) = serde_json::from_value::<HashMap<String, TokenBudgetDto>>(
+                        v["binding_budgets"].clone(),
+                    ) {
+                        set_binding_budgets.set(budgets);
+                    }
                 }
             }
             if let Ok(resp) = Request::get("/api/approvals/pending").send().await {
@@ -134,6 +148,15 @@ fn App() -> impl IntoView {
                     if let Ok(sk) = serde_json::from_value::<Vec<SkillMetaDto>>(v["skills"].clone())
                     {
                         set_skills.set(sk);
+                    }
+                }
+            }
+            if let Ok(resp) = Request::get("/api/skills/discover").send().await {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Ok(es) = serde_json::from_value::<Vec<DiscoveredExternalSkillDto>>(
+                        v["skills"].clone(),
+                    ) {
+                        set_ext_skills.set(es);
                     }
                 }
             }
@@ -288,6 +311,14 @@ fn App() -> impl IntoView {
                 >
                     <span>{move || t("概览与 Harness", "Overview & Harnesses")}</span>
                     <span class="pill accent">{move || counts.get().bindings}</span>
+                </button>
+
+                <button
+                    class=move || if active_tab.get() == Tab::AgentFiles { "nav-btn active" } else { "nav-btn" }
+                    on:click=move |_| set_active_tab.set(Tab::AgentFiles)
+                >
+                    <span>{move || t("指令文件中心", "Agent Files")}</span>
+                    <span class="pill ok">"MD"</span>
                 </button>
 
                 <button
@@ -559,6 +590,25 @@ fn App() -> impl IntoView {
                                             </select>
                                         </div>
 
+                                        {
+                                            let hid_bud = hid_attach.clone();
+                                            move || binding_budgets.get().get(&hid_bud).cloned().map(|bud| {
+                                                let pct = (bud.used * 100).checked_div(bud.max).unwrap_or(0).min(100);
+                                                let cls = if pct >= 90 { "budget-fill danger" } else if pct >= 70 { "budget-fill warn" } else { "budget-fill" };
+                                                view! {
+                                                    <div class="budget-wrap">
+                                                        <div class="row muted" style="font-size:11.5px;">
+                                                            <span>{format!("静态上下文预算：{} / {} tok ({}%)", bud.used, bud.max, pct)}</span>
+                                                            <span>{format!("首屏 {} · MCP按需 {}", bud.included_items, bud.omitted_items)}</span>
+                                                        </div>
+                                                        <div class="budget-bar">
+                                                            <div class=cls style=format!("width:{pct}%;")></div>
+                                                        </div>
+                                                    </div>
+                                                }
+                                            })
+                                        }
+
                                         <div class="row-start" style="margin-top:4px;">
                                             <button class="btn sm" on:click=move |_| {
                                                 let id = hid_attach.clone();
@@ -629,6 +679,92 @@ fn App() -> impl IntoView {
                             }
                         />
                     </div>
+
+                    // Context Health & Route Check Simulator
+                    <div class="card">
+                        <h3>{move || t("上下文路由诊断器（模拟真实任务命中情况）", "Context Route Check & Budget Diagnostic")}</h3>
+                        <div class="row-start" style="margin-bottom:10px;">
+                            <select
+                                prop:value=move || route_harness.get()
+                                on:change=move |ev| set_route_harness.set(event_target_value(&ev))
+                            >
+                                <For
+                                    each=move || harnesses.get()
+                                    key=|h| h.id.clone()
+                                    children=move |h| view! { <option value=h.id.clone()>{h.display_name}</option> }
+                                />
+                            </select>
+                            <input
+                                type="text"
+                                style="flex:1; min-width:240px;"
+                                placeholder="输入一句模拟任务（如：帮我优化 Rust 错误处理 或 帮我填表）..."
+                                prop:value=move || route_query.get()
+                                on:input=move |ev| set_route_query.set(event_target_value(&ev))
+                            />
+                            <button class="btn sm" on:click=move |_| {
+                                let h = route_harness.get();
+                                let q = route_query.get();
+                                spawn_local(async move {
+                                    let resp = Request::post("/api/route-check")
+                                        .json(&json!({"harness": h, "query": q}))
+                                        .unwrap()
+                                        .send()
+                                        .await;
+                                    match resp {
+                                        Ok(r) if r.ok() => {
+                                            if let Ok(res) = r.json::<RouteCheckResultDto>().await {
+                                                set_route_result.set(Some(res));
+                                            }
+                                        }
+                                        _ => set_toast.set(Some("请先将所选 Harness 挂载到至少一个场景后再诊断".into())),
+                                    }
+                                });
+                            }>{move || t("诊断命中", "Run Diagnostic")}</button>
+                        </div>
+
+                        <Show when=move || route_result.get().is_some()>
+                            {move || route_result.get().map(|res| view! {
+                                <div style="border-top:1px solid var(--border); padding-top:10px;">
+                                    <div class="row-start" style="margin-bottom:8px;">
+                                        <span class="pill accent">{format!("Scenes: {}", res.resolved_scenes.join(" → "))}</span>
+                                        <span class="pill ok">{format!("Budget: {} / {} tok", res.token_budget.used, res.token_budget.max)}</span>
+                                        <span class="pill warn">{format!("Vault: {}", res.vault_policy)}</span>
+                                    </div>
+                                    <div class="muted" style="margin-bottom:6px;">
+                                        {format!("命中记忆/方法论 {} 条 · 可用 Skills {} 个", res.matched_items.len(), res.mounted_skills.len())}
+                                    </div>
+                                    {res.matched_items.into_iter().map(|hit| view! {
+                                        <div class="list-item">
+                                            <span class="pill">{hit.kind}</span>
+                                            " "<strong>{hit.title}</strong>
+                                            " "<span class="muted mono">{format!("[{}]", hit.scenes.join(","))}</span>
+                                            <div class="muted">{hit.snippet}</div>
+                                        </div>
+                                    }).collect::<Vec<_>>()}
+                                    {(!res.mounted_skills.is_empty()).then(|| view! {
+                                        <div class="chips" style="margin-top:8px;">
+                                            {res.mounted_skills.into_iter().map(|sk| {
+                                                let cls = if sk.highlighted { "pill ok" } else { "pill" };
+                                                view! { <span class=cls>{format!("skill: {}", sk.name)}</span> }
+                                            }).collect::<Vec<_>>()}
+                                        </div>
+                                    })}
+                                </div>
+                            })}
+                        </Show>
+                    </div>
+                </Show>
+
+                // ==========================================================
+                // TAB 1.5: Agent Files Radar & Visual Auto-Editor
+                // ==========================================================
+                <Show when=move || active_tab.get() == Tab::AgentFiles>
+                    <AgentFilesView
+                        lang=lang
+                        scenes=scenes
+                        set_toast=set_toast
+                        on_hub_changed=Callback::new(move |_| refresh_all())
+                    />
                 </Show>
 
                 // ==========================================================
@@ -987,11 +1123,76 @@ fn App() -> impl IntoView {
                 </Show>
 
                 // ==========================================================
-                // TAB 4: Skills Studio (L3)
+                // TAB 4: Skills Studio (L3) + External Skills Radar
                 // ==========================================================
                 <Show when=move || active_tab.get() == Tab::Skills>
                     <div class="section-header">
-                        <h2>{move || t("L3 Skills 技能库", "L3 Skills Studio")}</h2>
+                        <h2>{move || t("L3 Skills 技能库与本机一键接管", "L3 Skills Studio & Radar")}</h2>
+                    </div>
+
+                    <div class="card">
+                        <div class="row" style="margin-bottom:10px;">
+                            <h3 style="margin:0;">{move || t("本机现有 Skills 雷达（零冷启动一键纳管）", "External Skills Radar (1-Click Adopt)")}</h3>
+                            <div class="row-start">
+                                <span class="muted">{move || t("纳管目标场景：", "Target Scene:")}</span>
+                                <select
+                                    prop:value=move || adopt_scene.get()
+                                    on:change=move |ev| set_adopt_scene.set(event_target_value(&ev))
+                                >
+                                    <For
+                                        each=move || scenes.get()
+                                        key=|s| s.id.clone()
+                                        children=move |s| {
+                                            let val = s.id.clone();
+                                            view! { <option value=val>{s.id}</option> }
+                                        }
+                                    />
+                                </select>
+                            </div>
+                        </div>
+                        <Show when=move || ext_skills.get().is_empty()>
+                            <div class="muted">{move || t("未在各 Harness 目录发现外部 Skill。", "No external skills discovered across harness directories.")}</div>
+                        </Show>
+                        <For
+                            each=move || ext_skills.get()
+                            key=|s| s.source_dir.clone()
+                            children=move |s| {
+                                let src = s.source_dir.clone();
+                                let already = s.already_in_pcontext;
+                                view! {
+                                    <div class="list-item row">
+                                        <div>
+                                            <strong>{s.name}</strong>
+                                            " "<span class="pill">{s.source_harness}</span>
+                                            " "<span class="muted mono">{s.display_path}</span>
+                                            <div class="muted" style="margin-top:2px;">{s.description}</div>
+                                        </div>
+                                        {if already {
+                                            view! { <span class="pill ok">{move || t("已纳管", "Adopted")}</span> }.into_any()
+                                        } else {
+                                            let src_btn = src.clone();
+                                            view! {
+                                                <button class="btn ok sm" on:click=move |_| {
+                                                    let dir = src_btn.clone();
+                                                    let sc = adopt_scene.get();
+                                                    spawn_local(async move {
+                                                        let resp = Request::post("/api/skills/adopt")
+                                                            .json(&json!({"selections": [{"source_dir": dir, "scenes": [sc]}]}))
+                                                            .unwrap()
+                                                            .send()
+                                                            .await;
+                                                        if matches!(resp, Ok(r) if r.ok()) {
+                                                            set_toast.set(Some("已安全复制并纳管进 PContext 技能库".into()));
+                                                        }
+                                                        refresh_all();
+                                                    });
+                                                }>{move || t("一键纳管", "Adopt")}</button>
+                                            }.into_any()
+                                        }}
+                                    </div>
+                                }
+                            }
+                        />
                     </div>
 
                     <div class="card">
@@ -1552,6 +1753,18 @@ fn App() -> impl IntoView {
                                     set_distill_cfg.update(|c| c.api_key_env = v);
                                 }
                             />
+                            <select
+                                prop:value=move || distill_cfg.get().auto_sync_interval_minutes.to_string()
+                                on:change=move |ev| {
+                                    let mins: u64 = event_target_value(&ev).parse().unwrap_or(0);
+                                    set_distill_cfg.update(|c| c.auto_sync_interval_minutes = mins);
+                                }
+                            >
+                                <option value="0">"后台自动采集：关闭（仅手动触发）"</option>
+                                <option value="15">"后台自动采集：每 15 分钟增量扫描"</option>
+                                <option value="30">"后台自动采集：每 30 分钟增量扫描"</option>
+                                <option value="60">"后台自动采集：每 60 分钟增量扫描"</option>
+                            </select>
                         </div>
 
                         <div class="row">

@@ -13,6 +13,55 @@ use crate::error::{AdapterError, Result};
 const FENCE_START_PREFIX: &str = "<!-- pcontext:start";
 const FENCE_END: &str = "<!-- pcontext:end -->";
 
+/// Extract `(user_content_without_fence, optional_managed_fence_block, managed_scenes)` from Markdown.
+pub fn split_user_and_managed(existing: &str) -> (String, Option<String>, Vec<String>) {
+    if let Some((start_idx, end_idx)) = find_fence_span(existing) {
+        let block = existing[start_idx..end_idx].to_string();
+        let scenes = parse_fence_scenes(&block);
+        let (user_only, _) = remove_managed_fence(existing);
+        (user_only, Some(block), scenes)
+    } else {
+        (existing.to_string(), None, Vec::new())
+    }
+}
+
+/// Recombine edited user content with an existing PContext managed fence block safely.
+pub fn stitch_user_and_managed(user_content: &str, managed_block: Option<&str>) -> String {
+    match managed_block {
+        Some(block) if !block.trim().is_empty() => {
+            if user_content.trim().is_empty() {
+                format!("{}\n", block.trim())
+            } else {
+                format!("{}\n\n{}\n", user_content.trim_end(), block.trim())
+            }
+        }
+        _ => {
+            if user_content.trim().is_empty() {
+                String::new()
+            } else {
+                ensure_trailing_newline(user_content.to_string())
+            }
+        }
+    }
+}
+
+fn parse_fence_scenes(block: &str) -> Vec<String> {
+    let first_line = block.lines().next().unwrap_or("");
+    let Some(idx) = first_line.find("scenes=\"") else {
+        return Vec::new();
+    };
+    let rest = &first_line[idx + 8..];
+    let Some(end) = rest.find('"') else {
+        return Vec::new();
+    };
+    rest[..end]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 pub fn expand_home(raw: &str, home_dir: &Path) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
         home_dir.join(rest)
@@ -31,8 +80,13 @@ pub fn backup_file(src: &Path, backups_root: &Path, harness_id: &str) -> Result<
     let dir = backups_root.join(harness_id);
     fs::create_dir_all(&dir)?;
     let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("config");
-    let ts = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
-    let dst = dir.join(format!("{fname}.{ts}.bak"));
+    let ts = Utc::now().format("%Y%m%dT%H%M%S%.6fZ");
+    let mut dst = dir.join(format!("{fname}.{ts}.bak"));
+    let mut seq = 1u32;
+    while dst.exists() {
+        dst = dir.join(format!("{fname}.{ts}.{seq}.bak"));
+        seq += 1;
+    }
     fs::copy(src, &dst)?;
     Ok(Some(dst))
 }

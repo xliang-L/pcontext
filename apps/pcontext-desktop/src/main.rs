@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::process::Command;
 
 use pcontext_core::PContextStore;
-use pcontext_daemon::{build_router, AppState, DaemonEvent};
+use pcontext_daemon::{build_router, spawn_auto_sync_loop, AppState, DaemonEvent};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
@@ -23,8 +23,7 @@ fn main() {
     let state = AppState::new(store, home_dir, "pcontext".to_string());
     let mut events_rx = state.events_tx.subscribe();
 
-    // Bind loopback port BEFORE opening the WebView window so http://127.0.0.1:4720 is guaranteed ready.
-    // If another `pcontext daemon` already owns the port, we seamlessly reuse it.
+    // Pre-bind loopback port BEFORE opening WebView so http://127.0.0.1:4720 is guaranteed ready.
     let prebound = StdTcpListener::bind(addr).ok();
     if let Some(ref listener) = prebound {
         let _ = listener.set_nonblocking(true);
@@ -32,10 +31,11 @@ fn main() {
 
     tauri::Builder::default()
         .setup(move |app| {
-            // 1. Serve embedded Axum daemon on the prebound loopback socket
+            // 1. Serve embedded Axum daemon + background auto-sync loop
             if let Some(std_listener) = prebound {
                 let daemon_state = state.clone();
                 tauri::async_runtime::spawn(async move {
+                    spawn_auto_sync_loop(daemon_state.clone());
                     if let Ok(listener) = TcpListener::from_std(std_listener) {
                         let router = build_router(daemon_state);
                         let _ = axum::serve(listener, router).await;
@@ -43,31 +43,7 @@ fn main() {
                 });
             }
 
-            // 2. On incoming JIT Vault Approval: send native OS notification + bring window to front
-            let app_handle_ev = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = events_rx.recv().await {
-                    if let DaemonEvent::ApprovalRequested { approval } = ev {
-                        send_os_notification(
-                            "PContext · JIT Vault Approval",
-                            &format!(
-                                "{} ({}) requests {}: {}",
-                                approval.harness,
-                                approval.scene,
-                                approval.item_label,
-                                approval.reason
-                            ),
-                        );
-                        if let Some(win) = app_handle_ev.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
-                }
-            });
-
-            // 3. Magpie-style Menu Bar / System Tray controls
+            // 2. Magpie-style Menu Bar / System Tray controls
             let show_item =
                 MenuItem::with_id(app, "show", "Open PContext Dashboard", true, None::<&str>)?;
             let web_item = MenuItem::with_id(
@@ -81,7 +57,7 @@ fn main() {
             let menu = Menu::with_items(app, &[&show_item, &web_item, &quit_item])?;
 
             let web_url_menu = web_url.clone();
-            TrayIconBuilder::new()
+            let tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("PContext — Personal Context Hub")
                 .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -111,6 +87,41 @@ fn main() {
                     }
                 })
                 .build(app)?;
+
+            // 3. React to live events: JIT Approval native OS alert + live Menu Bar Inbox tooltip
+            let app_handle_ev = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = events_rx.recv().await {
+                    match ev {
+                        DaemonEvent::ApprovalRequested { approval } => {
+                            send_os_notification(
+                                "PContext · JIT Vault Approval",
+                                &format!(
+                                    "{} ({}) requests {}: {}",
+                                    approval.harness,
+                                    approval.scene,
+                                    approval.item_label,
+                                    approval.reason
+                                ),
+                            );
+                            if let Some(win) = app_handle_ev.get_webview_window("main") {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                        DaemonEvent::InboxUpdated { pending_count } => {
+                            let tip = if pending_count > 0 {
+                                format!("PContext · {pending_count} pending inbox item(s)")
+                            } else {
+                                "PContext — Personal Context Hub".to_string()
+                            };
+                            let _ = tray.set_tooltip(Some(&tip));
+                        }
+                        _ => {}
+                    }
+                }
+            });
 
             Ok(())
         })

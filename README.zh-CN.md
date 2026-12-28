@@ -61,6 +61,11 @@
 - **新 Harness 一键接入与外科手术式配置管理**
   - 自动备份原配置，无损投影精简规则块、Skills 软链与带作用域的 MCP 配置，支持一键干净卸载回滚（`detach`）。
   - 首批内置支持 **Claude Code**、**Codex**、**Antigravity**、**DeepSeek Harness (`dsh`)**，同时提供声明式 `adapter.toml` 规范，几分钟即可接入任意全新 Harness。
+- **Agent Files 指令文件自动雷达与可视化编辑（彻底消灭冷启动）**
+  - 自动发现全部全局 Harness 指令文件（`CLAUDE.md`、`AGENTS.md`、`GEMINI.md`、`dsh`）与自定义工作区下的项目级指令文件（`AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.cursor/rules/*.mdc`、`copilot-instructions.md`）。
+  - 可视化分区编辑器自动隔离「你的手写规则」与「PContext 托管场景块」，支持保存前 **实时 Unified Diff 预览**、**一键去重整理**、**缺失模板自动生成**、**时光机历史快照一键回滚**，以及 **反向一键吸收**（脱敏提取已有 `CLAUDE.md`/`AGENTS.md` 规则进 PContext，全 Harness 共享）。
+  - **本机 Skills 雷达**：自动扫描并去重汇总你所有 Harness 目录下已有的 Skills，选择场景一键纳管。
+  - **Token 预算进度条 + 上下文路由诊断器 + 后台定时增量采集**：随时诊断每条任务命中的场景/规则/Skills，杜绝上下文膨胀。
 - **全 Rust 统一技术栈 + Magpie 式多端体验**
   - **单一本地 Rust 守护进程**（`127.0.0.1:4720`），内置严格 Loopback Origin / CSRF 安全守卫（拦截一切恶意网页跨站访问），统一承载 REST API、SSE 实时审批推送与内嵌 Web UI。
   - **轻量原生桌面应用**（Tauri v2 系统 WebView + 菜单栏常驻 + 无竞态预绑定启动 + 收到 JIT 敏感授权请求时系统原生通知并自动置顶窗口）。
@@ -138,12 +143,13 @@ cargo run --manifest-path apps/pcontext-desktop/Cargo.toml     # 原生菜单栏
 - [x] **V0.0 · 架构与规范** — 完成架构 RFC、安全模型与四大 Harness 适配器规范。
 - [x] **V0.1 · Rust 核心 + 单向挂载 + 作用域 MCP** — 完成 Cargo Workspace（`pcontext-core` / `pcontext-adapters` / `pcontext-mcp` / `pcontext-cli`）、`~/.pcontext` 存储、Scene DAG 编译器、四大 Harness `attach`/`detach`/`--dry-run`、声明式 `adapter.toml`、SQLite FTS5 检索与场景隔离 MCP Server。
 - [x] **V0.2 · 加密保险库 + 本地 Daemon + Magpie 式 Web/桌面应用** — 完成 `pcontext-vault`（XChaCha20-Poly1305 + Argon2id / OS Keychain + 加密证件二进制库 + TTL 自动擦除 + SQLite 审计日志）、`pcontext-daemon`（`127.0.0.1:4720` Axum REST + SSE 实时 JIT 授权调度）、纯 Rust Leptos 0.7 WASM Web 控制台（`pcontext-ui`）、Tauri v2 菜单栏桌面应用（`apps/pcontext-desktop`）以及 MCP JIT 授权工具（`pcontext_vault_list` / `pcontext_vault_request`）。
-- [x] **V0.3 · 跨 Harness 自动提炼闭环 + Review Inbox** — 完成 `pcontext-distill`（四大 Harness 增量游标日志采集含 `dsh` 原生 `zstd` 解码、确定性敏感信息脱敏、离线启发式 + OpenAI/DeepSeek 兼容 LLM 双模式提炼、去重与自动场景归类、可视化审阅收件箱）。
-- [ ] **V0.4 · 生态扩展** — 声明式 `adapter.toml` 社区市场、语义+全文混合检索、1Password/Bitwarden 桥接、端到端加密多设备同步。
+- [x] **V0.3 · 跨 Harness 自动提炼闭环 + Review Inbox** — 完成 `pcontext-distill`（四大 Harness 增量游标日志采集含 `dsh` 原生 `zstd` 解码与 T3 Code Antigravity 路径、确定性敏感信息脱敏、离线启发式 + DeepSeek/OpenAI/Magpie/Ollama 双模式提炼记忆/方法论/Skill、去重与行内可编辑审阅收件箱）。
+- [x] **V0.4 · 指令文件雷达工作台 + 现有 Skills 一键纳管 + 后台自动采集** — 完成全局与项目级 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`/`.cursorrules` 自动扫描、分区可视化编辑器 + Unified Diff 预览 + 一键去重 + 时光机快照回滚 + 脱敏反向吸收（`pcontext scan` / `pcontext absorb`）、本机 Skills 去重雷达一键纳管、Token 预算条、任务路由诊断器、后台定时采集与桌面菜单栏角标。
+- [ ] **V0.5 · 原生分发与跨设备迁移** — macOS TouchID 生物识别解锁/审批、端到端加密迁移包（`.pctx.enc`）、1Password/Bitwarden 桥接、语义+全文混合检索、GitHub Release 自动构建 `.dmg` 与预编译 CLI。
 
 ## 项目状态
 
-🚀 **V0.1 – V0.3 已全部实现并通过验证** — 全 Rust 核心、L0 加密保险库与 JIT 按次审批、跨 Harness 自动提炼闭环、纯 Rust Leptos WASM Web 控制台与 Tauri v2 菜单栏桌面端均已跑通。欢迎交流想法与提交新 Harness 适配提案。
+🚀 **v0.4.0 已全面实现并通过验证** — 全 Rust 核心、L0 加密保险库与 JIT 按次审批、Loopback 跨站安全守卫、Agent Files 可视化 Diff 工作台、本机 Skills 雷达、8 页签双语 Leptos WASM Web 控制台与 Tauri v2 菜单栏桌面端均已跑通。欢迎交流想法与提交新 Harness 适配提案。
 
 ## 开源协议
 

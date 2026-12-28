@@ -29,6 +29,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 use uuid::Uuid;
 
+use crate::agent_files_api;
 use crate::state::{
     AppState, ApprovalDecision, DaemonEvent, PendingApprovalEntry, PendingApprovalView,
 };
@@ -50,9 +51,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/items", get(list_items).post(create_item))
         .route("/items/:kind/:id", delete(delete_item))
         .route("/search", get(search_items))
-        // Skills (L3)
+        // Skills (L3) & External Skills Radar
         .route("/skills", get(list_skills).post(create_skill))
+        .route(
+            "/skills/discover",
+            get(agent_files_api::discover_external_skills),
+        )
+        .route("/skills/adopt", post(agent_files_api::adopt_skills))
         .route("/skills/:name", get(get_skill).delete(delete_skill))
+        // Agent Files Radar, Visual Split Editor, Diff, Backup Restore & Absorb
+        .route("/agent-files", get(agent_files_api::list_agent_files))
+        .route("/agent-files/inspect", post(agent_files_api::inspect_file))
+        .route("/agent-files/diff", post(agent_files_api::diff_file))
+        .route("/agent-files/save", post(agent_files_api::save_file))
+        .route("/agent-files/restore", post(agent_files_api::restore_file))
+        .route("/agent-files/absorb", post(agent_files_api::absorb_file))
+        // Context Routing & Token Health Diagnostic
+        .route("/route-check", post(agent_files_api::route_check))
         // Harnesses, Custom Adapters & Bindings
         .route("/harnesses", get(list_harnesses))
         .route("/harnesses/:id/preview", post(preview_harness))
@@ -198,6 +213,21 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         })
         .unwrap_or(0);
 
+    let mut binding_budgets = serde_json::Map::new();
+    for b in &bindings {
+        if let Ok(comp) = compile_for_binding(&state.store, b) {
+            binding_budgets.insert(
+                b.harness.clone(),
+                json!({
+                    "used": comp.estimated_tokens,
+                    "max": b.projection.max_static_tokens,
+                    "included_items": comp.included_items,
+                    "omitted_items": comp.omitted_items,
+                }),
+            );
+        }
+    }
+
     Ok(Json(json!({
         "home": state.store.root(),
         "counts": {
@@ -217,6 +247,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
         },
         "harnesses": detected,
         "bindings": bindings,
+        "binding_budgets": binding_budgets,
     })))
 }
 
@@ -241,7 +272,10 @@ async fn get_settings(
 
 #[derive(Deserialize)]
 struct SaveSettingsReq {
-    distill: DistillSettings,
+    #[serde(default)]
+    distill: Option<DistillSettings>,
+    #[serde(default)]
+    workspace_roots: Option<Vec<String>>,
 }
 
 async fn save_settings(
@@ -252,7 +286,16 @@ async fn save_settings(
         .store
         .load_config()
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    cfg.distill = req.distill;
+    if let Some(d) = req.distill {
+        cfg.distill = d;
+    }
+    if let Some(roots) = req.workspace_roots {
+        cfg.workspace_roots = roots
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+    }
     state
         .store
         .save_config(&cfg)

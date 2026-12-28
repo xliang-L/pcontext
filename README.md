@@ -61,6 +61,11 @@ Today, every AI coding agent and personal harness — **Claude Code**, **Codex**
 - **One-Command Harness Onboarding & Surgical Config Wiring**
   - Non-destructively projects compact context summaries, skills symlinks, and scoped MCP registrations into each harness with automatic backups and clean `detach` rollback.
   - First-class built-in adapters for **Claude Code**, **Codex**, **Antigravity**, and **DeepSeek Harness (`dsh`)**, plus a declarative `adapter.toml` spec to plug in any new harness in minutes.
+- **Agent Files Radar & Visual Auto-Editor (Zero Cold-Start)**
+  - Automatically discovers global harness instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `dsh`) AND project-level agent files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `copilot-instructions.md`) across configured workspaces.
+  - Visual Split-Section Editor separates your hand-written rules from PContext's managed scene block, with live **Unified Diff preview**, **Auto-Deduplicate**, **Starter Template generator**, **1-Click Backup Time Machine restore**, and **Reverse Absorb** (import existing `CLAUDE.md`/`AGENTS.md` rules into PContext with automatic secret scrubbing so all harnesses share them).
+  - **External Skills Radar** discovers and deduplicates pre-existing skills across all local harnesses for 1-click adoption into scene-scoped PContext skills.
+  - **Token Budget Bars, Context Route Diagnostic & Background Auto-Sync** keep every harness lean and continuously updated without manual effort.
 - **Unified Rust, Multi-Surface UX (Magpie-Inspired)**
   - **Single local Rust daemon** (`127.0.0.1:4720`) with a strict loopback Origin/CSRF guard (blocking cross-site browser requests), REST + SSE real-time approval stream, and embedded Web UI.
   - **Native Desktop App** (Tauri v2, lightweight system WebView + Menu Bar tray + race-free daemon bootstrap + native OS notifications & automatic focus on JIT vault approval requests).
@@ -138,12 +143,13 @@ cargo run --manifest-path apps/pcontext-desktop/Cargo.toml     # Tauri v2 Deskto
 - [x] **V0.0 · Design & RFC** — Core architecture RFC, security model, and 4-harness adapter specification.
 - [x] **V0.1 · Rust Core + Static Mounting + Scoped MCP** — Cargo workspace (`pcontext-core`, `pcontext-adapters`, `pcontext-mcp`, `pcontext-cli`), `~/.pcontext` store, Scene DAG compiler, surgical `attach`/`detach` + `--dry-run` for Claude Code, Codex, Antigravity, DeepSeek Harness (`dsh`), declarative `adapter.toml`, SQLite FTS5 search, and scoped stdio MCP server.
 - [x] **V0.2 · Encrypted Vault + Daemon + Magpie-Style Web & Desktop App** — `pcontext-vault` (XChaCha20-Poly1305 + Argon2id / OS Keychain + encrypted binary ID assets + TTL auto-zeroize + SQLite audit log), `pcontext-daemon` (`127.0.0.1:4720` Axum REST + SSE JIT Approval Broker), pure-Rust Leptos 0.7 WASM Web UI (`pcontext-ui`), Tauri v2 Menu Bar Desktop App (`apps/pcontext-desktop`), and MCP JIT vault tools (`pcontext_vault_list`, `pcontext_vault_request`).
-- [x] **V0.3 · Cross-Harness Session Distiller + Review Inbox** — `pcontext-distill` incremental SQLite-checkpointed harvesters for Claude Code, Codex, Antigravity, and DeepSeek Harness (`dsh` native Rust `zstd` decoder), deterministic secret & PII scrubber, dual offline-heuristic + OpenAI/DeepSeek-compatible LLM distillation, auto scene tagging, deduplication, and visual Review Inbox.
-- [ ] **V0.4 · Ecosystem & Extensibility** — Declarative `adapter.toml` registry, hybrid semantic + FTS retrieval, external vault bridges (1Password / Bitwarden), and optional end-to-end encrypted multi-device sync.
+- [x] **V0.3 · Cross-Harness Session Distiller + Review Inbox** — `pcontext-distill` incremental SQLite-checkpointed harvesters for Claude Code, Codex, Antigravity (incl. T3 Code brain roots), and DeepSeek Harness (`dsh` native Rust `zstd` decoder), deterministic secret & PII scrubber, dual offline-heuristic + OpenAI/DeepSeek/Magpie/Ollama-compatible LLM distillation (Memory / Methodology / Skill candidates), auto scene tagging, deduplication, and inline-editable Review Inbox.
+- [x] **V0.4 · Agent Files Workbench, External Skills Radar & Auto-Sync** — Automatic global + workspace radar for `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` / `.cursorrules`, visual split-section editor with live Unified Diff, auto-deduplicate, 1-click Backup Time Machine rollback, secret-scrubbed Reverse Absorb (`pcontext scan` / `pcontext absorb`), deduplicated External Skills Radar (1-click adoption), Token Budget Progress Bars, Context Route Check diagnostic, background scheduled auto-sync, and Desktop Menu Bar inbox badge.
+- [ ] **V0.5 · Distribution & Sync** — macOS TouchID biometric unlock/approval, encrypted single-file migration bundle (`.pctx.enc`), external vault bridges (1Password / Bitwarden), hybrid semantic + FTS retrieval, and automated GitHub Releases (`.dmg` + prebuilt CLI binaries).
 
 ## Status
 
-🚀 **V0.1 – V0.3 Implemented & Verified** — Full Rust workspace, L0 encrypted vault with JIT approvals, cross-harness session distiller, embedded Leptos WASM Web UI, and Tauri v2 Desktop & Menu Bar app are all live. Contributions and harness adapter proposals are welcome!
+🚀 **v0.4.0 Implemented & Verified** — Full Rust workspace, L0 encrypted vault with JIT approvals & loopback CSRF guard, cross-harness session distiller, Agent Files Radar & Visual Diff Editor, External Skills Radar, 8-tab bilingual Leptos WASM Web UI, and Tauri v2 Desktop & Menu Bar app are all live. Contributions and harness adapter proposals are welcome!
 
 ## License
 

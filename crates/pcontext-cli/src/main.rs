@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pcontext_adapters::{AdapterRegistry, PlannedAction};
+use pcontext_adapters::{
+    absorb_agent_file, scan_agent_files, scan_external_skills, AdapterRegistry, PlannedAction,
+};
 use pcontext_core::{
     compile_for_binding, new_context_item, slugify, ContextKind, HarnessBinding, PContextStore,
     Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
@@ -122,6 +124,24 @@ enum Commands {
     Audit {
         #[arg(long, default_value_t = 30)]
         limit: usize,
+    },
+
+    /// Scan global harnesses & workspace folders for AGENTS.md / CLAUDE.md / GEMINI.md and external skills
+    Scan {
+        /// Additional workspace root directory to scan
+        #[arg(long = "workspace")]
+        workspaces: Vec<String>,
+    },
+
+    /// Reverse-absorb hand-written rules from an existing CLAUDE.md / AGENTS.md into Review Inbox
+    Absorb {
+        /// Path to existing CLAUDE.md / AGENTS.md / GEMINI.md
+        file: PathBuf,
+        #[arg(long, value_delimiter = ',', default_value = "coding")]
+        scenes: Vec<String>,
+        /// Approve directly into canonical methodologies instead of queueing in Review Inbox
+        #[arg(long)]
+        auto_approve: bool,
     },
 }
 
@@ -1150,6 +1170,84 @@ fn main() -> Result<()> {
                         ev.fields.join(","),
                         ev.reason
                     );
+                }
+            }
+        }
+
+        Commands::Scan { workspaces } => {
+            store.ensure_initialized()?;
+            let mut cfg = store.load_config()?;
+            for w in workspaces {
+                if !cfg.workspace_roots.contains(&w) {
+                    cfg.workspace_roots.push(w);
+                }
+            }
+            let home_dir = resolve_home_dir()?;
+            let registry = AdapterRegistry::load(&store, home_dir.clone(), current_bin_str())?;
+            let files = scan_agent_files(&registry, &home_dir, &cfg.workspace_roots);
+            let ext_skills = scan_external_skills(&store, &registry, &home_dir);
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent_files": files,
+                        "external_skills": ext_skills,
+                    }))?
+                );
+            } else {
+                println!("Agent Instruction Files ({}):", files.len());
+                for f in &files {
+                    let state = if !f.exists {
+                        "missing"
+                    } else if f.has_managed_block {
+                        "managed"
+                    } else {
+                        "user-only"
+                    };
+                    println!(
+                        "  - [{:<9}] {:<12} {:<44} (~{} tok)",
+                        state, f.harness, f.display_path, f.estimated_tokens
+                    );
+                }
+                println!("\nExternal Skills Discovered ({}):", ext_skills.len());
+                for s in &ext_skills {
+                    let mark = if s.already_in_pcontext {
+                        "adopted"
+                    } else {
+                        "ready"
+                    };
+                    println!(
+                        "  - [{:<7}] {:<24} ({:<13}) {}",
+                        mark, s.name, s.source_harness, s.display_path
+                    );
+                }
+            }
+        }
+
+        Commands::Absorb {
+            file,
+            scenes,
+            auto_approve,
+        } => {
+            store.ensure_initialized()?;
+            let report = absorb_agent_file(&store, &file, &scenes, auto_approve)?;
+            if auto_approve {
+                let mut idx = SearchIndex::open_for_store(&store)?;
+                idx.rebuild(&store)?;
+            }
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Absorbed '{}' -> {} candidates (scrubbed {} secret(s), skipped {} duplicates).",
+                    report.source_path.display(),
+                    report.candidates_created,
+                    report.secrets_scrubbed,
+                    report.duplicates_skipped
+                );
+                for c in &report.candidates {
+                    println!("  - [{}] {}", c.scenes.join(","), c.title);
                 }
             }
         }
