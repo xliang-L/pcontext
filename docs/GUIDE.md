@@ -6,6 +6,8 @@ This guide covers **0.6.0-rc.1**. If you already use PContext, read [Upgrading](
 
 ## Try before connecting your tools
 
+The demo uses prepared examples. For live inference, see [Distill with a model](#distill-with-a-model) or the [44-second recording](media/local-model-zh.mp4) in Chinese.
+
 Extract the macOS package and double-click **PContext 体验.command**, run `pcontext demo` with an installed CLI, or use `./target/release/pcontext demo` after building. The browser opens a temporary example profile.
 
 Choose **EN** in the sidebar for English controls. The sample data stays in Chinese. Look for `发布检查` (release checklist) and the new `复核人` (reviewer) step.
@@ -81,22 +83,63 @@ The examples below use an installed CLI. Review targets and scenes before applyi
 | Copy a skill | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding` leaves the source independent. A matching real directory will be reported as a conflict during projection. |
 | Link a source back to the library | Add `--take-over` to the previous command. PContext moves the original under `runtime/backups/skill-sources/` before linking it. Existing library contents win unless you explicitly select `--overwrite`. |
 | Update or release a skill | `pcontext skill edit review --body-file ./review.md` keeps extended metadata and scripts. `pcontext skill release "$HOME/.claude/skills/review"` restores the original source. Detach also attempts to restore managed sources. |
-| Harvest locally | `pcontext sync --offline --from codex,dsh --dry-run` previews suggestions. Omit `--dry-run` to queue changes and advance cursors. `--rescan` includes recent unchanged files while retaining review decisions. |
+| Preview with a configured local model | `pcontext sync --offline --from codex,dsh --dry-run` previews suggestions. Omit `--dry-run` to queue changes and advance cursors. `--rescan` includes recent unchanged files while retaining review decisions. |
 | Review new or changed rules | Use `pcontext inbox list`, then `inbox approve <candidate>` or `inbox dismiss <candidate>`. Add `--update <old-id>` to keep the original ID, or `--supersede <old-id>` to archive the original and create a successor. Similarity suggestions require a human decision. |
 
 The default `coding` and `life-admin` scenes inherit `core`. Only put shared information in `core`. Static instructions use estimated token budgets per scene and tool. Items omitted from the static file may still be retrieved through authorized MCP tools. Check project diffs before committing any rules to a shared repository.
 
+## Distill with a model
+
+### Try a single passage
+
+1. Run `pcontext web` outside the demo. In **Settings**, pick MLX, Ollama or another compatible service. Enter the running server's base URL and model name. Test the connection, enable distillation and save. The connection test sends a short test message. Actual extraction also requires JSON output.
+2. To store a preference privately, unlock **Vault** first. Go to **Review Inbox → Try a passage**. Check the model, endpoint and input before selecting **Send and preview**. The model receives only your text and the scene catalog for this trial. Keep secrets out.
+3. Compare each suggestion with the original quote. **Save privately** encrypts a memory's title and body in the vault, with tool access denied by default. It bypasses the inbox. Uncheck suggestions you do not want.
+4. **Queue for review** writes checked suggestions and quotes to the local plaintext inbox. Review, edit, approve or dismiss each suggestion. The server keeps a single preview in memory for up to ten minutes. Generating another preview replaces it.
+
+### Use real sessions
+
+Select a source and check the destination before confirming. A scan processes up to 20 changed sessions per source by default. Each model call includes up to 80 recent, whole user messages within 14,000 bytes. Assistant replies and messages flagged by the local secret filter are skipped. Session scans save valid suggestions in the **plaintext inbox**. The CLI flag `--dry-run` previews them without saving or advancing progress. It still calls the model.
+
+The model decides what to keep, how to write it, the type of suggestion and its scene. The service checks the format, scene and exact quote against messages actually sent. Unverified suggestions are discarded. Missing configuration, connection errors or invalid JSON never trigger keyword extraction. Failed sessions can be retried. A matching quote does not guarantee a correct interpretation. Check the scope, speaker and any later corrections.
+
+<details>
+<summary>Reproduce the local model demo on an Apple silicon Mac</summary>
+
+The recording used MLX LM and `mlx-community/Qwen3-4B-Instruct-2507-4bit`. In an isolated Python environment with MLX LM installed, start the server below. The first download requires network access and about 2.3 GB of storage.
+
+```bash
+mlx_lm.server --model mlx-community/Qwen3-4B-Instruct-2507-4bit   --host 127.0.0.1 --port 8080
+```
+
+Choose the MLX preset with `http://127.0.0.1:8080/v1` and `default_model`. Adapt the port and model to your running server. To preview recent sessions from an initialized profile, you can also use another terminal.
+
+```bash
+PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model pcontext sync --use-env --offline --from codex --dry-run
+```
+
+`--use-env` reads the provider environment for this invocation. `--offline` requires a loopback URL. Redirects are disabled. Check that the local service itself does not forward data elsewhere. Use `Ctrl+C` to stop the model server.
+
+</details>
+
 ## Privacy and the vault
 
 - The default home is `~/.pcontext`. Memories, rules, skills, candidates and projected instructions are ordinary local files. Vault fields and attachments are encrypted. Labels, field names, scenes and local audit details can be stored as plaintext metadata. Keep secrets out of names.
-- Models and background scans are disabled by default. Offline extraction runs locally. When enabled, the model receives locally filtered excerpts. Filtering can miss private details. Settings accepts a key saved through the OS credential service or an environment variable name. A connection test sends a test message. `sync --use-env` explicitly selects environment credentials for one run. Scheduled scans include all detected and permitted sources. Set the interval to zero to disable them.
+- Models and background scans are disabled by default. When enabled, the provider receives user messages and scene descriptions. Local filtering can miss private data. Remote APIs may charge for requests. Store a key using the OS credential service or name an environment variable. Set the scheduled scan interval to zero to turn it off.
+- **Vault → Add item** handles passwords, images and PDFs, personal preferences and custom fields. The UI accepts PNG, JPEG, WebP and PDF attachments up to 16 MiB each. New items are private by default. Legacy identity records remain readable. Labels, field names, scene names and legacy filenames may be visible to tools allowed to list the catalog.
+- Set a scene limit in **Context & Skills**, choose direct scenes and vault grants in **Workspace → Configure**, and set each item's policy. All three limits apply to each access path. If an item belongs to multiple scenes, any authorized direct path may grant access. Check the tool list on the item. Inherited scenes never grant vault access. Catalog-only tools cannot read fields. An approved request is checked again before data is delivered.
 - `pcontext vault init` uses a hidden interactive prompt. Alternatively, `pcontext vault init --keychain` requires an available native credential service. `pcontext vault add-record demo --label Demo --field account` and `pcontext vault edit demo --field account` prompt without echoing values. Avoid putting credentials in command arguments or logs.
 - `pcontext vault reveal demo --field account` displays plaintext on your terminal. Piping also requires `--allow-non-tty`. Tool bindings default to deny. Set `--vault metadata-only` or `--vault ask-each-time` explicitly. Individual approvals require a running service and cover only requested fields or attachments. Expiry cannot retract copies or guarantee physical erasure.
 - The console binds to loopback. Reserve `daemon --show-token` for trusted local integrations. Programs running under your OS account can launch the console and read local files. Treat those programs as trusted. Local audit history is editable by the account owner.
 
 ## Backup and migration
 
-Export from Settings or use these commands. Store the separate backup passphrase safely.
+1. On the old computer, unlock the vault if you want to include it, then open **Transfer**. Set a separate passphrase of at least eight characters. Choose **Create transfer file**. PContext verifies the result and shows the path, usually in Downloads.
+2. Copy the `.pctx.enc` file to the new machine. Keep the passphrase separate. Choose **Import from old computer** or **Transfer → New computer · Import**, select the file, enter the passphrase and inspect the counts.
+3. Choose **Import and activate** on an untouched profile. The application and CLI read the imported content from `library/` under that profile. If the profile has data, modified starter scenes or bindings, restore to a separate directory and use the command shown on the results screen. The destination is checked again before activation.
+4. Unlock the imported vault with the **transfer passphrase**, review scenes and reconnect tools. The source stays in place. This is a one-time copy. It does not keep computers in sync.
+
+For explicit file and destination paths, expand Advanced or use the CLI. The directory requirement below applies to CLI restores.
 
 ```bash
 pcontext export "$HOME/context.pctx.enc"
