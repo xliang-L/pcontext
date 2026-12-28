@@ -122,7 +122,7 @@ Cline selects `D/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_m
 
 ### Additional session sources
 
-The following 17 presets can read local files. Paths are relative to the profile root above. For the complete globs see [session_source](../crates/pcontext-adapters/src/builtins.rs). No client databases, cloud accounts or non-default profiles are queried.
+The following 17 presets can read local files. Paths are relative to the profile root above. For the complete globs see [session_source](https://github.com/xliang-L/pcontext/blob/74e559ab2b9c4c0a9d8185007a8f8f1b2fbe2f91/crates/pcontext-adapters/src/builtins.rs#L361). No client databases, cloud accounts or non-default profiles are queried.
 
 | IDs | Session files |
 | --- | --- |
