@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="104" height="22" viewBox="0 0 104 22" role="img" aria-label="License: MIT">
+  <rect width="104" height="22" rx="6" fill="#161B26"/>
+  <path d="M66 0H98A6 6 0 0 1 104 6V16A6 6 0 0 1 98 22H66Z" fill="#A78BFA" fill-opacity="0.18"/>
+  <rect x="0.5" y="0.5" width="103" height="21" rx="5.5" fill="none" stroke="#94A3B8" stroke-opacity="0.24"/>
+  <line x1="66" y1="1" x2="66" y2="21" stroke="#94A3B8" stroke-opacity="0.2"/>
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="600">
+    <text x="33" y="14.8" fill="#CBD5E1" text-anchor="middle">License</text>
+    <text x="85" y="14.8" fill="#A78BFA" text-anchor="middle">MIT</text>
+  </g>
+</svg>
