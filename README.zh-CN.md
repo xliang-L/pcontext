@@ -3,7 +3,7 @@
   <h1>PContext</h1>
   <p><strong>面向多 AI 工具的本地个人 Context 仓库</strong></p>
   <p>
-    <img src="docs/media/badge-release.svg" alt="Release v0.6.0-rc.1">&nbsp;
+    <img src="docs/media/badge-release.svg" alt="Release v0.6.0-rc.2">&nbsp;
     <img src="docs/media/badge-stack.svg" alt="Rust + Tauri v2">&nbsp;
     <img src="docs/media/badge-profiles.svg" alt="53 Tool Profiles">&nbsp;
     <img src="docs/media/badge-vault.svg" alt="XChaCha20-Poly1305">&nbsp;

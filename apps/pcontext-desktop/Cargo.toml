@@ -2,7 +2,7 @@
 
 [package]
 name = "pcontext-desktop"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 edition = "2021"
 license = "MIT"
 description = "PContext lightweight native Desktop & Menu Bar app (Tauri v2)"

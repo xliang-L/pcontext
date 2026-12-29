@@ -91,7 +91,7 @@ Run `python3 tests/cli/scale.py target/release/pcontext` for a 1,001-document pr
 
 ```bash
 ./scripts/package-macos.sh
-PACKAGE="$PWD/artifacts/PContext-0.6.0-rc.1-macos-$(uname -m)"
+PACKAGE="$PWD/artifacts/PContext-0.6.0-rc.2-macos-$(uname -m)"
 python3 tests/macos/desktop.py "$PACKAGE" "$PWD/artifacts/desktop-checks"
 python3 tests/macos/clients.py "$PACKAGE/pcontext"
 (cd artifacts && shasum -a 256 -c *.sha256)

@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [简体中文指南](GUIDE.zh-CN.md) · [Adapter reference](HARNESS-ADAPTERS.md) · [Testing and packaging](TESTING.md)
 
-This guide covers **0.6.0-rc.1**. If you already use PContext, read [Upgrading](#upgrading) first.
+This guide covers **0.6.0-rc.2**. If you already use PContext, read [Upgrading](#upgrading) first.
 
 ## Try before connecting your tools
 

@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-adapters"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "chrono",
  "dirs",
@@ -1814,7 +1814,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-cli"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-core"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "chrono",
  "dirs",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-daemon"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-distill"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "chrono",
  "glob",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-mcp"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "chrono",
  "pcontext-core",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "pcontext-vault"
-version = "0.6.0-rc.1"
+version = "0.6.0-rc.2"
 dependencies = [
  "argon2",
  "base64 0.22.1",
