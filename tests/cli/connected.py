@@ -82,12 +82,41 @@ def test(root):
     cli(*run,mode="billing",failure=True)
     assert len(calls())==n+1 and cli("inbox","list")==[]
     preview=cli(*run,"--dry-run")
-    assert preview["sessions_scanned"]==1 and cli("inbox","list")==[]
-    recovered=cli(*run,"--max-sessions","2")
+    assert preview["sessions_scanned"]==2 and cli("inbox","list")==[]
+    assert cli(*run,"--max-sessions","1","--dry-run")["sessions_scanned"]==1
+    recovered=cli(*run)
     assert recovered["candidates_queued"]==2
     assert all(x["proposed_by"]=="distill:codex" and x["source_model"]=="claude-code" for x in recovered["candidates"])
     assert cli(*run)["sessions_scanned"]==0
     print("OK one selected source, separate executor, stop on access failure, retry and deduplicate")
+    # Even a verbatim, durable-looking suggestion needs a separate future-use decision.
+    (folder/"status.jsonl").write_text(json.dumps({"role":"user","content":"现在已经部署完成。"}))
+    cli(*run,mode="missing-utility",failure=True)
+    assert len(cli("inbox","list"))==2
+    filtered=cli(*run,mode="not-useful")
+    assert filtered["filtered"]==1 and filtered["candidates_queued"]==0
+    assert cli(*run)["sessions_scanned"]==0
+    assert cli(*run,"--rescan","--review","false",mode="not-useful")["filtered"]==3
+    assert len(cli("inbox","list"))==2
+    cli(*run,"--rescan","--max-sessions","1",mode="billing",failure=True)
+    assert cli(*run,mode="not-useful")["sessions_scanned"]==1
+    assert cli(*run)["sessions_scanned"]==0
+    print("OK useful-only review, incomplete verdict retried, negative decisions checkpointed, single-pass parity")
+    long_messages = ["以后汇报都写成三段。"] + ["进度正常。"] * 75 + ["撤回前面的三段要求。"] + ["进度正常。"] * 5
+    (folder/"correction.jsonl").write_text("\n".join(json.dumps({"role":"user","content":s}) for s in long_messages))
+    corrected=cli(*run,mode="later-correction")
+    assert corrected["messages_sent"]==82 and corrected["message_batches"]==2
+    assert corrected["filtered"]==1 and corrected["candidates_queued"]==0
+    assert cli(*run)["sessions_scanned"]==0
+    print("OK a withdrawal across the window boundary is visible to review, without accepting it as evidence")
+    for i, line in enumerate(["每次交付都要注明适用平台。","这条原话不能被改写。"]):
+        path=folder/f"retry-{i}.jsonl"
+        path.write_text(json.dumps({"role":"user","content":line}))
+        os.utime(path,(1700000000+i,1700000000+i))
+    cli(*run,mode="invalid-newest",failure=True)
+    assert cli(*run,mode="not-useful")["sessions_scanned"]==1
+    assert any(c["source_quote"]=="每次交付都要注明适用平台。" for c in cli("inbox","list"))
+    print("OK invalid evidence in a newer session does not starve the rest of the selected history")
     cli("detach","codex")
     n=len(calls())
     cli("distill","--via","codex",failure=True,data=quote)

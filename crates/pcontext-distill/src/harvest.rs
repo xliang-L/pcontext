@@ -10,7 +10,7 @@ use pcontext_vault::{scrub_secrets, RedactionRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cursor::CursorStore;
+use crate::cursor::{CursorStore, MessageProgress};
 use crate::error::{DistillError, Result};
 
 mod transcripts;
@@ -73,12 +73,34 @@ pub fn harvest_with_warnings(
     learn: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<HarvestedSession>> {
+    let files = session_files(spec, home_dir, cursors, rescan, false, warnings)?;
+    Ok(files
+        .into_iter()
+        .filter_map(|file| file.read(spec, learn, false, warnings))
+        .take(max_sessions.max(1))
+        .collect())
+}
+
+/// Snapshot file metadata once. Opening transcripts lazily keeps memory bounded
+/// and prevents a rescan, preview or failed session from re-entering the queue.
+pub(crate) struct SessionFile {
+    path: PathBuf,
+    size: u64,
+    secs: i64,
+    nanos: Option<u32>,
+    pub progress: Option<MessageProgress>,
+}
+
+pub(crate) fn session_files(
+    spec: &AdapterSpec,
+    home_dir: &Path,
+    cursors: &CursorStore,
+    rescan: bool,
+    backfill: bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<SessionFile>> {
     let Some(harvest) = &spec.harvest else {
         return Ok(vec![]);
-    };
-    let dialect = match harvest.format.as_str() {
-        "gemini" => "gemini",
-        _ => &spec.id,
     };
     // Home is literal data, including when the user's directory name contains glob syntax.
     let home = PathBuf::from(glob::Pattern::escape(&home_dir.to_string_lossy()));
@@ -99,7 +121,7 @@ pub fn harvest_with_warnings(
             }
             // Resuming a legacy Gemini chat can leave the original JSON next to its
             // replacement. A rewind in the new stream must not revive the old turns.
-            if dialect == "gemini"
+            if (harvest.format == "gemini" || spec.id == "gemini")
                 && path.extension().is_some_and(|ext| ext == "json")
                 && path.with_extension("jsonl").exists()
             {
@@ -122,53 +144,92 @@ pub fn harvest_with_warnings(
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             let secs = stamp.map(|t| t.as_secs() as i64).unwrap_or_default();
             let nanos = stamp.map(|t| t.subsec_nanos());
-            if !rescan
-                && cursors.get(&path)?.is_some_and(|prev| {
-                    prev.size_bytes == size
+            let mut progress = None;
+            if !rescan {
+                if let Some(prev) = cursors.get(&path)?.filter(|prev| prev.harness == spec.id) {
+                    // Older cursors only covered a recent tail. Revisit them once
+                    // when the user chooses the whole history.
+                    if prev.size_bytes == size
                         && prev.mtime_secs == secs
                         && (prev.subsec_nanos.is_none() || prev.subsec_nanos == nanos)
-                })
-            {
-                continue;
+                        && prev.progress.as_ref().map_or(!backfill, |p| p.complete)
+                    {
+                        continue;
+                    }
+                    progress = prev.progress;
+                }
             }
-            files.push((path, size, secs, nanos));
+            files.push(SessionFile {
+                path,
+                size,
+                secs,
+                nanos,
+                progress,
+            });
         }
     }
-    files.sort_by_key(|f| std::cmp::Reverse((f.2, f.3)));
-    let mut sessions = Vec::new();
-    for (path, size, secs, nanos) in files {
-        if sessions.len() >= max_sessions.max(1) {
-            break;
+    files.sort_by_key(|f| std::cmp::Reverse((f.secs, f.nanos)));
+    Ok(files)
+}
+
+impl SessionFile {
+    pub fn read(
+        &self,
+        spec: &AdapterSpec,
+        learn: bool,
+        user_only: bool,
+        warnings: &mut Vec<String>,
+    ) -> Option<HarvestedSession> {
+        let path = &self.path;
+        if path.is_symlink() || !path.is_file() {
+            warn(
+                warnings,
+                format!("Skipped changed path: {}", path.display()),
+            );
+            return None;
         }
+        let dialect = match spec.harvest.as_ref()?.format.as_str() {
+            "gemini" => "gemini",
+            _ => &spec.id,
+        };
         let mut project = None;
         let mut observations =
             (learn && dialect == "codex").then(crate::workflow::Completed::default);
-        match read_turns(&path, dialect, warnings, &mut project, &mut observations) {
+        match read_turns(
+            path,
+            dialect,
+            user_only,
+            warnings,
+            &mut project,
+            &mut observations,
+        ) {
             Ok((turns, redactions))
                 if turns
                     .iter()
                     .any(|turn| dialect != "codex" || turn.role == "user")
                     || observations.as_ref().is_some_and(|x| !x.batches.is_empty()) =>
             {
-                let session_id = transcripts::session_id(dialect, &path).to_owned();
-                sessions.push(HarvestedSession {
+                let session_id = transcripts::session_id(dialect, path).to_owned();
+                Some(HarvestedSession {
                     project,
                     completed: observations.map(|o| o.batches).unwrap_or_default(),
                     harness: spec.id.clone(),
                     session_id,
-                    source_path: path,
-                    size_bytes: size,
-                    mtime_secs: secs,
-                    subsec_nanos: nanos,
+                    source_path: path.clone(),
+                    size_bytes: self.size,
+                    mtime_secs: self.secs,
+                    subsec_nanos: self.nanos,
                     turns,
                     redactions,
-                });
+                })
             }
-            Ok(_) => {}
-            Err(err) => warn(warnings, format!("Skipped {}: {err}", path.display())),
+            Ok(_) => None,
+            Err(err) => {
+                warn(warnings, format!("Skipped {}: {err}", path.display()));
+                None
+            }
         }
     }
-    Ok(sessions)
 }
 
 fn warn(warnings: &mut Vec<String>, message: String) {
@@ -182,6 +243,7 @@ fn warn(warnings: &mut Vec<String>, message: String) {
 fn read_turns(
     path: &Path,
     dialect: &str,
+    user_only: bool,
     warnings: &mut Vec<String>,
     project: &mut Option<pcontext_core::ProjectScope>,
     observations: &mut Option<crate::workflow::Completed>,
@@ -202,7 +264,7 @@ fn read_turns(
     let mut raw = Vec::new();
     let (mut trimmed, mut invalid, mut bytes) = (0usize, 0usize, 0usize);
     let mut append = |(role, text): transcripts::Turn| {
-        if text.trim().is_empty() {
+        if (user_only && role != "user") || text.trim().is_empty() {
             return;
         }
         let scrubbed = scrub_secrets(&text);

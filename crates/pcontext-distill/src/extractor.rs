@@ -292,6 +292,57 @@ pub struct Extraction {
 }
 
 const MAX_TEXT: usize = 14_000;
+const MAX_MESSAGES: usize = 80;
+
+pub(crate) fn user_messages(turns: &[SessionTurn]) -> Vec<&str> {
+    turns
+        .iter()
+        .filter(|turn| turn.role == "user")
+        .map(|turn| turn.text.trim())
+        .filter(|text| {
+            !text.is_empty()
+                && !text.starts_with("PCONTEXT_INTERNAL_DISTILL_V1")
+                && !text.contains("<REDACTED:")
+                && pcontext_core::scrubber::validate_plaintext(&[text]).is_ok()
+        })
+        .collect()
+}
+
+/// Never split one instruction or step back over a correction that cannot fit
+/// even on its own. Ordinary long conversations use as many windows as needed.
+pub(crate) fn start_after_oversize(messages: &[&str]) -> usize {
+    messages
+        .iter()
+        .rposition(|s| s.len() > MAX_TEXT)
+        .map_or(0, |i| i + 1)
+}
+
+/// Reserve room for a few nearby corrections when another window follows.
+/// Context counts toward both limits but cannot become evidence in this window.
+pub(crate) fn message_window<'a>(messages: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
+    let mut bytes = 0;
+    let count = messages
+        .iter()
+        .take(MAX_MESSAGES)
+        .take_while(|text| {
+            bytes += text.len();
+            bytes <= MAX_TEXT
+        })
+        .count();
+    let window = &messages[..count];
+    let context = if count < messages.len() {
+        window
+            .iter()
+            .skip(1)
+            .rev()
+            .take(4)
+            .take_while(|s| s.len() <= 720)
+            .count()
+    } else {
+        0
+    };
+    window.split_at(count - context)
+}
 
 // A narrow postcondition, never an extractor. The model must still select
 // the evidence, kind, action and scope. Do not turn a waived requirement
@@ -397,7 +448,7 @@ pub fn distill_text(text: &str, scenes: &[Scene], cfg: &LlmDistillConfig) -> Res
         role: "user".into(),
         text: text.trim().into(),
     };
-    extract_messages(&[turn], "preview", scenes, cfg, None)
+    extract_messages(&user_messages(&[turn]), "preview", scenes, cfg, None, None)
 }
 
 pub fn extract_via_llm(
@@ -405,12 +456,38 @@ pub fn extract_via_llm(
     scenes: &[Scene],
     cfg: &LlmDistillConfig,
 ) -> Result<Extraction> {
+    let messages = user_messages(&session.turns);
+    let mut extracted = Extraction {
+        omitted: start_after_oversize(&messages),
+        ..Default::default()
+    };
+    let mut pending = &messages[extracted.omitted..];
+    while !pending.is_empty() {
+        let (window, later) = message_window(pending);
+        let batch = extract_window(session, window, later, scenes, cfg)?;
+        extracted.sent += batch.sent;
+        extracted.rejected += batch.rejected;
+        extracted.filtered += batch.filtered;
+        extracted.candidates.extend(batch.candidates);
+        pending = &pending[window.len()..];
+    }
+    Ok(extracted)
+}
+
+pub(crate) fn extract_window(
+    session: &HarvestedSession,
+    messages: &[&str],
+    following: &[&str],
+    scenes: &[Scene],
+    cfg: &LlmDistillConfig,
+) -> Result<Extraction> {
     let mut extracted = extract_messages(
-        &session.turns,
+        messages,
         &session.harness,
         scenes,
         cfg,
         session.project.as_ref(),
+        Some(following),
     )?;
     for c in &mut extracted.candidates {
         c.guidance.session = pcontext_core::guidance::fingerprint(session.session_id.as_bytes());
@@ -419,38 +496,17 @@ pub fn extract_via_llm(
 }
 
 fn extract_messages(
-    turns: &[SessionTurn],
+    messages: &[&str],
     harness: &str,
     scenes: &[Scene],
     cfg: &LlmDistillConfig,
     project: Option<&ProjectScope>,
+    following: Option<&[&str]>,
 ) -> Result<Extraction> {
     let mut result = Extraction::default();
-    let mut messages = Vec::new();
-    let mut bytes = 0;
-    let mut at_limit = false;
-    for turn in turns.iter().rev().filter(|t| t.role == "user") {
-        let text = turn.text.trim();
-        if text.is_empty()
-            || text.starts_with("PCONTEXT_INTERNAL_DISTILL_V1")
-            || text.contains("<REDACTED:")
-            || pcontext_core::scrubber::validate_plaintext(&[text]).is_err()
-        {
-            continue;
-        }
-        if at_limit || bytes + text.len() > MAX_TEXT || messages.len() >= 80 {
-            // Do not skip over a long correction and send an earlier preference by itself.
-            at_limit = true;
-            result.omitted += 1;
-            continue;
-        }
-        bytes += text.len();
-        messages.push(text);
-    }
     if messages.is_empty() || scenes.is_empty() {
         return Ok(result);
     }
-    messages.reverse();
     result.sent = messages.len();
     let check_scene = !pcontext_core::store::uses_starter_descriptions(scenes);
     let mut choices = std::collections::BTreeMap::new();
@@ -538,7 +594,24 @@ fn extract_messages(
         }));
         system.push_str("\n当内容值得保留但分类不匹配时，scenes 必须选 [\"@0\"]；禁止因缺少相应业务场景就扩大到通用场景。若不确定是否匹配，选择 [\"@0\"]。");
     }
-    let mut parsed = call_model(cfg, &system, &input, &candidate_schema(scenes))?;
+    let single_pass = following.is_some() && !cfg.semantic_review;
+    if let Some(later) = following {
+        system.push_str("\n会话提炼只选下一次同类任务中能改变具体做法的要求。先判断不记住它时下次会做错什么。没有可指出的差异就返回空数组。仅一次同意、执行进度、工具日志、泛泛的正确或高效要求、引用的配置和示例都没有复用价值。无需凑数。只从 user_messages 取证。");
+        if single_pass {
+            // The JSON-only API has no schema to supply the new field.
+            system = system.replace(r#"{"evidence":"#, r#"{"useful":true,"evidence":"#);
+            system.push_str(
+                "\n每项必须额外返回布尔字段 useful，仅在适用条件和下次具体做法都明确时为 true。",
+            );
+        }
+        // A withdrawal just across a window boundary is context, not evidence.
+        // No prior window is re-sent on an incremental run.
+        if !later.is_empty() {
+            input["later_context"] = json!(later);
+            system.push_str("\nlater_context 只用于否决已经变更、撤回或需后文才能确定的提案。严禁从中提取或引用新的建议。");
+        }
+    }
+    let mut parsed = call_model(cfg, &system, &input, &candidate_schema(scenes, single_pass))?;
     let rows = parsed["candidates"]
         .as_array_mut()
         .filter(|rows| rows.len() <= 6)
@@ -553,8 +626,20 @@ fn extract_messages(
             continue;
         };
         row["scenes"][0] = json!(id);
-        if let Some(candidate) = validated_candidate(row, &messages, harness, scenes, cfg, project)
-        {
+        if let Some(candidate) = validated_candidate(row, messages, harness, scenes, cfg, project) {
+            if single_pass {
+                match row["useful"].as_bool() {
+                    Some(true) => {}
+                    Some(false) => {
+                        result.filtered += 1;
+                        continue;
+                    }
+                    None => {
+                        result.rejected += 1;
+                        continue;
+                    }
+                }
+            }
             if changes_optional_condition(&candidate) {
                 result.filtered += 1;
                 continue;
@@ -572,6 +657,9 @@ fn extract_messages(
             entry["id"] = json!(scene.id);
         }
         input["has_project"] = json!(project.is_some());
+        if following.is_some() {
+            input["session_history"] = json!(true);
+        }
         let keep = verify_proposals(cfg, &input, &mut result.candidates, project, check_scene)?;
         result.filtered += keep.iter().filter(|ok| !**ok).count();
         result.candidates = result
@@ -587,9 +675,9 @@ fn extract_messages(
     Ok(result)
 }
 
-fn candidate_schema(scenes: &[Scene]) -> Value {
+fn candidate_schema(scenes: &[Scene], single_pass: bool) -> Value {
     let allowed = scenes.iter().map(|scene| &scene.id).collect::<Vec<_>>();
-    let item = native::object(json!({
+    let mut fields = json!({
         "kind":{"type":"string","enum":["memory","methodology","skill"]},
         "title":{"type":"string"},"body":{"type":"string"},"evidence":{"type":"string"},
         "scenes":{"type":"array","items":{"type":"string","enum":allowed}},
@@ -597,7 +685,11 @@ fn candidate_schema(scenes: &[Scene]) -> Value {
         "skill_name":{"type":"string"},"trigger":{"type":"string"},"except":{"type":"string"},
         "rationale":{"type":"string"},"cues":{"type":"array","items":{"type":"string"}},
         "scope":{"type":"string","enum":["project","scene"]}
-    }));
+    });
+    if single_pass {
+        fields["useful"] = json!({"type":"boolean"});
+    }
+    let item = native::object(fields);
     native::object(json!({"candidates":{"type":"array","items":item}}))
 }
 
@@ -702,6 +794,10 @@ pub(crate) fn verify_proposals(
     if check_scene {
         fields["scene_match"] = json!({"type":"boolean"});
     }
+    let session = input["session_history"] == true;
+    if session {
+        fields["useful"] = json!({"type":"boolean"});
+    }
     let row = native::object(fields);
     let schema = native::object(json!({"verdicts":{"type":"array","items":row}}));
     let body = json!({"source":input,"proposals":proposals});
@@ -709,25 +805,29 @@ pub(crate) fn verify_proposals(
     if check_scene {
         system.push_str("\n复核每条提案所属场景的 name 和 scope 是否与原话相符。业务场景缺失时，把专业规则或私人偏好归入通用沟通场景会扩大范围，应判为 unsupported，supported=false。不同任务通用的沟通、语言和交付习惯可以保留在通用场景。\n");
     }
-    if proposals.len() > 1 {
-        // A fixed three-row example can cause a small model to invent an
-        // extra verdict for a later clarification. Match the output skeleton
-        // to these proposal indexes, including for providers without schemas.
-        let shape = (0..proposals.len()).map(|index|json!({"index":index,"classification":"...","supported":false,"trigger":"","except":"","rationale":"","cues":[],"project_only":false})).collect::<Vec<_>>();
+    if session {
+        system.push_str("\n每条 verdict 必须独立判断复用价值，输出布尔字段 useful。即使有原话依据，也要判断未来遇到什么任务、会具体改变哪一步。仅长期偏好、可反复执行的约束或可复用流程且两点均明确才为 true。一次授权、状态或日志、示例、套话、默认常识和撤回内容一律为 false。不确定时为 false。source.later_context 为后续原话，只能用于否决已经撤回或变更的要求。");
+    }
+    if check_scene {
+        system.push_str("\n对每条提案独立判断正文是否属于 target_scene.name 和 scope，输出 scene_match 布尔值。主题与场景无直接关系或扩大用途范围时，scene_match 和 supported 都必须为 false，classification 为 unsupported。");
+    }
+    if proposals.len() > 1 || session || check_scene {
+        // Keep examples aligned with the actual schema, including on JSON-only
+        // endpoints where a missing usefulness verdict would force a retry.
+        let shape = (0..proposals.len()).map(|index| {
+            let mut item = json!({"index":index,"classification":"...","supported":false,"trigger":"","except":"","rationale":"","cues":[],"project_only":false});
+            if session { item["useful"] = json!(false); }
+            if check_scene { item["scene_match"] = json!(false); }
+            item
+        }).collect::<Vec<_>>();
         system.push_str(&format!(
-            "按此结构逐条判定，每个字段都按真实证据填写。{}\n",
+            "\n按此结构逐条判定，每个字段都按真实证据填写。{}\n",
             json!({"verdicts":shape})
         ));
         let required: Vec<_> = (0..proposals.len()).collect();
         system.push_str(&format!("本轮只有 {} 个待审提案，verdicts 的 index 必须恰好是 {required:?}。不要为原始消息、示例或后续说明另行生成裁决。",proposals.len()));
     } else {
         system.push_str(include_str!("review-example.txt"));
-    }
-    if check_scene {
-        let shape = (0..proposals.len()).map(|index| format!(r#"{{"index":{index},"scene_match":true,"classification":"...","supported":true,"trigger":"","except":"","rationale":"","cues":[],"project_only":false}}"#)).collect::<Vec<_>>().join(",");
-        system.push_str(&format!(r#"
-对每条提案先独立判断“正文属于 target_scene.name 和 scope 吗？”输出 scene_match 布尔值。主题与场景无直接关系，或者某行业的操作规则投放给通用沟通场景，scene_match 和 supported 都必须为 false，classification 为 "unsupported"。即使引文准确、长期稳定，也不能放宽用途范围。最终仅输出如下形状的 JSON 对象，所有值都按实际情况填写。
-{{"verdicts":[{shape}]}}"#));
     }
     let response = call_model(cfg, &system, &body, &schema)?;
     let invalid =
@@ -747,7 +847,8 @@ pub(crate) fn verify_proposals(
             .filter(|s| s.is_none())
             .ok_or_else(invalid)?;
         let scene_matches = !check_scene || v["scene_match"].as_bool().ok_or_else(invalid)?;
-        let supported = v["supported"].as_bool().ok_or_else(invalid)? && scene_matches;
+        let useful = !session || v["useful"].as_bool().ok_or_else(invalid)?;
+        let supported = v["supported"].as_bool().ok_or_else(invalid)? && scene_matches && useful;
         let pass = match v["classification"].as_str() {
             Some("observed") => supported && candidates[index].guidance.origin == "workflow",
             Some("durable") => supported && candidates[index].guidance.origin == "user",

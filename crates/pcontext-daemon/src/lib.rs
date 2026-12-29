@@ -57,7 +57,13 @@ pub fn spawn_auto_sync_loop(state: AppState) {
             let bin = state.pcontext_bin.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
-                run_sync(&store, &registry, &home, &SyncOptions::default())
+                // Keep the existing unattended quota. Full backfills are user-initiated.
+                let cfg = store.load_config()?.distill;
+                let opts = SyncOptions {
+                    max_sessions_per_harness: Some(if cfg.via_binding { 1 } else { 20 }),
+                    ..Default::default()
+                };
+                run_sync(&store, &registry, &home, &opts)
             })
             .await;
 

@@ -2073,7 +2073,7 @@ fn App() -> impl IntoView {
                                         <div class="page-desc">
                                             {move || t(
                                                 "大模型提出建议，你对照原话决定是否长期保留。",
-                                                "Review suggested rules and preferences from recent sessions. Only approved entries enter your library."
+                                                "Review suggested rules and preferences against the original messages. Only approved entries enter your library."
                                             )}
                                         </div>
                                     </div>

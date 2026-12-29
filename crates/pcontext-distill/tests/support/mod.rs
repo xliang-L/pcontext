@@ -53,7 +53,7 @@ pub fn provider(
 pub fn echo(_: usize, turns: Vec<String>) -> (u16, Value) {
     let suggestions=turns.into_iter().map(|s|{
         assert!(!s.contains("ghp_")&&!s.contains("<REDACTED:")&&!s.contains("Understood!"));
-        json!({"title":"Test collector","kind":"methodology","body":s,"evidence":s,"scenes":["coding"]})
+        json!({"title":"Test collector","kind":"methodology","body":s,"evidence":s,"scenes":["coding"],"useful":true})
     }).collect::<Vec<_>>();
     (200, json!({"candidates":suggestions}))
 }

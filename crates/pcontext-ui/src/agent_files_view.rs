@@ -75,8 +75,10 @@ pub fn AgentFilesView(
         set_confirm_detach.set(false);
         spawn_local(async move {
             let result = crate::ux::post("/api/agent-files/inspect", json!({"path":path})).await;
+            // A post-restore refresh can finish after navigation to the inbox.
             if !selected_meta
-                .get_untracked()
+                .try_get_untracked()
+                .flatten()
                 .is_some_and(|m| m.path == path)
             {
                 return;
@@ -739,7 +741,8 @@ pub fn AgentFilesView(
                                                                     let data=json!({"path":path,"backup_filename":bn,"expected_raw":current.raw_content});
                                                                     match crate::ux::post("/api/agent-files/restore",data).await {
                                                                         Ok(_)=>{
-                                                                            if inspected.get_untracked().is_some_and(|f|f.path==path) {
+                                                                            let Some(active) = inspected.try_get_untracked() else { return };
+                                                                            if active.is_some_and(|f|f.path==path) {
                                                                                 if let Some(m)=selected_meta.get_untracked(){open_file(m);}
                                                                             }
                                                                             set_toast.set(Some(msg));load_files();on_hub_changed.run(());

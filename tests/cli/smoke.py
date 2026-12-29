@@ -189,7 +189,7 @@ def test(root):
             payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             user = json.loads(payload['messages'][1]['content'])['user_messages'][0]
             candidate = dict(title='部署检查', kind='skill', scenes=['coding'], skill_name='release-check',
-                             body='检查数据库备份，再进入部署步骤。', evidence=user)
+                             body='检查数据库备份，再进入部署步骤。', evidence=user, useful=True)
             body = json.dumps({'choices':[{'message':{'content':json.dumps({'candidates':[candidate]})}}]}).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')

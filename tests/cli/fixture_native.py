@@ -63,6 +63,15 @@ elif step == "verify":
         assert "scene_match" in schema["properties"]["verdicts"]["items"]["required"]
     result = {"verdicts": [dict(index=p["index"], classification="durable", supported=True, project_only=False)
                            for p in data["proposals"]]}
+    if data["source"].get("session_history"):
+        assert "useful" in schema["properties"]["verdicts"]["items"]["required"]
+        assert "useful" in raw
+        if mode != "missing-utility":
+            for verdict in result["verdicts"]:
+                verdict["useful"] = mode != "not-useful"
+                if mode == "later-correction":
+                    assert data["source"]["later_context"][0] == "撤回前面的三段要求。"
+                    verdict["classification"] = "withdrawn"
     if "scene_match" in schema["properties"]["verdicts"]["items"]["required"] and mode != "custom-scene-omitted":
         for verdict in result["verdicts"]:
             verdict["scene_match"] = mode != "custom-scene-mismatch"
@@ -77,6 +86,15 @@ else:
         scene = scenes[0]
     result = {"candidates":[dict(title="检查备份",kind="methodology",body=msg,
                                  evidence=msg,scenes=[scene],scope="project" if mode == "project" else "scene",cues=[])]}
+    if "useful" in schema["properties"]["candidates"]["items"]["required"]:
+        result["candidates"][0]["useful"] = mode != "not-useful"
+    if mode == "invalid-newest" and msg == "这条原话不能被改写。":
+        result["candidates"][0]["evidence"] = "这段引文根本没有出现在原文中。"
+    if mode == "later-correction":
+        combined = data["user_messages"] + data.get("later_context", [])
+        assert len(combined) <= 80 and sum(len(s.encode()) for s in combined) <= 14_000
+        if msg == "撤回前面的三段要求。":
+            result = {"candidates":[]}
 if tool == "codex":
     Path(args[args.index("--output-last-message") + 1]).write_text(json.dumps(result))
     print("NEVER_LOG")

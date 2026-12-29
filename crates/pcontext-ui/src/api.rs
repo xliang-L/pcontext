@@ -428,6 +428,12 @@ pub struct SyncReportDto {
     #[serde(default)]
     pub sessions_scanned: usize,
     #[serde(default)]
+    pub message_batches: usize,
+    #[serde(default)]
+    pub messages_sent: usize,
+    #[serde(default)]
+    pub skipped_sessions: usize,
+    #[serde(default)]
     pub duplicates_skipped: usize,
     #[serde(default)]
     pub llm_failed_sessions: usize,

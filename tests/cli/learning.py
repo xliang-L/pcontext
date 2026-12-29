@@ -46,6 +46,9 @@ if 'reply' in schema['properties']:
 elif 'verdicts' in schema['properties']:
     assert 'proposals' in data and 'source' in data
     response={'verdicts':[{'index':p['index'],'classification':('observed' if 'observed_steps' in data['source'] else 'durable'),'supported':'扩大范围' not in p['title']} for p in data['proposals']]}
+    if data['source'].get('session_history'):
+        for verdict in response['verdicts']:
+            verdict['useful']=True
     if mode=='partial': response['verdicts']=[]
 elif 'observed_steps' in data:
     assert data['project_only']

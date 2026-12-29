@@ -122,7 +122,7 @@ enum Commands {
         action: VaultAction,
     },
 
-    /// Harvest & distill recent sessions across harnesses into Review Inbox (scrubs secrets first)
+    /// Backfill selected session histories in batches, then distill new user messages into Review Inbox
     Sync(SyncArgs),
     /// Distill a single passage from stdin without scanning files, writing, or advancing cursors.
     Distill {
@@ -595,7 +595,7 @@ struct SyncArgs {
     #[command(flatten)]
     inference: InferenceArgs,
 
-    /// Include unchanged recent sessions in this run. Existing inbox decisions are retained.
+    /// Reprocess existing messages as well. Existing inbox decisions are retained.
     #[arg(long)]
     rescan: bool,
     /// Comma-separated tool IDs (by default, new presets are scanned only when bound)
@@ -610,7 +610,7 @@ struct SyncArgs {
     /// Preview extracted candidates without queuing into Inbox or updating cursors
     #[arg(long)]
     dry_run: bool,
-    /// Recent sessions per source. Defaults to 1 with a connected tool, 20 otherwise.
+    /// Limit recent changed sessions per source. Omit for all, including archived sessions where supported.
     #[arg(long)]
     max_sessions: Option<usize>,
 }
@@ -2176,6 +2176,9 @@ fn main() -> Result<()> {
                     report.harnesses_scanned.join(", ")
                 );
                 println!("  Sessions scanned:   {}", report.sessions_scanned);
+                println!("  Message batches:    {}", report.message_batches);
+                println!("  User messages sent: {}", report.messages_sent);
+                println!("  Failed sessions:    {}", report.llm_failed_sessions);
                 println!("  Turns processed:    {}", report.turns_processed);
                 println!("  Secrets scrubbed:   {}", report.secrets_scrubbed);
                 if args.dry_run {

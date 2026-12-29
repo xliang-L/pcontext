@@ -160,7 +160,7 @@ fn ungrounded_suggestions_and_transport_errors_do_not_consume_sessions() {
     .unwrap();
     let (cfg, worker) = support::provider(4, move |n, seen| {
         assert_eq!(seen, [message]);
-        let candidate = json!({"title":"检查规范","kind":"methodology","body":"提交前补测试。","scenes":["coding"],"evidence":message});
+        let candidate = json!({"title":"检查规范","kind":"methodology","body":"提交前补测试。","scenes":["coding"],"evidence":message,"useful":true});
         match n {
             0 => (503, json!({})),
             1 => (
@@ -323,4 +323,206 @@ fn json_model_scene_handles_resolve_only_against_the_current_request() {
     assert!(second.candidates.is_empty());
     worker.join().unwrap();
     assert!(distill_text(text, &[], &cfg).unwrap().candidates.is_empty());
+}
+
+fn user_record(text: &str) -> String {
+    format!("{}\n", serde_json::json!({"role":"user","content":text}))
+}
+
+#[test]
+fn backfills_all_selected_files_once_including_archives_and_legacy_cursors() {
+    use pcontext_adapters::AdapterRegistry;
+    use pcontext_core::PContextStore;
+    use pcontext_distill::{cursor::CursorStore, run_sync, SyncOptions};
+    use std::{fs, time::UNIX_EPOCH};
+    let home = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(home.path().join("hub"));
+    store.init().unwrap();
+    let registry = AdapterRegistry::load(&store, home.path().into(), "pcontext".into()).unwrap();
+    let active = home.path().join(".codex/sessions");
+    let archive = home.path().join(".codex/archived_sessions");
+    let other = home.path().join(".claude/projects/other");
+    for dir in [&active, &archive, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(other.join("ignored.jsonl"), user_record("DO_NOT_SEND")).unwrap();
+    for i in 0..67 {
+        let dir = if i < 63 { &active } else { &archive };
+        fs::write(
+            dir.join(format!("{i}.jsonl")),
+            user_record(&format!("规则 {i}")),
+        )
+        .unwrap();
+    }
+    let path = archive.join("66.jsonl");
+    let metadata = fs::metadata(&path).unwrap();
+    CursorStore::open(&store.index_db_path())
+        .unwrap()
+        .upsert(
+            &path,
+            "codex",
+            metadata.len(),
+            metadata
+                .modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64,
+        )
+        .unwrap();
+    let (model, worker) = support::provider(67, {
+        let mut_seen = std::sync::Mutex::new(std::collections::HashSet::new());
+        move |_, turns| {
+            assert_eq!(turns.len(), 1);
+            assert!(turns[0].starts_with("规则 "));
+            assert!(mut_seen.lock().unwrap().insert(turns[0].clone()));
+            (200, serde_json::json!({"candidates":[]}))
+        }
+    });
+    let opts = SyncOptions {
+        harnesses: vec!["codex".into()],
+        llm_config: Some(model),
+        offline_only: true,
+        ..Default::default()
+    };
+    let run = || run_sync(&store, &registry, home.path(), &opts).unwrap();
+    let backfill = run();
+    assert_eq!(
+        (
+            backfill.sessions_scanned,
+            backfill.llm_succeeded_sessions,
+            backfill.messages_sent
+        ),
+        (67, 67, 67)
+    );
+    worker.join().unwrap();
+    assert_eq!(run().sessions_scanned, 0);
+    assert!(store.list_inbox(true).unwrap().is_empty());
+}
+
+#[test]
+fn long_session_retries_only_unfinished_windows_and_sends_only_appends() {
+    use pcontext_adapters::AdapterRegistry;
+    use pcontext_core::PContextStore;
+    use pcontext_distill::{run_sync, SyncOptions};
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(home.path().join("hub"));
+    store.init().unwrap();
+    let registry = AdapterRegistry::load(&store, home.path().into(), "pcontext".into()).unwrap();
+    let dir = home.path().join(".codex/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("long.jsonl");
+    let mut text = (0..161)
+        .map(|i| user_record(&format!("规则 {i}")))
+        .collect::<String>();
+    fs::write(&path, &text).unwrap();
+    let (model, worker) = support::provider(6, move |n, turns| {
+        let (start, len) = match n {
+            // Four of the 80 slots are context for possible corrections.
+            0 => (0, 76),
+            1 | 2 => (76, 76),
+            3 => (152, 9),
+            4 => (161, 1),
+            _ => (999, 1),
+        };
+        assert_eq!(
+            turns,
+            (start..start + len)
+                .map(|i| format!("规则 {i}"))
+                .collect::<Vec<_>>()
+        );
+        if n == 1 {
+            return (503, serde_json::json!({}));
+        }
+        support::echo(n, vec![turns[0].clone()])
+    });
+    let opts = SyncOptions {
+        harnesses: vec!["codex".into()],
+        llm_config: Some(model),
+        offline_only: true,
+        ..Default::default()
+    };
+    let run = || run_sync(&store, &registry, home.path(), &opts).unwrap();
+    let broken = run();
+    assert_eq!(
+        (broken.llm_failed_sessions, broken.candidates_queued),
+        (1, 1)
+    );
+    let resumed = run();
+    assert_eq!(
+        (
+            resumed.message_batches,
+            resumed.messages_sent,
+            resumed.candidates_queued
+        ),
+        (2, 85, 2)
+    );
+    assert_eq!(run().sessions_scanned, 0);
+    text.push_str("{\"role\":\"assistant\",\"content\":\"never send\"}\n");
+    fs::write(&path, &text).unwrap();
+    let assistant = run();
+    assert_eq!(
+        (assistant.skipped_sessions, assistant.message_batches),
+        (1, 0)
+    );
+    text.push_str(&user_record("规则 161"));
+    fs::write(&path, &text).unwrap();
+    assert_eq!(run().messages_sent, 1);
+    fs::write(&path, user_record("规则 999")).unwrap();
+    assert_eq!(run().candidates_queued, 1);
+    worker.join().unwrap();
+}
+
+#[test]
+fn byte_windows_preserve_whole_messages_and_only_actionable_proposals() {
+    use pcontext_adapters::AdapterRegistry;
+    use pcontext_core::PContextStore;
+    use pcontext_distill::{run_sync, SyncOptions};
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(home.path().join("hub"));
+    store.init().unwrap();
+    let registry = AdapterRegistry::load(&store, home.path().into(), "pcontext".into()).unwrap();
+    let dir = home.path().join(".codex/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = "这次部署已经完成。";
+    let rule = "以后发布前先验证备份可用。";
+    let text = format!(
+        "{}{}{}{}",
+        user_record(status),
+        user_record(&"甲".repeat(3200)),
+        user_record(&"乙".repeat(3000)),
+        user_record(rule)
+    );
+    std::fs::write(dir.join("windows.jsonl"), text).unwrap();
+    let (model, worker) = support::provider(2, move |i, turns| {
+        let quote = if i == 0 { status } else { rule };
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[i], quote);
+        assert!(turns.iter().map(String::len).sum::<usize>() <= 14_000);
+        (
+            200,
+            json!({"candidates":[{"kind":"methodology","title":"部署","evidence":quote,"body":quote,"scenes":["coding"],"useful":i==1}]}),
+        )
+    });
+    let opts = SyncOptions {
+        harnesses: vec!["codex".into()],
+        llm_config: Some(model),
+        offline_only: true,
+        ..Default::default()
+    };
+    let run = || run_sync(&store, &registry, home.path(), &opts).unwrap();
+    let report = run();
+    assert_eq!(
+        (
+            report.message_batches,
+            report.filtered,
+            report.candidates_queued
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(report.candidates[0].body, rule);
+    worker.join().unwrap();
+    assert_eq!(run().sessions_scanned, 0);
 }

@@ -25,7 +25,8 @@ fn running(state: &AppState, ticket: &Ticket) -> Option<Arc<Progress>> {
 }
 
 pub async fn status(State(state): State<AppState>, Json(ticket): Json<Ticket>) -> Json<Value> {
-    Json(json!({"phase":running(&state,&ticket).map(|p|p.phase())}))
+    let job = running(&state, &ticket);
+    Json(json!({"phase":job.as_ref().map(|p|p.phase()),"counts":job.map(|p|p.counts())}))
 }
 
 pub async fn cancel(State(state): State<AppState>, Json(ticket): Json<Ticket>) -> Json<Value> {
@@ -94,7 +95,7 @@ impl Delivery {
         self.resolve_tracked(store, calls, false)
     }
 
-    pub(crate) fn resolve_personal(
+    pub(crate) fn resolve_with_progress(
         &self,
         store: &pcontext_core::PContextStore,
         calls: &Calls,

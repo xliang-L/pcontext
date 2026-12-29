@@ -1709,7 +1709,7 @@ async fn trigger_sync(
     let report = tokio::task::spawn_blocking(move || {
         let registry = AdapterRegistry::load(&store, home.clone(), bin)?;
         if !opts.offline_only || req.delivery.explicit() {
-            let model = req.delivery.resolve(&store, &calls)?;
+            let model = req.delivery.resolve_with_progress(&store, &calls)?;
             if model.binding.is_some() && opts.harnesses.len() != 1 {
                 return Err(pcontext_distill::DistillError::Distill(
                     "请选择一个会话来源 / Choose one session source".into(),

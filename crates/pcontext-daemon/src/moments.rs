@@ -492,7 +492,7 @@ pub async fn generate(State(state): State<AppState>, Json(req): Json<Generate>) 
     let scenes = records.iter().map(|r| r.scene.clone()).collect::<Vec<_>>();
     let model = tokio::task::spawn_blocking(move || {
         let mut model = delivery
-            .resolve_personal(&state_copy.store, &state_copy.calls)
+            .resolve_with_progress(&state_copy.store, &state_copy.calls)
             .map_err(|e| api_err(StatusCode::CONFLICT, e.to_string()))?;
         if state_copy.demo_memories
             && model.provider != ModelSource::Api

@@ -8,7 +8,7 @@ use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
@@ -18,14 +18,39 @@ fn err(s: &str) -> DistillError {
     DistillError::Distill(s.into())
 }
 
-/// Only the current phase crosses the daemon/UI boundary. No source material,
+/// Only the phase and counters cross the daemon/UI boundary. No source material,
 /// provider replies or account data are copied into the progress registry.
 #[derive(Default)]
 pub struct Progress {
     stage: AtomicU8,
     cancelled: AtomicBool,
+    current: AtomicUsize,
+    total: AtomicUsize,
+    completed: AtomicUsize,
+    failed: AtomicUsize,
 }
 impl Progress {
+    pub(crate) fn position(
+        &self,
+        current: usize,
+        total: usize,
+        completed: usize,
+        failed: usize,
+    ) -> Result<()> {
+        self.check()?;
+        self.stage.store(0, Ordering::Relaxed);
+        self.current.store(current, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.completed.store(completed, Ordering::Relaxed);
+        self.failed.store(failed, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn counts(&self) -> Value {
+        json!({"current":self.current.load(Ordering::Relaxed), "total":self.total.load(Ordering::Relaxed),
+            "completed":self.completed.load(Ordering::Relaxed), "failed":self.failed.load(Ordering::Relaxed)})
+    }
+
     pub fn phase(&self) -> &'static str {
         if self.cancelled.load(Ordering::Relaxed) {
             return "cancelled";

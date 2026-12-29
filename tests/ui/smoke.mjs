@@ -952,12 +952,26 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/agent-files/save') && r.ok()),button('安全保存').click()]);
   assert.equal(text('work/other/AGENTS.md'),'## 网页未保存的手写规则');
   await button('恢复').first().click();
-  await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/agent-files/restore') && r.ok()),button('确认恢复').click()]);
+  // Complete the post-restore refresh after navigating to the inbox.
+  let releaseInspect;
+  const waitForInbox=new Promise(resolve=>{releaseInspect=resolve;});
+  await page.route('**/api/agent-files/inspect',async route=>{
+    await waitForInbox;
+    await route.continue();
+  },{times:1});
+  await Promise.all([
+    page.waitForResponse(r=>r.url().endsWith('/api/agent-files/restore') && r.ok()),
+    page.waitForRequest(r=>r.url().endsWith('/api/agent-files/inspect')),
+    button('确认恢复').click(),
+  ]);
   assert.equal(text('work/other/AGENTS.md'),'## Other\n来自编辑器的新规则。\n');
   pass('external edits block saving until comparison and snapshot restore reverses the change');
   await page.setViewportSize({width:1160,height:760});
   await nav('提炼收件箱');
   await button('配置提炼模型').waitFor();
+  const refreshed=page.waitForResponse(r=>r.url().endsWith('/api/agent-files/inspect') && r.ok());
+  releaseInspect();
+  await refreshed;
   assert.equal(await button('离线采集').count(),0);
   assert.equal((await api('inbox')).candidates.length,2);
   await shot('14b-no-model',860,580);
@@ -1131,7 +1145,7 @@ async function model({page,button,nav,shot,start,put,text}) {
     const personal=[{kind:'memory',title:'私人行程偏好',body:'愿意多走十分钟换一条安静的路线。',scenes:['life-admin'],evidence:'我愿意多走十分钟换一条安静的路线。'},
       {kind:'methodology',title:'检查要求',body:'提交前检查数据库。',scenes:['coding'],evidence:'提交前检查数据库。'}];
     const content=check?'OK':JSON.stringify({candidates:evidence.startsWith('我愿意多走')?personal:[
-      {kind:'methodology',title:'模拟模型建议',body:evidence,scenes:['coding'],evidence},
+      {kind:'methodology',title:'模拟模型建议',body:evidence,scenes:['coding'],evidence,useful:true},
       ...(evidence==='模型的试提炼示例。'?[{kind:'memory',title:'过滤测试',body:'密码：DROPME9001',scenes:['coding'],evidence}]:[])
     ]});
     res.writeHead(badReply?503:200,{'Content-Type':'application/json'});
@@ -1590,6 +1604,7 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
   cmd('init');
   for(const tool of ['codex','antigravity','claude-code'])cmd('attach',tool,'--scenes','coding');
   put('.codex/sessions/current.jsonl',JSON.stringify({role:'user',content:'发布前必须验证备份可用。'}));
+  put('.codex/archived_sessions/old.jsonl',JSON.stringify({role:'user',content:'每次交付都要附上测试报告。'}));
   const original=text('.pcontext/pcontext.toml');
   const {api,base}=await start();
   const post=(route,data)=>page.context().request.post(base+'/api/'+route,{data});
@@ -1688,14 +1703,28 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
   await button('返回会话提炼').click();
   await page.locator('#sync-source').waitFor();
   assert.equal(await page.locator('#sync-source').inputValue(),'codex');
-  assert.equal(await page.locator('#via-limit').inputValue(),'1');
+  assert.equal(await page.locator('#via-limit').inputValue(),'all');
+  assert.equal(await page.locator('#sync-rescan').isChecked(),false);
+  await page.selectOption('#via-limit','5');
+  await button('模型提炼').click();
+  await page.locator('.sync-report').filter({hasText:'最多处理 5 个会话'}).waitFor();
+  await button('取消',page.locator('.sync-panel')).click();
+  await page.selectOption('#via-limit','all');
   await button('模型提炼').click();
   await page.locator('.sync-report').filter({hasText:'Codex CLI'}).waitFor();
+  await page.locator('.sync-report').filter({hasText:'首次分批补齐历史'}).waitFor();
   await shot('55-source-confirm');
   const [call]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')),button('确认发送并提炼').click()]);
   assert.equal(call.status(),200);
-  assert.equal((await call.json()).report.sessions_scanned,1);
-  assert.equal(call.request().postDataJSON().max_sessions,1);
+  assert.equal((await call.json()).report.sessions_scanned,2);
+  assert.equal(call.request().postDataJSON().max_sessions,null);
+  assert.deepEqual(call.request().postDataJSON().harnesses,['codex']);
+  const beforeIncremental=calls().length;
+  await button('模型提炼').click();
+  const [unchanged]=await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/sync')),button('确认发送并提炼').click()]);
+  assert.equal((await unchanged.json()).report.sessions_scanned,0);
+  assert.equal(calls().length,beforeIncremental);
+  pass('all active and archived sessions of one source by default, bounded override, unchanged history costs no calls');
   await nav('设置');
   await page.locator('[data-provider=antigravity]').click();
   await page.locator('#pc-use-binding').waitFor();
@@ -1716,7 +1745,7 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
   const previewId=(await fresh.json()).preview_id;
   await page.locator('.passage-result').first().waitFor();
   assert.equal(calls().at(-1).model,'mock-remote-name');
-  pass('source consent, one-session starting limit, connection check and saved Antigravity selection');
+  pass('source consent, connection check and saved Antigravity selection');
   put('mode','wait-extract');
   await send();
   await page.locator('.pc-call-progress').filter({hasText:'正在提炼'}).waitFor();
@@ -1767,6 +1796,12 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
     const [sent]=await Promise.all([page.waitForRequest(r=>r.url().endsWith(route)),session?button('确认发送并提炼').click():send()]);
     const job_id=sent.postDataJSON().job_id;
     await page.locator('.pc-call-progress').filter({hasText:session?'正在提炼':'正在复核原话'}).filter({hasText:/[1-9]\d* 秒/}).waitFor();
+    if(session){
+      await page.locator('.pc-call-progress').filter({hasText:'来源文件 1/1'}).waitFor();
+      const status=await api('distill/status',{job_id});
+      assert.deepEqual(status.counts,{current:1,total:1,completed:0,failed:0});
+      assert(!JSON.stringify(status).includes('回退步骤'));
+    }
     const pid=calls().at(-1).pid;
     process.kill(pid,0);
     await page.reload({waitUntil:'domcontentloaded'});

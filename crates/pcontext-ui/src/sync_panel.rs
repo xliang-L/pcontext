@@ -21,6 +21,14 @@ struct Preview {
     filtered: usize,
 }
 
+#[derive(Clone, Copy, Default, Deserialize)]
+struct SessionCounts {
+    current: usize,
+    total: usize,
+    completed: usize,
+    failed: usize,
+}
+
 fn release_example(lang: Lang) -> &'static str {
     lang.t("我们项目每次发布之前，必须先验证数据库备份能够恢复，并指定一位复核人。今天先帮我把周报排一下版。","Before every release, verify the database backup can be restored and assign a reviewer. Format today's report for me.")
 }
@@ -101,7 +109,7 @@ pub fn SyncPanel(
     let default_tool =
         saved.with_untracked(|saved| saved.enabled && saved.via_binding && saved.provider == first);
     let via = RwSignal::new(if default_tool { String::new() } else { first });
-    let max_sessions = RwSignal::new(1usize);
+    let max_sessions = RwSignal::new(None::<usize>);
     let check_again = RwSignal::new(true);
     let provider = Signal::derive(move || {
         let mut cfg = saved.get();
@@ -166,6 +174,7 @@ pub fn SyncPanel(
     };
     let pending = RwSignal::new(None::<String>);
     let phase = RwSignal::new(String::new());
+    let counts = RwSignal::new(SessionCounts::default());
     let elapsed = RwSignal::new(0_u32);
     let stopping = RwSignal::new(false);
     Effect::new(move |_| {
@@ -181,6 +190,11 @@ pub fn SyncPanel(
                         if let Some(value) = result["phase"].as_str() {
                             if pending.try_get_untracked().flatten().as_ref() == Some(&id) {
                                 phase.try_set(value.to_owned());
+                                if let Ok(snapshot) =
+                                    serde_json::from_value(result["counts"].clone())
+                                {
+                                    counts.try_set(snapshot);
+                                }
                             }
                         }
                     }
@@ -216,7 +230,7 @@ pub fn SyncPanel(
             });
         }
     });
-    let delivery = move || {
+    let delivery = move |sessions: bool| {
         let target = provider.get_untracked();
         let one_time = via.get_untracked();
         let stamp = bindings.with_untracked(|bs| {
@@ -224,13 +238,14 @@ pub fn SyncPanel(
                 .find(|b| b.harness == target.provider && b.enabled)
                 .and_then(|b| b.last_projected_at.clone())
         });
-        let job_id = if target.cli() {
+        let job_id = if sessions || target.cli() {
             window().crypto().ok().map(|crypto| crypto.random_uuid())
         } else {
             None
         };
         elapsed.set(0);
         phase.set(String::new());
+        counts.set(SessionCounts::default());
         stopping.set(false);
         pending.set(job_id.clone());
         json!({"job_id":job_id,"expected_endpoint":target.endpoint(),"expected_model":target.active_model(),
@@ -262,14 +277,10 @@ pub fn SyncPanel(
         if busy.get_untracked() || ids.is_empty() || !confirm.get_untracked() {
             return;
         }
-        let mut data = delivery();
+        let mut data = delivery(true);
         data["harnesses"] = json!(ids);
         data["rescan"] = json!(rescan.get_untracked());
-        data["max_sessions"] = json!(if provider.get_untracked().via_binding {
-            max_sessions.get_untracked()
-        } else {
-            20
-        });
+        data["max_sessions"] = json!(max_sessions.get_untracked());
         confirm.set(false);
         busy.set(true);
         result.set(None);
@@ -320,7 +331,7 @@ pub fn SyncPanel(
         via.set(target);
         source.set(String::new());
         rescan.set(false);
-        max_sessions.set(1);
+        max_sessions.set(None);
         check_again.set(true);
         trial.set(true);
         preview.set(None);
@@ -335,7 +346,7 @@ pub fn SyncPanel(
             return;
         }
         just_queued.set(false);
-        let mut data = delivery();
+        let mut data = delivery(false);
         data["text"] = json!(input.get_untracked());
         busy.set(true);
         note.set(None);
@@ -526,20 +537,28 @@ pub fn SyncPanel(
                                     <For each=move||sources.get() key=|(id,_)|id.clone() children=move|(id,name)|view!{<option value=id.clone() selected=move||source_id()==id>{name}</option>} />
                                 </select>
                                 </label>
-                                <Show when=move||provider.get().via_binding>
-                                    <select id="via-limit" aria-label=move||t("最多处理的会话数","Session limit")
-                                        disabled=move||busy.get()||confirm.get() prop:value=move||max_sessions.get().to_string()
-                                        on:change=move|ev|max_sessions.set(event_target_value(&ev).parse().unwrap_or(1))>
-                                        <option value="1">{move||t("最近 1 个","Latest 1")}</option>
-                                        <option value="5">{move||t("最多 5 个","Up to 5")}</option>
-                                        <option value="20">{move||t("最多 20 个","Up to 20")}</option>
-                                    </select>
-                                </Show>
+                                <select id="via-limit" aria-label=move||t("每个来源的会话范围","Sessions per source")
+                                    disabled=move||busy.get()||confirm.get() prop:value=move||max_sessions.get().map_or_else(||"all".to_owned(),|n|n.to_string())
+                                    on:change=move|ev|{
+                                        let value=event_target_value(&ev);
+                                        max_sessions.set((value!="all").then(||value.parse().unwrap_or(1)));
+                                        result.set(None);
+                                    }>
+                                    <option value="all">{move||t("全部会话","All sessions")}</option>
+                                    <option value="1">{move||t("最近 1 个","Latest 1")}</option>
+                                    <option value="5">{move||t("最多 5 个","Up to 5")}</option>
+                                    <option value="20">{move||t("最多 20 个","Up to 20")}</option>
+                                </select>
                                 <label class="row-start muted"><input type="checkbox" id="sync-rescan" prop:checked=move||rescan.get() disabled=move||busy.get()||confirm.get()
-                                    on:change=move|ev|rescan.set(event_target_checked(&ev)) />{move||t("包含已扫描的会话","Include previously scanned")}</label>
+                                    on:change=move|ev|{rescan.set(event_target_checked(&ev));result.set(None);} />{move||t("重新提炼已处理的内容","Reprocess existing messages")}</label>
                                 <button class="btn sm" disabled=move||busy.get()||confirm.get()||missing()||chosen().is_empty()
                                     on:click=move |_|{result.set(None);confirm.set(true);}>{move||t("模型提炼","Distill sessions")}</button>
                             </div>
+                            <div class="subtle">{move||if rescan.get(){
+                                t("将重新发送所选范围内的历史消息，保留已有审核决定。","Sends the selected history again. Existing review decisions are kept.")
+                            }else{
+                                t("首次分批补齐历史，以后只提炼新增内容。仅将有原话依据、下次仍能用到的建议送审。","Backfill history in batches, then process new messages only. Only reusable suggestions with original evidence go to review.")
+                            }}</div>
                         </Show>
                     </div>
                 }.into_any()
@@ -612,9 +631,16 @@ pub fn SyncPanel(
                     <Show when=move||provider.get().via_binding&&source_id()!=provider.get().provider>
                         <div class="feedback error">{move||t("你选择了另一个工具的会话。确认有权共享后再发送。","This sends messages from a different tool. Verify you can share them first.")}</div>
                     </Show>
-                    <p>{move||if provider.get().via_binding {
-                        if lang.get()==Lang::Zh{format!("最多处理 {} 个会话。",max_sessions.get())}else{format!("Up to {} sessions. ",max_sessions.get())}
-                    }else{t("每个来源最多 20 个会话。","Up to 20 sessions per source. ").to_owned()}}{move||t("发送近期用户原话和场景说明。若开启流程学习，还会发送允许的命令步骤和状态。跳过助手回复及检测到的密钥，仍请留意隐私和模型用量。建议和引用的原话将以明文存入本地收件箱。","Sends recent user messages and scene descriptions, plus approved command labels and outcomes if workflow learning is on. Assistant replies and detected secrets are skipped. Check privacy and model usage. Suggestions and quotes are saved locally as plaintext.")}</p>
+                    <p>{move||match (max_sessions.get(),lang.get()) {
+                        (Some(n),Lang::Zh)=>format!("每个来源最多处理 {n} 个会话。"),
+                        (Some(n),_)=>format!("Up to {n} sessions per source. "),
+                        (None,_)=>t("范围为所选来源的全部会话。","All sessions from the selected sources. ").to_owned(),
+                    }}{move||if rescan.get(){
+                        t("将重新发送历史内容。","Existing messages will be sent again. ")
+                    }else{
+                        t("首次分批补齐历史，之后只发送新增消息。旧版记录或被改写的会话可能需要重新处理。","History is processed in batches, then only new messages are sent. Legacy or rewritten sessions may be processed again. ")
+                    }}{move||t("历史越多，模型用量越大。可中途停止，下次从已完成的部分继续。","Larger histories use more model calls. Stop and resume from saved progress.")}</p>
+                    <p>{move||t("发送用户原话和场景说明，跳过助手回复和检测到的密钥。若开启流程学习，还会发送允许的命令步骤和状态。建议和引用的原话将以明文存入本地收件箱。","Sends user messages and scene descriptions, plus approved command labels and outcomes if workflow learning is on. Assistant replies and detected secrets are skipped. Suggestions and quotes are saved locally as plaintext.")}</p>
                     <div class="row-start">
                         <button class="btn sm" on:click=move |_|run()>{move||t("确认发送并提炼","Send and distill")}</button>
                         <button class="btn ghost sm" data-dismiss="" on:click=move |_|confirm.set(false)>{move||t("取消","Cancel")}</button>
@@ -630,7 +656,13 @@ pub fn SyncPanel(
                                 "verifying"=>t("正在复核原话…","Verifying evidence…"),
                                 _=>t("正在启动工具…","Starting the tool…"),
                             }};
-                            format!("{} · {step}  {} {}",provider.get().display(),elapsed.get(),t("秒","s"))
+                            let c=counts.get();
+                            let progress=if c.total==0{String::new()}else if lang.get()==Lang::Zh{
+                                format!(" · 来源文件 {}/{} · 已完成 {} · 失败 {}",c.current,c.total,c.completed,c.failed)
+                            }else{
+                                format!(" · File {}/{} · {} completed · {} failed",c.current,c.total,c.completed,c.failed)
+                            };
+                            format!("{} · {step}  {} {}{progress}",provider.get().display(),elapsed.get(),t("秒","s"))
                         }else{t("正在处理，请稍候…","Working…").to_string()}}</span>
                         <Show when=move||pending.get().is_some()>
                             <button class="btn ghost sm" disabled=move||stopping.get()||phase.get().is_empty() on:click=move |_|cancel()>{move||t("停止提炼","Stop")}</button>
@@ -642,14 +674,19 @@ pub fn SyncPanel(
                     Ok(rep)=>{
                         let count=rep.sessions_scanned;
                         let summary=if count==0 && rep.workflows_processed==0 {
-                            t("没有新的有效会话。如需重试，请勾选「包含已扫描的会话」。","No new readable sessions. Select “Include previously scanned” to retry.").to_owned()
+                            t("没有新的有效会话。","No new readable sessions.").to_owned()
                         } else if lang.get()==Lang::Zh{
-                            format!("模型完成 {} / {count} 个会话 · 脱敏 {} 处 · 跳过 {} 条重复 · 过滤 {} 条 · 新增 {} 条待审",rep.llm_succeeded_sessions,rep.secrets_scrubbed,rep.duplicates_skipped,rep.rejected,rep.candidates_queued)
+                            format!("扫描 {count} 个会话 · 完成 {} · 无新增 {} · 失败 {} · 新增 {} 条待审",rep.llm_succeeded_sessions,rep.skipped_sessions,rep.llm_failed_sessions,rep.candidates_queued)
                         }else{
-                            format!("Model completed {} / {count} sessions · {} redactions · {} duplicates · {} rejected · {} new",rep.llm_succeeded_sessions,rep.secrets_scrubbed,rep.duplicates_skipped,rep.rejected,rep.candidates_queued)
+                            format!("Scanned {count} sessions · {} completed · {} without new messages · {} failed · {} new suggestions",rep.llm_succeeded_sessions,rep.skipped_sessions,rep.llm_failed_sessions,rep.candidates_queued)
                         };
                         view!{<div class="sync-report">{summary}
-                            {(rep.workflows_processed>0||rep.filtered>0).then(||view!{<div>{t("操作流程","Workflows")} " " {rep.workflows_processed} " · " {t("未采纳","Filtered")} " " {rep.filtered}</div>})}
+                            {(count>0).then(||view!{<div class="subtle">
+                                {t("用户消息","User messages")} " " {rep.messages_sent} " · " {t("分段","Batches")} " " {rep.message_batches}
+                                " · " {t("脱敏","Redactions")} " " {rep.secrets_scrubbed} " · " {t("重复","Duplicates")} " " {rep.duplicates_skipped}
+                                " · " {t("未采纳","Filtered")} " " {rep.filtered} " · " {t("校验失败","Invalid")} " " {rep.rejected}
+                            </div>})}
+                            {(rep.workflows_processed>0).then(||view!{<div>{t("操作流程","Workflows")} " " {rep.workflows_processed}</div>})}
                             {(rep.llm_failed_sessions>0).then(||view!{<div class="feedback error">{t("部分会话提炼失败，进度已保留，请重试。","Some sessions failed. Retry to process them.")}</div>})}
                             {(!rep.warnings.is_empty()).then(|| view!{
                                 <details><summary>{t("查看采集提示","View scan warnings")} " (" {rep.warnings.len()} ")"</summary>

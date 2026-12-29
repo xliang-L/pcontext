@@ -109,7 +109,7 @@ The examples below use an installed CLI. Review targets and scenes before applyi
 | Copy a skill | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding` leaves the source independent. Sync reuses equivalent directories and links and flags differing content. Bulk takeover skips external links and differently named directories. These can still be copied. |
 | Link a source back to the library | Add `--take-over` to the previous command. PContext moves the original under `runtime/backups/skill-sources/` before linking it. Existing library contents win unless you explicitly select `--overwrite`. |
 | Update or release a skill | `pcontext skill edit review --body-file ./review.md` keeps extended metadata and scripts. `pcontext skill release "$HOME/.claude/skills/review"` restores the original source. Detach also attempts to restore managed sources. |
-| Preview with a configured local model | `pcontext sync --offline --from codex,dsh --dry-run` previews suggestions. Omit `--dry-run` to queue changes and advance cursors. `--rescan` includes recent unchanged files while retaining review decisions. |
+| Preview with a configured local model | `pcontext sync --offline --from codex,dsh --max-sessions 1 --dry-run` samples one session per source. Omit `--dry-run` to queue changes and advance progress. `--rescan` includes unchanged files while retaining review decisions. |
 | Review new or changed rules | Use `pcontext inbox list`, then `inbox approve <candidate>` or `inbox dismiss <candidate>`. Add `--update <old-id>` to keep the original ID, or `--supersede <old-id>` to archive the original and create a successor. Similarity suggestions require a human decision. |
 
 The default `coding` and `life-admin` scenes inherit `core`. Only put shared information in `core`. Static instructions use estimated token budgets per scene and tool. Items omitted from the static file may still be retrieved through authorized MCP tools. Check project diffs before committing any rules to a shared repository.
@@ -127,9 +127,15 @@ The default `coding` and `life-admin` scenes inherit `core`. Only put shared inf
 
 Codex scans filter injected AGENTS.md instructions and environment blocks while keeping user requests that follow them in the same message.
 
-Select a source and check the destination before confirming. A connected tool starts with one changed session. In the console you can raise this to 5 or 20. Other modes default to 20 changed sessions per source. Each model call includes up to 80 recent, whole user messages within 14,000 bytes. Assistant replies and messages flagged by the local secret filter are skipped. Session scans save valid suggestions in the **plaintext inbox**. The CLI flag `--dry-run` previews them without saving or advancing progress. It still calls the model.
+Manual distillation defaults to **All sessions**. Check both the source and the model before confirming. PContext works through the selected history in batches of 20 files, including archived Codex sessions. To try a smaller sample, select 1, 5 or 20 recent sessions or pass `--max-sessions 1`. Scheduled scans still require opt-in and process at most one changed session through a connected tool, or 20 per source in other modes.
 
-The model decides what to keep, how to write it, the type of suggestion and its scene. The service checks the format, scene and exact quote against messages actually sent. Unverified suggestions are discarded. Missing configuration, connection errors or invalid JSON never trigger keyword extraction. Failed sessions can be retried. A matching quote does not guarantee a correct interpretation. Check the scope, speaker and any later corrections.
+Long sessions are processed chronologically in windows of at most 80 whole user messages and 14,000 bytes. Up to four short messages at the end of a window may serve as context for corrections or withdrawals. They become eligible evidence in the next window. Assistant replies and locally flagged messages are skipped. If a single instruction exceeds the byte budget, the scan warns and skips it and preceding unprocessed messages to avoid applying a preference that may have been withdrawn. [Reader limits](HARNESS-ADAPTERS.md) also apply.
+
+Each successful window saves progress. Run again to resume after a stop or failure. Unchanged files are skipped and appending only assistant replies does not trigger model extraction. Only new user messages are processed on append. A full backfill rechecks legacy file-only cursors once. Rewritten, rewound or moved files may be processed again. **Reprocess existing messages** or `--rescan` explicitly revisits the selected history while retaining previous review decisions.
+
+Suggestions need an exact quote and a concrete effect on a future task. The model should return no suggestions when it finds no reusable preference, project rule or repeatable workflow. Independent review assesses usefulness when enabled. Otherwise the first model call makes that decision. Incomplete validation leaves the window available for retry. Check suggestions before approving them because a matching quote does not guarantee correct interpretation.
+
+Session scans save suggestions and quotes in the local **plaintext inbox**. Longer histories may require many model calls. CLI `--dry-run` still sends messages to the model but saves no proposals or progress.
 
 <details>
 <summary>Reproduce the local model demo on an Apple silicon Mac</summary>
@@ -143,7 +149,7 @@ mlx_lm.server --model mlx-community/Qwen3-4B-Instruct-2507-4bit   --host 127.0.0
 Choose the MLX preset with `http://127.0.0.1:8080/v1` and `default_model`. Adapt the port and model to your running server. To preview recent sessions from an initialized profile, you can also use another terminal.
 
 ```bash
-PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model pcontext sync --use-env --offline --from codex --dry-run
+PCONTEXT_LLM_BASE_URL=http://127.0.0.1:8080/v1 PCONTEXT_LLM_MODEL=default_model pcontext sync --use-env --offline --from codex --max-sessions 1 --dry-run
 ```
 
 `--use-env` reads the provider environment for this invocation. `--offline` requires a loopback URL. Redirects are disabled. Check that the local service itself does not forward data elsewhere. Use `Ctrl+C` to stop the model server.
