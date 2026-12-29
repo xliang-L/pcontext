@@ -96,6 +96,19 @@ def test(root):
     assert cli("distill","--provider","codex","--test")["reply"]=="OK"
     print("OK detached mount cannot run and standalone CLI remains an explicit choice")
 
+    cli("scene","delete","life-admin")
+    custom = cli("scene","add","--name","旅行摄影","--description","出行拍摄计划与摄影偏好")
+    cli("attach","codex","--scenes",custom["id"])
+    photo_quote="每次出行拍摄前先检查存储卡和电池。"
+    result=cli("distill","--via","codex",mode="custom-scene",data=photo_quote)
+    assert result["candidates"][0]["scenes"]==[custom["id"]]
+    assert all(x["scenes"]==[custom["id"]] for x in calls()[-2:])
+    mismatch = cli("distill","--via","codex",mode="custom-scene-mismatch",data=photo_quote)
+    assert mismatch["filtered"] == 1 and not mismatch["candidates"]
+    cli("distill","--via","codex",mode="custom-scene-omitted",data=photo_quote,failure=True)
+    assert cli("distill","--via","codex",mode="out-of-scope",data=photo_quote)["rejected"]==1
+    print("OK custom scene name, scope and ID reach the mounted client, removed presets rejected")
+
     # The T3 install path is data, never an arbitrary program supplied by the user interface.
     os_id={"darwin":"darwin","linux":"linux"}.get(sys.platform)
     arch={"arm64":"arm64","aarch64":"arm64","x86_64":"x64"}.get(platform.machine())

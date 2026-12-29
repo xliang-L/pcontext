@@ -92,14 +92,25 @@ def verify(package, home, shared, helper, output):
         with client.open(ticket, timeout=5) as response:
             assert b'.wasm' in response.read()
 
-        def request(path, body=None):
+        def request(path, body=None, method=None):
             req = urllib.request.Request(base + '/api/' + path,
                 data=None if body is None else json.dumps(body).encode(),
+                method=method,
                 headers={'Content-Type': 'application/json'})
             with client.open(req, timeout=6) as response:
                 return json.load(response)
 
         assert request('overview')['home'] == str(store)
+        created = request('scenes', {'name': '旅行摄影', 'inherits': ['core']})['scene']
+        key = created['id']
+        assert created['defaults']['vault_access'] == 'deny'
+        renamed = request('scenes/' + key, {'name': '出行摄影', 'expected': created}, 'PUT')['scene']
+        assert renamed['id'] == key and renamed['inherits'] == ['core']
+        assert next(s for s in json.loads(run('--json', 'scene', 'list')) if s['id'] == key) == renamed
+        assert request('scenes/' + key + '/usage')['references'] == []
+        assert request('scenes/' + key, renamed, 'DELETE')['deleted']
+        assert not any(s['id'] == key for s in request('scenes')['scenes'])
+        print('OK packaged scene create, rename, CLI round trip and guarded deletion')
         run('methodology', 'add', '--title', 'Packaging audit', '--body', 'Confirm the desktop fixture marker.')
         report = request('harnesses/codex/attach', {'scenes': ['coding'], 'vault': 'deny', 'recall': True})['report']
         settings = request('settings')

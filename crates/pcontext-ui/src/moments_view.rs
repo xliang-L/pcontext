@@ -169,9 +169,9 @@ impl Desk {
         self.scenes.with_untracked(|list| {
             list.iter()
                 .find(|s| s.id == "life-admin")
-                .or_else(|| list.first())
+                .or_else(|| list.iter().find(|s| s.id == "core"))
                 .map(|s| s.id.clone())
-                .unwrap_or_else(|| "life-admin".into())
+                .unwrap_or_else(|| "core".into())
         })
     }
     fn fresh(self) {
@@ -524,7 +524,7 @@ fn Requests(d: Desk) -> impl IntoView {
                 };
                 view!{
                     <div class="card life-request">
-                        <strong>{req.harness}" · "{req.scene}" · "{move||t("申请查看个人记忆","Memory request")}</strong>
+                        <strong>{req.harness}" · "{crate::scenes::display_names(std::slice::from_ref(&req.scene))}" · "{move||t("申请查看个人记忆","Memory request")}</strong>
                         <p>{req.reason}</p>
                         <p class="muted">{move||t("查询内容","Query")}" · "{req.query}</p>
                         <p>{move||t("最多选择三条，仅发送下方文字。照片、标签和原话不发送。","Share up to three entries once. Only the text below is sent. Photos, tags and quotes stay private.")}</p>

@@ -90,7 +90,7 @@ pub(super) fn Details(d: Desk) -> impl IntoView {
                         })}
                         <div class="life-meta life-source"><span>{source}</span>
                             {origin.verified.then(||view!{<span class="pill ok">{t("模型已复核","Model reviewed")}</span>})}
-                            <span>{row.scene.clone()}" · "{status}</span></div>
+                            <span>{crate::scenes::display_names(std::slice::from_ref(&row.scene))}" · "{status}</span></div>
                         <div class="row life-modal-actions">
                             <button class="btn ghost sm life-remove" on:click=move |_|confirm.set(true)>{if row.pending{t("忽略","Dismiss")}else{t("删除记忆","Delete memory")}}</button>
                             <button class="btn sm" on:click=move |_|{if let Some(row)=d.row(&key){d.detail.set(String::new());d.edit.set(Some(Edit{row,preview:None}));}}>{note}</button>
@@ -349,14 +349,15 @@ pub(super) fn Editor(d: Desk) -> impl IntoView {
                     </div>
                 </Show>
                 <div class="life-pair">
-                    <label class="field-group">{move||t("所属场景","Scene")}
+                    <div class="field-group">
+                        <div class="scene-field-head"><label for="life-scene">{move||t("所属场景","Scene")}</label><crate::scenes::NewScene/></div>
                         <select id="life-scene" prop:value=move||data.with(|r|r.scene.clone()) on:change=move|ev|data.update(|r|r.scene=event_target_value(&ev))>
                             {move||d.scenes.get().into_iter().map(|s|{
                                 let key=s.id.clone();
-                                view!{<option value=s.id.clone() selected=move||data.with(|r|r.scene==key)>{s.name}" · "{s.id.clone()}</option>}
+                                view!{<option value=s.id.clone() selected=move||data.with(|r|r.scene==key)>{s.display(d.lang)}</option>}
                             }).collect_view()}
                         </select>
-                    </label>
+                    </div>
                     <label class="field-group">{move||t("Agent 权限","Agent access")}
                         <select id="life-policy" prop:value=move||data.with(|r|r.policy.clone()) on:change=move|ev|data.update(|r|r.policy=event_target_value(&ev))>
                             {[("deny","仅自己","Only me"),("metadata-only","仅计入目录数量","Count only"),("ask-each-time","可逐次申请文字","Request text each time")].into_iter().map(|(id,a,b)|view!{

@@ -235,7 +235,8 @@ enum Commands {
 enum SceneAction {
     List,
     Add {
-        id: String,
+        /// Optional stable ID. Omit it to derive one from the name.
+        id: Option<String>,
         #[arg(long)]
         name: String,
         #[arg(long, default_value = "")]
@@ -246,6 +247,23 @@ enum SceneAction {
         token_budget: usize,
         #[arg(long, value_enum, default_value_t = VaultArg::Deny)]
         vault: VaultArg,
+    },
+    /// Rename or reconfigure a scene without changing its stable ID or mounts.
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long, value_delimiter = ',', conflicts_with = "clear_inherits")]
+        inherits: Option<Vec<String>>,
+        /// Make this scene independent of its parents.
+        #[arg(long)]
+        clear_inherits: bool,
+        #[arg(long)]
+        token_budget: Option<usize>,
+        #[arg(long, value_enum)]
+        vault: Option<VaultArg>,
     },
     Delete {
         id: String,
@@ -681,6 +699,9 @@ struct AttachArgs {
     /// Vault access policy for this binding
     #[arg(long, value_enum, default_value_t = VaultArg::Deny)]
     vault: VaultArg,
+    /// Explicitly grant only these directly mounted scenes when vault access is enabled.
+    #[arg(long, value_delimiter = ',')]
+    vault_scenes: Option<Vec<String>>,
     /// Max static prompt tokens compiled into instructions (preserves existing binding setting if omitted)
     #[arg(long)]
     max_tokens: Option<usize>,
@@ -975,7 +996,12 @@ fn main() -> Result<()> {
                     if created { "Initialized" } else { "Verified" },
                     store.root().display()
                 );
-                println!("Starter scenes: core, coding, life-admin");
+                let ids = store
+                    .list_scenes()?
+                    .into_iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>();
+                println!("Scenes: {}", ids.join(", "));
                 println!("FTS5 index ready ({indexed} active items).");
             }
         }
@@ -1250,6 +1276,8 @@ fn main() -> Result<()> {
                 token_budget,
                 vault,
             } => {
+                let name = name.trim().to_owned();
+                let id = id.unwrap_or_else(|| slugify(&name));
                 let scene = Scene {
                     id: id.clone(),
                     name,
@@ -1265,6 +1293,47 @@ fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&scene)?);
                 } else {
                     println!("Saved scene '{id}' at {}", path.display());
+                }
+            }
+            SceneAction::Edit {
+                id,
+                name,
+                description,
+                inherits,
+                clear_inherits,
+                token_budget,
+                vault,
+            } => {
+                let current = store.get_scene(&id)?;
+                let mut next = current.clone();
+                if let Some(name) = name {
+                    next.name = name.trim().to_owned();
+                }
+                if let Some(desc) = description {
+                    next.description = desc.trim().to_owned();
+                }
+                if let Some(parents) = inherits {
+                    next.inherits = parents;
+                }
+                if clear_inherits {
+                    next.inherits.clear();
+                }
+                if let Some(tokens) = token_budget {
+                    next.token_budget = tokens;
+                }
+                if let Some(limit) = vault {
+                    next.defaults.vault_access = limit.into();
+                }
+                if next != current {
+                    store.update_scene(&next, &current)?;
+                }
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&next)?);
+                } else {
+                    println!(
+                        "Scene '{id}' · {} · {} tokens · vault {}",
+                        next.name, next.token_budget, next.defaults.vault_access
+                    );
                 }
             }
             SceneAction::Delete { id } => {
@@ -2307,7 +2376,14 @@ fn main() -> Result<()> {
             let mut binding = store.get_binding(&args.harness).unwrap_or_else(|_| {
                 HarnessBinding::new(args.harness.clone(), args.scenes.clone(), args.vault.into())
             });
-            binding.scenes = args.scenes;
+            if let Some(grants) = &args.vault_scenes {
+                if matches!(args.vault, VaultArg::Deny)
+                    || grants.iter().any(|id| !args.scenes.contains(id))
+                {
+                    bail!("--vault-scenes requires an enabled --vault policy and a subset of --scenes");
+                }
+            }
+            binding.set_scene_scope(args.scenes, args.vault.into(), args.vault_scenes);
             if let Some(v) = args.recall {
                 binding.recall = v;
             }
@@ -2316,12 +2392,6 @@ fn main() -> Result<()> {
                     bail!("--learn-workflows true requires --recall true")
                 }
                 binding.learn_workflows = v;
-            }
-            binding.vault.policy = args.vault.into();
-            if binding.vault.policy == VaultAccess::Deny {
-                binding.vault.allowed_scenes.clear();
-            } else if binding.vault.allowed_scenes.is_empty() {
-                binding.vault.allowed_scenes = binding.scenes.clone();
             }
             if let Some(max_tok) = args.max_tokens {
                 binding.projection.max_static_tokens = max_tok.clamp(200, 16_000);

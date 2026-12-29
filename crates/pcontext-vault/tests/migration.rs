@@ -313,3 +313,73 @@ fn transfer_does_not_hide_changes_made_after_inspection() {
     assert_eq!(store.get_scene("coding").unwrap().name, "My modified scene");
     assert!(!store.root().join("library").exists());
 }
+
+#[test]
+fn custom_scene_dependencies_remain_private_and_deletions_survive_transfer() {
+    use pcontext_vault::moments::{Moment, MomentBody};
+    let temp = TempDir::new().unwrap();
+    let store = PContextStore::new(temp.path().join("source"));
+    store.init().unwrap();
+    let mut custom = store.get_scene("life-admin").unwrap();
+    custom.name = "胶片摄影".into();
+    custom.id = "film".into();
+    store.create_scene(&custom).unwrap();
+    for id in ["coding", "life-admin"] {
+        store.delete_scene(id).unwrap();
+    }
+    let vault = VaultStore::init_with_passphrase(&store, "scene-test-only").unwrap();
+    vault
+        .put_record(
+            "hidden-key",
+            VaultItemKind::Preference,
+            "private label",
+            &["film".into()],
+            VaultAccess::Deny,
+            [("preference".into(), "private content".into())].into(),
+            None,
+        )
+        .unwrap();
+    for pending in [false, true] {
+        let mut photo = Moment::new(
+            "film".into(),
+            MomentBody {
+                title: "private trip".into(),
+                story: format!("distinct photo story {pending}"),
+                ..Default::default()
+            },
+            Default::default(),
+        );
+        photo.pending = pending;
+        vault.save_moment(photo, Vec::new()).unwrap();
+    }
+    store
+        .create_skill("shoot", "外拍流程", &["film".into()], "test")
+        .unwrap();
+    let output = temp.path().join("custom.pctx.enc");
+    export(&store, Some(&vault), "scene-backup-only", &output).unwrap();
+    drop(vault);
+    let dest = temp.path().join("restored");
+    import(&output, &dest, "scene-backup-only", false).unwrap();
+    for profile in [store, PContextStore::new(dest)] {
+        profile.init().unwrap();
+        assert_eq!(profile.list_scenes().unwrap().len(), 2);
+        assert_eq!(profile.get_scene("film").unwrap(), custom);
+        assert_eq!(
+            profile.find_scene_references("film").unwrap(),
+            ["skill:shoot", "vault:1", "moments:2"]
+        );
+        assert!(matches!(
+            profile.delete_scene("film"),
+            Err(pcontext_core::CoreError::SceneInUse { .. })
+        ));
+        profile.delete_skill("shoot").unwrap();
+        assert!(matches!(
+            VaultStore::delete_scene_if_unused(&profile, "film"),
+            Err(pcontext_core::CoreError::SceneInUse { .. })
+        ));
+        assert_eq!(
+            profile.find_scene_references("film").unwrap(),
+            ["vault:1", "moments:2"]
+        );
+    }
+}

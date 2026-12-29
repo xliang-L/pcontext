@@ -82,6 +82,7 @@ class Handler(http.BaseHTTPRequestHandler):
                     {
                         "index": 0,
                         "supported": True,
+                        **({"scene_match": True} if "scene_match" in wire else {}),
                         "classification": "durable",
                         "trigger": "",
                         "except": "",

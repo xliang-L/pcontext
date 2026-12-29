@@ -38,6 +38,13 @@ pub fn AgentFilesView(
     let (confirm_detach, set_confirm_detach) = signal(false);
     let (absorb_scene, set_absorb_scene) = signal("coding".to_string());
 
+    Effect::new(move |_| {
+        let list = scenes.get();
+        if !list.is_empty() && !list.iter().any(|s| s.id == absorb_scene.get_untracked()) {
+            set_absorb_scene.set(crate::scenes::work_default(&list));
+        }
+    });
+
     let load_files = move || {
         spawn_local(async move {
             if let Ok(resp) = Request::get("/api/agent-files").send().await {
@@ -494,14 +501,15 @@ pub fn AgentFilesView(
                                         </div>
                                         <p class="subtle">{move||t("只更新当前文件，保留手写规则。不会更改全局授权。","Updates only this file, preserving your rules and global permissions.")}</p>
                                         <div class="chips">
-                                            <For each=move||scenes.get() key=|s|s.id.clone() children=move|s|{
+                                            <For each=move||scenes.get() key=SceneDto::key children=move|s|{
                                                 let id=s.id.clone();let choose=s.id.clone();
                                                 view!{<button class=move||if project_scenes.get().contains(&id){"chip selected"}else{"chip"}
                                                     on:click=move |_|{
                                                         set_project_scenes.update(|list|if list.contains(&choose){list.retain(|s|s!=&choose)}else{list.push(choose.clone());});
                                                         set_previewing.set(false);set_diff_preview.set(None);
-                                                    }>{s.id}</button>}
+                                                    }>{s.display(lang)}</button>}
                                             }/>
+                                            <crate::scenes::NewScene/>
                                         </div>
                                         <div class="row-start" style="margin-top:12px">
                                             <span class="subtle">"Tokens"</span>
@@ -646,10 +654,10 @@ pub fn AgentFilesView(
                                             >
                                                 <For
                                                     each=move || scenes.get()
-                                                    key=|s| s.id.clone()
+                                                    key=SceneDto::key
                                                     children=move |s| {
                                                         let val = s.id.clone();
-                                                        let id=val.clone(); view! { <option value=val selected=move||absorb_scene.get()==id>{s.id}</option> }
+                                                        let id=val.clone(); view! { <option value=val selected=move||absorb_scene.get()==id>{s.display(lang)}</option> }
                                                     }
                                                 />
                                             </select>
@@ -681,7 +689,7 @@ pub fn AgentFilesView(
                                             <strong style="font-size:13px;">
                                                 {move || t("PContext 场景托管块（只读预览）", "PContext Managed Block (Read-only)")}
                                             </strong>
-                                            <span class="pill ok">{format!("scenes: {}", managed_scenes.join(", "))}</span>
+                                            <span class="pill ok">{crate::scenes::display_names(&managed_scenes)}</span>
                                         </div>
                                         <div class="code-block">{block}</div>
                                     </div>

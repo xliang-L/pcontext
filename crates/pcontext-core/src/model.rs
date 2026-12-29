@@ -252,13 +252,13 @@ pub enum WritePolicy {
     Propose,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct SceneDefaults {
     #[serde(default)]
     pub vault_access: VaultAccess,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Scene {
     pub id: String,
     pub name: String,
@@ -474,6 +474,26 @@ fn default_profile() -> String {
 }
 
 impl HarnessBinding {
+    /// Changing ordinary mounts must not resurrect a revoked private grant.
+    /// Only the initial opt-in or an explicit list can grant new scenes.
+    pub fn set_scene_scope(
+        &mut self,
+        scenes: Vec<String>,
+        policy: VaultAccess,
+        allowed: Option<Vec<String>>,
+    ) {
+        if policy == VaultAccess::Deny {
+            self.vault.allowed_scenes.clear();
+        } else if let Some(allowed) = allowed {
+            self.vault.allowed_scenes = allowed;
+        } else if self.vault.policy == VaultAccess::Deny {
+            self.vault.allowed_scenes = scenes.clone();
+        }
+        self.vault.allowed_scenes.retain(|id| scenes.contains(id));
+        self.scenes = scenes;
+        self.vault.policy = policy;
+    }
+
     pub fn new(harness: impl Into<String>, scenes: Vec<String>, vault: VaultAccess) -> Self {
         let allowed_scenes = match vault {
             VaultAccess::Deny => Vec::new(),

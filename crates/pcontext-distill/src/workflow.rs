@@ -167,6 +167,7 @@ pub(crate) fn learn(flow: &Workflow, model: &LlmDistillConfig) -> Result<Option<
             &data,
             std::slice::from_mut(&mut row),
             Some(&flow.project),
+            false,
         )?[0]
         {
             return Ok(None);

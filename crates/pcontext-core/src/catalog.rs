@@ -5,6 +5,61 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// A missing vault is normal. An unreadable one must block deletion, even
+// while locked. Neither this check nor the agent directory needs plaintext.
+fn open_catalog(store: &PContextStore) -> rusqlite::Result<Option<Connection>> {
+    let path = store.vault_dir().join("vault.enc.db");
+    if path.is_symlink() || store.vault_dir().is_symlink() {
+        return Err(rusqlite::Error::InvalidPath(path));
+    }
+    match path.try_exists() {
+        Ok(false) => return Ok(None),
+        Ok(true) if path.is_file() => {}
+        _ => return Err(rusqlite::Error::InvalidPath(path)),
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_millis(100))?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; BEGIN;")?;
+    Ok(Some(conn))
+}
+
+fn has_moments(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_moments')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Owner-only deletion checks include private and pending records. Only
+/// counts leave SQLite. These must never enter the tool-facing directory.
+pub(crate) fn private_references(
+    store: &PContextStore,
+    id: &str,
+    refs: &mut Vec<String>,
+) -> rusqlite::Result<()> {
+    let Some(conn) = open_catalog(store)? else {
+        return Ok(());
+    };
+    let count: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM vault_items WHERE EXISTS (SELECT 1 FROM json_each(vault_items.scenes_json) WHERE value=?1)",
+        [id], |row| row.get(0))?;
+    if count > 0 {
+        refs.push(format!("vault:{count}"));
+    }
+    if has_moments(&conn)? {
+        let count: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM personal_moments WHERE scene=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if count > 0 {
+            refs.push(format!("moments:{count}"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AssetCount {
     pub kind: String,
@@ -34,16 +89,9 @@ impl Catalog {
 
     fn read(store: &PContextStore) -> rusqlite::Result<Self> {
         let mut catalog = Self::default();
-        let path = store.vault_dir().join("vault.enc.db");
-        if !path.is_file() {
+        let Some(conn) = open_catalog(store)? else {
             return Ok(catalog);
-        }
-        if path.is_symlink() {
-            return Err(rusqlite::Error::InvalidPath(path));
-        }
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(std::time::Duration::from_millis(100))?;
-        conn.execute_batch("PRAGMA trusted_schema=OFF; BEGIN;")?;
+        };
         let mut stmt = conn.prepare(
             "SELECT kind, scenes_json, policy,
             blob_mime IN ('image/jpeg','image/png','image/webp') FROM vault_items
@@ -66,7 +114,7 @@ impl Catalog {
         }
         // Older vaults gain this table on first unlock. Read-only discovery
         // must neither migrate a database nor require a passphrase.
-        if conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_moments')", [], |r|r.get::<_,bool>(0))? {
+        if has_moments(&conn)? {
             let mut stmt = conn.prepare(
                 "SELECT scene, policy FROM personal_moments
                 WHERE status='saved' AND policy IN ('ask-each-time','metadata-only')",

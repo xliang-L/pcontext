@@ -220,8 +220,12 @@ impl PContextStore {
             write_atomic(&self.config_path(), toml::to_string_pretty(&cfg)?)?;
         }
 
-        // Seed starter scenes only if missing
+        // Optional presets are first-run examples. An existing library may
+        // intentionally contain only core, including after an import.
         for scene in starter_scenes() {
+            if already_initialized && scene.id != "core" {
+                continue;
+            }
             let path = self.scenes_dir().join(format!("{}.toml", scene.id));
             if !path.exists() {
                 fs::write(path, toml::to_string_pretty(&scene)?)?;
@@ -272,16 +276,34 @@ impl PContextStore {
     }
 
     pub fn create_scene(&self, scene: &Scene) -> Result<PathBuf> {
-        self.write_scene(scene, true)
+        self.write_scene(scene, true, None)
     }
 
     pub fn save_scene(&self, scene: &Scene) -> Result<PathBuf> {
-        self.write_scene(scene, false)
+        self.write_scene(scene, false, None)
     }
 
-    fn write_scene(&self, scene: &Scene, exclusive: bool) -> Result<PathBuf> {
+    /// Editors must not resurrect a deleted scene or overwrite a newer permission change.
+    pub fn update_scene(&self, scene: &Scene, expected: &Scene) -> Result<PathBuf> {
+        self.write_scene(scene, false, Some(expected))
+    }
+
+    fn write_scene(
+        &self,
+        scene: &Scene,
+        exclusive: bool,
+        expected: Option<&Scene>,
+    ) -> Result<PathBuf> {
         validate_id(&scene.id)?;
         let _guard = self.lock("scenes")?;
+        if let Some(previous) = expected {
+            if self.get_scene(&scene.id)? != *previous {
+                return Err(CoreError::Conflict(
+                    "场景已变更，请重新打开后编辑 / Scene changed. Reopen it before editing."
+                        .into(),
+                ));
+            }
+        }
         if scene.name.trim().is_empty() || (scene.id == "core" && !scene.inherits.is_empty()) {
             return Err(CoreError::Conflict(
                 "Scene needs a name and core must have no parents".into(),
@@ -316,13 +338,28 @@ impl PContextStore {
     }
 
     pub fn find_scene_references(&self, id: &str) -> Result<Vec<String>> {
+        self.scene_references(id, false)
+    }
+
+    /// Show identifiable, non-private entries in the owner's deletion preview.
+    /// CLI diagnostics and conflicts continue to use stable IDs.
+    pub fn scene_reference_labels(&self, id: &str) -> Result<Vec<String>> {
+        self.scene_references(id, true)
+    }
+
+    fn scene_references(&self, id: &str, show_titles: bool) -> Result<Vec<String>> {
+        validate_id(id)?;
         let mut refs = Vec::new();
         for s in self.list_scenes()? {
             if s.id != id && s.inherits.iter().any(|p| p == id) {
                 refs.push(format!("scene:{}", s.id));
             }
         }
-        for project in self.load_config()?.projects {
+        let cfg = self.load_config()?;
+        if cfg.default_scene == id {
+            refs.push("default:default_scene".into());
+        }
+        for project in cfg.projects {
             if project.scenes.iter().any(|s| s == id) {
                 refs.push(format!("project:{}", project.path.display()));
             }
@@ -336,12 +373,18 @@ impl PContextStore {
         }
         for item in self.list_context_items(None)? {
             if item.scenes.iter().any(|sc| sc == id) {
-                refs.push(format!("{}:{}", item.kind, item.id));
+                let label = if show_titles { item.title } else { item.id };
+                refs.push(format!("{}:{label}", item.kind));
             }
         }
         for candidate in self.list_inbox(true)? {
             if candidate.scenes.iter().any(|sc| sc == id) {
-                refs.push(format!("inbox:{}", candidate.id));
+                let label = if show_titles && !candidate.is_vault_hint {
+                    candidate.title
+                } else {
+                    candidate.id
+                };
+                refs.push(format!("inbox:{label}"));
             }
         }
         for sk in self.list_skills()? {
@@ -349,17 +392,38 @@ impl PContextStore {
                 refs.push(format!("skill:{}", sk.name));
             }
         }
+        crate::catalog::private_references(self, id, &mut refs)?;
         Ok(refs)
     }
 
     pub fn delete_scene(&self, id: &str) -> Result<bool> {
+        self.delete_scene_checked(id, None)
+    }
+
+    pub fn delete_scene_checked(&self, id: &str, expected: Option<&Scene>) -> Result<bool> {
         self.ensure_initialized()?;
         validate_id(id)?;
-        let _guard = self.lock("scenes")?;
         if id == "core" {
-            return Err(CoreError::InvalidId(
-                "cannot delete built-in 'core' scene".into(),
+            return Err(CoreError::Conflict(
+                "基础场景可改名，不能删除 / The core scene can be renamed but cannot be deleted."
+                    .into(),
             ));
+        }
+        // Follow migration's lock order. Recheck all references at commit time,
+        // including concurrent project, approval and private record writes.
+        let _settings = self.lock("settings")?;
+        let _review = self.lock("review")?;
+        let _skills = self.lock("skills")?;
+        let _vault = self.lock("vault-write")?;
+        let _scenes = self.lock("scenes")?;
+        let _bindings = self.lock("bindings")?;
+        let _content = self.lock("content-write")?;
+        if let Some(previous) = expected {
+            if self.get_scene(id)? != *previous {
+                return Err(CoreError::Conflict(
+                    "Scene changed. Review it again.".into(),
+                ));
+            }
         }
         let refs = self.find_scene_references(id)?;
         if !refs.is_empty() {
@@ -583,8 +647,8 @@ impl PContextStore {
         self.ensure_initialized()?;
         validate_id(name)?;
         guidance.validate()?;
-        self.validate_scenes(scenes)?;
         let _guard = self.lock("skills")?;
+        self.validate_scenes(scenes)?;
         let skill_dir = self.skills_dir().join(name);
         if skill_dir.is_symlink() || self.list_skills()?.iter().any(|s| s.name == name) {
             return Err(CoreError::Conflict(format!(
@@ -671,6 +735,10 @@ impl PContextStore {
         self.ensure_initialized()?;
         validate_id(&binding.harness)?;
         let _guard = self.lock("bindings")?;
+        self.validate_scenes(&binding.scenes)?;
+        if !binding.vault.allowed_scenes.is_empty() {
+            self.validate_scenes(&binding.vault.allowed_scenes)?;
+        }
         let path = self
             .bindings_dir()
             .join(format!("{}.toml", binding.harness));
@@ -735,6 +803,7 @@ impl PContextStore {
         self.ensure_initialized()?;
         let _guard = self.lock("content-write")?;
         validate_id(&candidate.id)?;
+        self.validate_scenes(&candidate.scenes)?;
         candidate.guidance.validate()?;
         crate::scrubber::validate_plaintext(&[
             &candidate.title,
@@ -1009,6 +1078,20 @@ impl PContextStore {
         write_atomic(&path, toml::to_string_pretty(&cand)?)?;
         Ok(())
     }
+}
+
+/// A changed label or description changes model routing even when the ID,
+/// limits and mounts stay the same.
+pub fn uses_starter_descriptions(scenes: &[Scene]) -> bool {
+    let defaults = starter_scenes();
+    scenes.len() == defaults.len()
+        && defaults.iter().all(|default| {
+            scenes.iter().any(|scene| {
+                scene.id == default.id
+                    && scene.name == default.name
+                    && scene.description == default.description
+            })
+        })
 }
 
 fn starter_scenes() -> Vec<Scene> {

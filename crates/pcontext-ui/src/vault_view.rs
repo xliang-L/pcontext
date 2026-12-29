@@ -118,7 +118,7 @@ pub fn VaultView(
     let (rec_id, set_rec_id) = signal(String::new());
     let (rec_kind, set_rec_kind) = signal("account".to_string());
     let (rec_label, set_rec_label) = signal(String::new());
-    let (rec_scenes, set_rec_scenes) = signal(vec![String::from("life-admin")]);
+    let (rec_scenes, set_rec_scenes) = signal(Vec::<String>::new());
     let (rec_policy, set_rec_policy) = signal("ask-each-time".to_string());
     let (rec_notes, set_rec_notes) = signal(String::new());
     let (rec_rows, set_rec_rows) = signal(template("account"));
@@ -360,7 +360,7 @@ pub fn VaultView(
                                             </div>
                                             <div class="vault-readers">{move||binding_budgets.with(|b|tool_visibility(&item_policy,&item_scenes,b,lang.get()))}</div>
                                             <div class="subtle mono">
-                                                {v.scenes.join(" · ")}
+                                                {crate::scenes::display_names(&v.scenes)}
                                                 {(!v.field_names.is_empty()).then(|| format!(" · {} {}", t("字段","Fields"),v.field_names.iter().map(|k|field_label(k,lang.get())).collect::<Vec<_>>().join(", ")))}
                                                 {if v.has_blob {
                                                     format!(" · {} ({} B)", v.blob_filename.unwrap_or_default(), v.blob_size.unwrap_or(0))
@@ -609,16 +609,17 @@ pub fn VaultView(
                                 </select>
                             </div>
                             <div class="field-group">
-                                <label class="field-label">{move||t("所属场景与权限上限","Scenes and access limits")}</label>
+                                <div class="scene-field-head"><span class="field-label">{move||t("所属场景与权限上限","Scenes and access limits")}</span><crate::scenes::NewScene/></div>
                                 <div class="vault-scene-picker">
-                                    <For each=move||scenes.get() key=|s|format!("{}:{}",s.id,s.defaults.vault_access) children=move|s|{
+                                    <For each=move||scenes.get() key=SceneDto::key children=move|s|{
                                         let id=s.id.clone();
                                         let selected=Signal::derive(move||rec_scenes.with(|v|v.contains(&id)));
                                         let click=s.id.clone();
+                                        let display=s.display(lang);
                                         view!{
                                             <button class="chip" class:selected=move||selected.get() aria-pressed=move||selected.get() on:click=move |_|set_rec_scenes.update(|v|{
                                                 if v.contains(&click){v.retain(|key|key!=&click)}else{v.push(click.clone())}
-                                            })>{s.id}" · "{move||super::vault_policy_badge(&s.defaults.vault_access,lang.get())}</button>
+                                            })>{display}" · "{move||super::vault_policy_badge(&s.defaults.vault_access,lang.get())}</button>
                                         }
                                     }/>
                                 </div>
