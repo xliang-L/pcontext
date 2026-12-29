@@ -20,6 +20,7 @@ pub struct DiscoveredExternalSkill {
     pub display_path: String,
     pub already_in_pcontext: bool,
     pub is_pcontext_symlink: bool,
+    pub can_take_over: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,7 +80,7 @@ pub fn scan_external_skills(
                 continue;
             }
             let skill_md = dir_path.join("SKILL.md");
-            if !skill_md.is_file() {
+            if skill_md.is_symlink() || !skill_md.is_file() {
                 continue;
             }
             let Ok(raw) = fs::read_to_string(&skill_md) else {
@@ -109,6 +110,7 @@ pub fn scan_external_skills(
 
             sources.insert(canon, discovered.len());
             discovered.push(DiscoveredExternalSkill {
+                can_take_over: can_take_over(&dir_path, &skill_id(&meta.name)),
                 already_in_pcontext: canonical_names.contains(&skill_id(&meta.name)),
                 name: meta.name,
                 description: meta.description,
@@ -162,6 +164,10 @@ fn invalid(msg: impl Into<String>) -> AdapterError {
     AdapterError::InvalidConfig("adopt-skill".into(), msg.into())
 }
 
+fn can_take_over(source: &Path, name: &str) -> bool {
+    !source.is_symlink() && source.file_name().is_some_and(|n| n == name)
+}
+
 /// Copy by default. Explicit takeover backs up the source and replaces it with a link.
 /// Re-use an existing canonical bundle unless overwrite was explicitly chosen.
 pub fn adopt_skills(
@@ -172,6 +178,10 @@ pub fn adopt_skills(
     overwrite: bool,
     take_over: bool,
 ) -> Result<AdoptSkillsReport> {
+    let mut op = pcontext_core::operations::Operation::start(
+        store,
+        if take_over { "takeover" } else { "adopt" },
+    );
     let _lock = store.lock("skills")?;
     let root = store.skills_dir().canonicalize()?;
     let allowed: HashSet<_> = scan_external_skills(store, registry, home_dir)
@@ -213,7 +223,10 @@ pub fn adopt_skills(
                 dest.display()
             )));
         }
-        if dest.exists() && !overwrite && !take_over {
+        // Keep external links in place. A copy is a separate explicit action.
+        if (take_over && !can_take_over(source, &name))
+            || (dest.exists() && !overwrite && !take_over)
+        {
             report.skipped.push(name);
             continue;
         }
@@ -221,9 +234,6 @@ pub fn adopt_skills(
             return Err(invalid(format!(
                 "Multiple sources for {name}. Choose one source to import first."
             )));
-        }
-        if take_over && (source.is_symlink() || source.file_name() != dest.file_name()) {
-            return Err(invalid(format!("Takeover requires a real directory named '{name}'. Copy it without takeover first.")));
         }
         let scenes = if scenes.is_empty() {
             vec!["core".into()]
@@ -255,7 +265,10 @@ pub fn adopt_skills(
     }
 
     for (source, src, name, dest, stage) in prepared {
-        if source.canonicalize()? != src || dest.is_symlink() {
+        if source.canonicalize()? != src
+            || dest.is_symlink()
+            || (take_over && !can_take_over(source, &name))
+        {
             return Err(invalid("Source or destination changed. Rescan and retry."));
         }
         if let Some(stage) = stage {
@@ -296,6 +309,14 @@ pub fn adopt_skills(
             report.linked.push(source.clone());
         }
     }
+    op.finish(
+        !report.skipped.is_empty(),
+        &[
+            ("imported", report.adopted.len()),
+            ("linked", report.linked.len()),
+            ("skipped", report.skipped.len()),
+        ],
+    );
     Ok(report)
 }
 

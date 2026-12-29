@@ -821,6 +821,7 @@ impl PContextStore {
     }
 
     pub fn review(&self, candidate_id: &str, edit: ReviewEdit) -> Result<ApprovedOutcome> {
+        let mut op = crate::operations::Operation::start(self, "approve");
         let _guard = self.lock("review")?;
         validate_id(candidate_id)?;
         let path = self.inbox_dir().join(format!("{candidate_id}.toml"));
@@ -990,10 +991,12 @@ impl PContextStore {
 
         cand.status = CandidateStatus::Approved;
         write_atomic(&path, toml::to_string_pretty(&cand)?)?;
+        op.finish(false, &[]);
         Ok(outcome)
     }
 
     pub fn dismiss_inbox_candidate(&self, candidate_id: &str) -> Result<()> {
+        let mut op = crate::operations::Operation::start(self, "dismiss");
         let _guard = self.lock("review")?;
         validate_id(candidate_id)?;
         let path = self.inbox_dir().join(format!("{candidate_id}.toml"));
@@ -1007,6 +1010,7 @@ impl PContextStore {
         }
         cand.status = CandidateStatus::Dismissed;
         write_atomic(&path, toml::to_string_pretty(&cand)?)?;
+        op.finish(false, &[]);
         Ok(())
     }
 }

@@ -13,6 +13,153 @@ fn sandbox() -> (TempDir, PContextStore, AdapterRegistry) {
 }
 
 #[test]
+#[cfg(unix)]
+fn global_link_previews_only_named_instructions_and_never_becomes_a_write_target() {
+    let (home, store, registry) = sandbox();
+    let dir = home.path().join("work");
+    let alias = home.path().join(".claude/CLAUDE.md");
+    let target = dir.join("AGENTS.md");
+    fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&target, "Original text").unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let preview = |path: &std::path::Path| {
+        adapters::discovery::preview_agent_file(
+            path,
+            &registry,
+            home.path(),
+            &[],
+            &store.backups_dir(),
+        )
+    };
+    let file = preview(&alias).unwrap();
+    assert_eq!(file.user_content, "Original text");
+    assert!(file.read_only && file.backups.is_empty());
+    assert!(file.link_target.unwrap().ends_with("/work/AGENTS.md"));
+    assert!(adapters::validate_agent_file_path(&alias, &registry, home.path(), &[]).is_err());
+    assert!(adapters::validate_agent_file_path(&target, &registry, home.path(), &[]).is_err());
+    assert!(
+        adapters::save_agent_file_safely(&alias, "overwrite", true, &store.backups_dir()).is_err()
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "Original text");
+    let other = tempfile::tempdir().unwrap();
+    for forbidden in [
+        dir.join("secrets"),
+        home.path().join(".ssh/AGENTS.md"),
+        other.path().join("AGENTS.md"),
+    ] {
+        fs::create_dir_all(forbidden.parent().unwrap()).unwrap();
+        fs::write(&forbidden, "not a preview").unwrap();
+        fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&forbidden, &alias).unwrap();
+        assert!(preview(&alias).is_err());
+        let row = adapters::scan_agent_files(&registry, home.path(), &[])
+            .into_iter()
+            .find(|f| f.path == alias)
+            .unwrap();
+        assert!(row.is_link && row.byte_size == 0);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn matching_external_link_stays_owned_by_provider_and_drift_is_reported() {
+    let (home, store, registry) = sandbox();
+    let original = home.path().join("provider/review");
+    let link = home.path().join(".codex/skills/review");
+    fs::create_dir_all(&original).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&original, &link).unwrap();
+    let doc =
+        "---\nname: review\ndescription: 'check'\nallowed-tools: Read\n---\n\nCheck changes.\n\n";
+    fs::write(original.join("SKILL.md"), doc).unwrap();
+    fs::write(original.join("helper.sh"), "echo hello").unwrap();
+    adapters::adopt_external_skills(
+        &store,
+        &registry,
+        home.path(),
+        &[(link.clone(), vec!["coding".into()])],
+    )
+    .unwrap();
+    let mut b = HarnessBinding::new("codex", vec!["coding".into()], VaultAccess::Deny);
+    let c = compile_for_binding(&store, &b).unwrap();
+    let plan = registry.plan_attach(&store, &b, &c).unwrap();
+    assert!(plan
+        .actions
+        .iter()
+        .any(|a| matches!(a, adapters::PlannedAction::ReuseSkill { .. })));
+    let report = registry.attach_and_save(&store, &mut b, &c).unwrap();
+    assert_eq!(report.skills_reused, ["review"]);
+    assert!(report.skills_linked.is_empty() && report.skills_skipped_conflicts.is_empty());
+    assert!(b.last_projected_fingerprint.is_some());
+    assert!(registry
+        .projection_issues(&store, &b, &c)
+        .unwrap()
+        .is_empty());
+    let conflict = || {
+        assert_eq!(
+            registry.projection_issues(&store, &b, &c).unwrap(),
+            ["Skill conflict: review"]
+        )
+    };
+    fs::write(original.join("SKILL.md"), doc.replace("Read", "Write")).unwrap();
+    conflict();
+    fs::write(original.join("SKILL.md"), doc).unwrap();
+    fs::write(original.join("helper.sh"), "echo world").unwrap();
+    conflict();
+    fs::write(original.join("helper.sh"), "echo hello").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let helper = original.join("helper.sh");
+    let old = fs::metadata(&helper).unwrap().permissions();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(old.mode() ^ 0o100)).unwrap();
+    conflict();
+    fs::set_permissions(&helper, old).unwrap();
+    assert!(registry
+        .projection_issues(&store, &b, &c)
+        .unwrap()
+        .is_empty());
+    fs::write(original.join("extra"), "").unwrap();
+    conflict();
+    registry.detach_and_forget(&store, "codex").unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), original);
+}
+
+#[test]
+#[cfg(unix)]
+fn mixed_takeover_skips_external_links_and_aliases_before_staging() {
+    let (home, store, registry) = sandbox();
+    let base = home.path().join(".codex/skills");
+    let external = home.path().join("provider/linked");
+    for (dir, name) in [
+        (external.clone(), "linked"),
+        (base.join("real"), "real"),
+        (base.join("alias"), "other"),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\n---\nOriginal"),
+        )
+        .unwrap();
+    }
+    std::os::unix::fs::symlink(&external, base.join("linked")).unwrap();
+    let found = adapters::scan_external_skills(&store, &registry, home.path());
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|s| s.can_take_over == (s.name == "real")));
+    let selections = found
+        .into_iter()
+        .map(|s| (s.source_dir, vec!["coding".into()]))
+        .collect::<Vec<_>>();
+    let report =
+        adapters::adopt_skills(&store, &registry, home.path(), &selections, false, true).unwrap();
+    assert_eq!(report.skipped, ["linked", "other"]);
+    assert_eq!(report.linked, [base.join("real")]);
+    assert_eq!(fs::read_link(base.join("linked")).unwrap(), external);
+    assert!(!base.join("alias").is_symlink());
+    assert_eq!(store.list_skills().unwrap().len(), 1);
+}
+
+#[test]
 fn import_stages_entire_bundle_protects_managed_links_and_restores_original() {
     let (home, store, registry) = sandbox();
     let src = home.path().join(".claude/skills/review");
@@ -166,6 +313,84 @@ fn opencode_uses_local_command_array_and_cursor_avoids_global_agents() {
     assert_eq!(mcp["command"][0], "/my path/pcontext");
     assert_eq!(mcp["command"][3], "mcp");
     assert!(mcp.get("args").is_none());
+}
+
+#[test]
+fn projection_keeps_full_rules_and_does_not_echo_handwritten_content() {
+    use pcontext_core::{new_context_item, ContextKind, Priority};
+    let (home, store, registry) = sandbox();
+    let path = home.path().join(".codex/AGENTS.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = format!("{}\n\nOnly after approval.", "A long rule. ".repeat(100));
+    let item = new_context_item(
+        "deploy".into(),
+        ContextKind::Methodology,
+        "Deployment".into(),
+        vec!["coding".into()],
+        Priority::High,
+        body.clone(),
+    );
+    store.create_context_item(&item).unwrap();
+    let mut b = HarnessBinding::new("codex", vec!["coding".into()], VaultAccess::Deny);
+    let original = format!("# Existing\r\n{}\r\n", body.replace('\n', "\r\n"));
+    fs::write(&path, &original).unwrap();
+    let c = registry.compile(&store, &b).unwrap();
+    assert_eq!(
+        (c.included_items, c.existing_items, c.omitted_items),
+        (0, 1, 0)
+    );
+    assert!(!c.static_markdown.contains("A long rule"));
+    registry.attach_and_save(&store, &mut b, &c).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.starts_with(&original));
+    assert_eq!(saved.matches("Only after approval.").count(), 1);
+    assert!(registry
+        .projection_issues(&store, &b, &registry.compile(&store, &b).unwrap())
+        .unwrap()
+        .is_empty());
+
+    // Only the original lines can suppress an entry, never the managed copy.
+    fs::write(&path, saved.replace(&original, "# Notes\n")).unwrap();
+    let c = registry.compile(&store, &b).unwrap();
+    assert_eq!((c.included_items, c.existing_items), (1, 0));
+    assert!(c.static_markdown.contains("Only after approval."));
+    registry.attach_and_save(&store, &mut b, &c).unwrap();
+    assert_eq!(
+        c.content_fingerprint,
+        registry.compile(&store, &b).unwrap().content_fingerprint
+    );
+    b.projection.max_static_tokens = 200;
+    let limited = registry.compile(&store, &b).unwrap();
+    assert_eq!((limited.included_items, limited.omitted_items), (0, 1));
+    assert!(limited.estimated_tokens <= 200 && !limited.static_markdown.contains("A long rule"));
+}
+
+#[test]
+fn case_negation_and_exceptions_do_not_suppress_rules() {
+    use pcontext_core::{new_context_item, ContextKind, Priority};
+    let (home, store, registry) = sandbox();
+    let path = home.path().join(".codex/AGENTS.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "never deploy\nSave\n- verify\n- test\n").unwrap();
+    for word in ["deploy", "save", "verify", "test"] {
+        let mut item = new_context_item(
+            word.into(),
+            ContextKind::Methodology,
+            word.into(),
+            vec!["coding".into()],
+            Priority::High,
+            word.into(),
+        );
+        if word == "test" {
+            item.guidance.except = "when offline".into();
+        }
+        store.create_context_item(&item).unwrap();
+    }
+    let b = HarnessBinding::new("codex", vec!["coding".into()], VaultAccess::Deny);
+    let c = registry.compile(&store, &b).unwrap();
+    assert_eq!((c.existing_items, c.included_items), (1, 3));
+    assert!(c.static_markdown.contains("when offline"));
+    assert!(!c.static_markdown.contains("verify"));
 }
 
 #[test]

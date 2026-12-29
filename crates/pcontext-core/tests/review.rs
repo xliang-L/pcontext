@@ -25,6 +25,40 @@ fn proposal(id: &str, text: &str) -> InboxCandidate {
 }
 
 #[test]
+fn review_receipts_exclude_private_values_and_do_not_change_review_semantics() {
+    let dir = TempDir::new().unwrap();
+    let store = PContextStore::new(dir.path().into());
+    store.init().unwrap();
+    let cand = proposal("private-id", "private body");
+    store.add_inbox_candidate(&cand).unwrap();
+    store.dismiss_inbox_candidate(&cand.id).unwrap();
+    assert!(store.dismiss_inbox_candidate(&cand.id).is_err());
+    let rows = operations::recent(&store).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].action, "dismiss");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[1].outcome, "ok");
+    let log = store.runtime_dir().join("operations.jsonl");
+    let raw = std::fs::read_to_string(&log).unwrap();
+    for private in [&cand.id, &cand.body, &cand.title] {
+        assert!(!raw.contains(private));
+    }
+    std::fs::write(&log, raw.repeat(100)).unwrap();
+    operations::Operation::start(&store, "sync").finish(true, &[("skipped", 3)]);
+    let rows = operations::recent(&store).unwrap();
+    assert_eq!(rows[0].outcome, "partial");
+    assert_eq!(rows[0].counts["skipped"], 3);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 200);
+    std::fs::write(&log, "invalid log").unwrap();
+    store
+        .add_inbox_candidate(&proposal("second", "text"))
+        .unwrap();
+    store.dismiss_inbox_candidate("second").unwrap();
+    assert!(store.list_inbox(true).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "invalid log");
+}
+
+#[test]
 fn can_update_or_supersede_without_duplicates_or_unreviewed_changes() {
     let dir = TempDir::new().unwrap();
     let store = PContextStore::new(dir.path().into());

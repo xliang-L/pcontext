@@ -41,6 +41,8 @@ If installing the crate directly, first run `trunk build --release --locked` ins
 3. Use `⌘K` or `Ctrl+K` to search. Chinese words can match inside a sentence. Use the route check to see what a particular tool can retrieve.
 4. Open **Agent Files** to inspect `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.mdc` files. Register a workspace, compare the managed block with your own text, review a diff, or restore a snapshot. Drafts survive file switches within the page. Save before closing or refreshing.
 
+Sync skips complete rules already in your own text. Rules that exceed the budget stay in the library in full. You can preview a linked global instruction file if its target has a recognized name and is in a registered workspace or a non-hidden path under your home directory. Edit the original file to make changes.
+
 **Find a tool.** Search the full [catalog of 53 tools and editions](HARNESS-ADAPTERS.md#optional-presets) by name or ID. Each card lists its capabilities. Use **Add Tool** to customize paths. When using both Gemini CLI and Antigravity, keep in mind that Antigravity may also read `GEMINI.md`. For independent scopes, disable **Write instruction file** on the Gemini card or attach with `--instructions false`.
 
 **Try a disposable profile on macOS or Linux.** This example isolates both the hub and the external tool folders. Using just `--home` changes where the library lives while adapters still address the current user’s tool directories.
@@ -80,7 +82,8 @@ The examples below use an installed CLI. Review targets and scenes before applyi
 | Scope rules to one repository | `pcontext project attach "$HOME/work/demo/AGENTS.md" --scenes coding --dry-run` previews the diff. Omit `--dry-run` to apply. Only that file’s managed block changes. Global MCP access, vault access and skill links stay unchanged. Use `project list` and `project detach <file>` to manage it. |
 | Bind a tool | `pcontext attach codex --scenes coding --dry-run` previews the plan. Omit `--dry-run` to apply. `pcontext doctor` diagnoses drift, `pcontext reapply` updates bindings and `pcontext detach codex` removes managed changes. |
 | Check MCP | `pcontext mcp test --binding codex` starts the current CLI as a real stdio subprocess, checks its tool list and scene scope, inspects the projected files and prints both executable paths. Check the actual client separately after reloading it. |
-| Copy a skill | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding` leaves the source independent. A matching real directory will be reported as a conflict during projection. |
+| Review local actions | **Settings → Recent operations** or `pcontext activity --json` shows timestamps, outcomes, durations and counts for the last 200 operations on this device. The log excludes messages, paths and credentials. |
+| Copy a skill | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding` leaves the source independent. Sync reuses equivalent directories and links and flags differing content. Bulk takeover skips external links and differently named directories. These can still be copied. |
 | Link a source back to the library | Add `--take-over` to the previous command. PContext moves the original under `runtime/backups/skill-sources/` before linking it. Existing library contents win unless you explicitly select `--overwrite`. |
 | Update or release a skill | `pcontext skill edit review --body-file ./review.md` keeps extended metadata and scripts. `pcontext skill release "$HOME/.claude/skills/review"` restores the original source. Detach also attempts to restore managed sources. |
 | Preview with a configured local model | `pcontext sync --offline --from codex,dsh --dry-run` previews suggestions. Omit `--dry-run` to queue changes and advance cursors. `--rescan` includes recent unchanged files while retaining review decisions. |
@@ -98,6 +101,8 @@ The default `coding` and `life-admin` scenes inherit `core`. Only put shared inf
 4. **Queue for review** writes checked suggestions and quotes to the local plaintext inbox. Review, edit, approve or dismiss each suggestion. The server keeps a single preview in memory for up to ten minutes. Generating another preview replaces it.
 
 ### Use real sessions
+
+Codex scans filter injected AGENTS.md instructions and environment blocks while keeping user requests that follow them in the same message.
 
 Select a source and check the destination before confirming. A connected tool starts with one changed session. In the console you can raise this to 5 or 20. Other modes default to 20 changed sessions per source. Each model call includes up to 80 recent, whole user messages within 14,000 bytes. Assistant replies and messages flagged by the local secret filter are skipped. Session scans save valid suggestions in the **plaintext inbox**. The CLI flag `--dry-run` previews them without saving or advancing progress. It still calls the model.
 

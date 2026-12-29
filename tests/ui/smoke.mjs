@@ -20,7 +20,7 @@ const pass = name => {results.push(name);console.log('OK',name)};
 
 async function trial(label,run) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(),'pcontext-smoke-'));
-  const env = {HOME:home, PCONTEXT_HOME:path.join(home,'.pcontext'),PATH:'/usr/bin:/bin'};
+  const env = {HOME:home,CFFIXED_USER_HOME:home,TMPDIR:home,PCONTEXT_HOME:path.join(home,'.pcontext'),PATH:'/usr/bin:/bin'};
   const cmd=(...args)=>execFileSync(binary,args,{env,encoding:'utf8',timeout:15000});
   const put=(file,content)=>{const to=path.join(home,file);fs.mkdirSync(path.dirname(to),{recursive:true});fs.writeFileSync(to,content)};
   const text=file=>fs.readFileSync(path.join(home,file),'utf8');
@@ -491,6 +491,60 @@ async function empty({page,button,nav,shot,start,cmd,home}){
   await page.locator('.harness-card').first().waitFor();
   pass('manual sign-in with Enter, invalid token rejected before valid login');
 }
+async function coexist({page,button,nav,shot,start,cmd,home,put,text}){
+  cmd('init');
+  const body='保存原始数据，不要覆盖旧的结果。';
+  put('.codex/AGENTS.md','## 我的规则\n'+body+'\n');
+  put('.codex/config.toml','# keep\n');
+  put('work/AGENTS.md','## 链接原文\n保留手写内容。\n');
+  put('.claude/skills/local/SKILL.md','---\nname: local\ndescription: 本地技能\n---\nLocal\n');
+  put('provider/external/SKILL.md','---\nname: external\ndescription: 外部技能\n---\nExternal\n');
+  put('provider/external/check.sh','echo ORIGINAL');
+  fs.mkdirSync(path.join(home,'.codex/skills'));
+  const link=path.join(home,'.codex/skills/external');
+  fs.symlinkSync(path.join(home,'provider/external'),link,'dir');
+  fs.symlinkSync(path.join(home,'work/AGENTS.md'),path.join(home,'.claude/CLAUDE.md'));
+  cmd('methodology','add','--id','keep','--title','原始数据','--body',body,'--scenes','coding');
+  cmd('skill','adopt','external','--scenes','coding');
+  cmd('attach','codex','--scenes','core,coding');
+  const {api}=await start();
+  const sync=await api('harnesses/reproject-all',{});
+  assert.deepEqual(sync.errors,[]);
+  assert.deepEqual(sync.reprojected,['codex']);
+  const budget=(await api('overview')).binding_budgets.codex;
+  assert.equal(budget.existing_items,1);
+  assert.equal(budget.out_of_sync,false);
+  assert.equal(text('.codex/AGENTS.md').split(body).length,2);
+  assert.equal(fs.readlinkSync(link),path.join(home,'provider/external'));
+  pass('repeat sync reuses an external skill and avoids duplicating a handwritten rule');
+  await nav('指令文件');
+  await page.locator('.file-row').filter({hasText:'.claude/CLAUDE.md'}).click();
+  await page.locator('.editor-pane .code-block').filter({hasText:'保留手写内容'}).waitFor();
+  assert(!(await button('安全保存').isVisible()));
+  assert(!(await page.getByText('历史快照',{exact:true}).isVisible()));
+  await shot('09-linked-file');
+  await nav('知识与技能');
+  await page.locator('.seg-btn').filter({hasText:'Skills 技能库'}).click();
+  const external=page.locator('.list-row').filter({hasText:'.codex/skills/external'});
+  const choice=external.getByRole('checkbox');
+  await choice.check();
+  assert(await button('接管原目录',external).isDisabled());
+  await page.getByRole('checkbox',{name:'备份并接管原目录'}).check();
+  assert(!(await choice.isChecked()) && await choice.isDisabled());
+  await button('全选当前').click();
+  await button('批量纳管 (1)').click();
+  const plan=await page.locator('.confirm-strip').innerText();
+  assert(plan.includes('skills/local') && !plan.includes('skills/external'));
+  await button('取消',page.locator('.confirm-strip')).click();
+  await nav('设置');
+  await page.locator('#operation-history summary').click();
+  await page.locator('#operation-history').getByText(/沿用 1/).first().waitFor();
+  const log=text('.pcontext/runtime/operations.jsonl');
+  assert(!log.includes(home) && !log.includes(body) && !log.includes('ORIGINAL'));
+  await page.locator('#operation-history').scrollIntoViewIfNeeded();
+  await shot('09-local-history');
+  pass('read-only linked instructions, safe takeover selection and private operation history');
+}
 async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   cmd('init');
   put('.claude/CLAUDE.md','# 我的开发约定\n\n## 合并前\n正式发布前要更新变更说明，并且跑完项目的所有测试。\n');
@@ -505,6 +559,8 @@ async function experienced({page,button,nav,shot,start,cmd,home,put,text,env}){
   cmd('scan','--workspace',path.join(home,'work'));
   cmd('methodology','add','--id','deploy','--title','发布质量','--body','每次发布生产代码前必须执行完整测试并确认部署环境。');
   cmd('skill','adopt','review','--scenes','coding');
+  // A matching copy is now reusable. Exercise the conflict path with actual drift.
+  put('.claude/skills/review/scripts/check.sh','echo LOCAL_FIXTURE');
   cmd('attach','claude-code','--scenes','coding');
   cmd('attach','codex','--scenes','coding');
   cmd('attach','dsh','--scenes','life-admin','--vault','ask-each-time');
@@ -913,6 +969,10 @@ async function model({page,button,nav,shot,start,put,text}) {
     const requeued=(await api('inbox')).candidates;
     assert.equal(requeued.length,queued.length);
     assert(!JSON.stringify(requeued).includes('多走十分钟'));
+    const operations=(await api('settings')).operations.filter(r=>r.action==='queue');
+    assert.deepEqual(operations.slice(0,2).map(r=>r.counts),[{added:0,duplicates:1},{added:1,duplicates:0}]);
+    assert(operations.some(r=>r.outcome==='failed'));
+    assert(!JSON.stringify(operations).includes('检查要求'));
     pass('only checked preview entries reach the plaintext inbox and a previously queued rule is deduplicated');
   }finally{
     stub.close();
@@ -1419,7 +1479,7 @@ async function connected({page,button,nav,shot,start,cmd,put,text,home,env}) {
 }
 
 try {
-  for(const [name,run] of Object.entries({empty,experienced,model,demo,catalog,transfer,learning,connected,toolDemo,memories,memoryDemo})){
+  for(const [name,run] of Object.entries({empty,coexist,experienced,model,demo,catalog,transfer,learning,connected,toolDemo,memories,memoryDemo})){
     if(!process.env.PCONTEXT_TEST_CASE || process.env.PCONTEXT_TEST_CASE===name)await trial(name,run);
   }
   assert(results.length>0,'No matching test case');

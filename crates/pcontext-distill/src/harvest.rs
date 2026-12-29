@@ -145,7 +145,9 @@ pub fn harvest_with_warnings(
             (learn && dialect == "codex").then(crate::workflow::Completed::default);
         match read_turns(&path, dialect, warnings, &mut project, &mut observations) {
             Ok((turns, redactions))
-                if !turns.is_empty()
+                if turns
+                    .iter()
+                    .any(|turn| dialect != "codex" || turn.role == "user")
                     || observations.as_ref().is_some_and(|x| !x.batches.is_empty()) =>
             {
                 let session_id = transcripts::session_id(dialect, &path).to_owned();

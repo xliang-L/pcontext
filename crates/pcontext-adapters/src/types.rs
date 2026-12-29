@@ -129,6 +129,10 @@ pub enum PlannedAction {
         link_path: PathBuf,
         target: PathBuf,
     },
+    ReuseSkill {
+        name: String,
+        path: PathBuf,
+    },
     SkipSkillConflict {
         name: String,
         path: PathBuf,
@@ -168,6 +172,8 @@ pub struct AttachReport {
     pub backups_created: Vec<PathBuf>,
     pub instructions_path: Option<PathBuf>,
     pub skills_linked: Vec<String>,
+    #[serde(default)]
+    pub skills_reused: Vec<String>,
     pub skills_skipped_conflicts: Vec<String>,
     pub stale_skills_removed: Vec<String>,
     pub mcp_config_path: Option<PathBuf>,

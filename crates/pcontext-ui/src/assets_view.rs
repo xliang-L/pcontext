@@ -582,7 +582,14 @@ pub fn AssetsView(
                                 <span>{move || t("用本机版覆盖库中版本", "Replace library copies")}</span>
                             </label>
                             <label class="row-start subtle" style="cursor:pointer;gap:5px;">
-                                <input type="checkbox" class="checkbox-input" prop:checked=move||take_over.get() on:change=move |_|set_take_over.update(|v|*v = !*v)/>
+                                <input type="checkbox" class="checkbox-input" prop:checked=move||take_over.get() on:change=move |_|{
+                                    set_take_over.update(|v|*v = !*v);
+                                    if take_over.get_untracked() {
+                                        ext_skills.with_untracked(|skills|set_selected_ext_dirs.update(|dirs|
+                                            dirs.retain(|dir| skills.iter().any(|s|s.source_dir==*dir && s.can_take_over))
+                                        ));
+                                    }
+                                }/>
                                 <span>{move||t("备份并接管原目录","Back up and link sources")}</span>
                             </label>
                             <button class="btn secondary xs" on:click=move |_| {
@@ -591,12 +598,12 @@ pub fn AssetsView(
                                 let all: HashSet<String> = ext_skills
                                     .get()
                                     .into_iter()
-                                    .filter(|s| (overwrite || take_over.get() || !s.already_in_pcontext) && (q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.description.to_ascii_lowercase().contains(&q)))
+                                    .filter(|s| (!take_over.get() || s.can_take_over) && (overwrite || take_over.get() || !s.already_in_pcontext) && (q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.description.to_ascii_lowercase().contains(&q)))
                                     .map(|s| s.source_dir)
                                     .collect();
                                 set_selected_ext_dirs.set(all);
                             }>{move || t("全选当前", "Select All")}</button>
-                            <button class="btn ok xs" on:click=move |_| {
+                            <button class="btn ok xs" disabled=move||adopting.get()||selected_ext_dirs.with(HashSet::is_empty) on:click=move |_| {
                                 queue_adoption(selected_ext_dirs.get().into_iter().collect(),adopt_overwrite.get(),take_over.get());
                             }>{move || format!("{} ({})", t("批量纳管", "Adopt Selected"), selected_ext_dirs.get().len())}</button>
                         </div>
@@ -645,12 +652,13 @@ pub fn AssetsView(
                                 .filter(|s| q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.description.to_ascii_lowercase().contains(&q))
                                 .collect::<Vec<_>>()
                         }}
-                        key=|s| format!("{}:{}", s.source_dir, s.already_in_pcontext)
+                        key=|s| format!("{}:{}:{}", s.source_dir, s.already_in_pcontext, s.can_take_over)
                         children=move |s| {
                             let src = s.source_dir.clone();
                             let src_chk = src.clone();
                             let src_tog = src.clone();
                             let already = s.already_in_pcontext;
+                            let eligible = s.can_take_over;
                             view! {
                                 <div class="list-row">
                                     <div class="list-row-left">
@@ -658,6 +666,7 @@ pub fn AssetsView(
                                             type="checkbox"
                                             class="checkbox-input"
                                             prop:checked=move || selected_ext_dirs.get().contains(&src_chk)
+                                            disabled=move || take_over.get() && !eligible
                                             on:change=move |_| {
                                                 let key = src_tog.clone();
                                                 set_selected_ext_dirs.update(|set| {
@@ -671,6 +680,7 @@ pub fn AssetsView(
                                             <div class="row-start" style="gap:6px; margin-bottom:3px;">
                                                 <strong>{s.name}</strong>
                                                 <span class="pill">{s.source_harness}</span>
+                                                {(!eligible).then(||view!{<span class="pill warn">{move||t("外部链接或异名目录，仅可复制","Link or different folder name · copy only")}</span>})}
                                                 <span class="subtle mono">{s.display_path}</span>
                                             </div>
                                             <ReadMore text=s.description lang=lang/>
@@ -681,16 +691,16 @@ pub fn AssetsView(
                                             let local=src.clone();
                                             let library=src.clone();
                                             view!{
-                                                <button class="btn secondary xs" on:click=move |_|queue_adoption(vec![library.clone()],false,true)>
+                                                <button class="btn secondary xs" disabled=!eligible on:click=move |_|queue_adoption(vec![library.clone()],false,true)>
                                                     {move||t("接管原目录","Link source")}
                                                 </button>
-                                                <button class="btn ghost xs" on:click=move |_|queue_adoption(vec![local.clone()],true,take_over.get())>
+                                                <button class="btn ghost xs" disabled=move||take_over.get()&&!eligible on:click=move |_|queue_adoption(vec![local.clone()],true,take_over.get())>
                                                     {move||t("从本机更新","Update library")}
                                                 </button>
                                             }.into_any()
                                         }else{
                                             let source=src.clone();
-                                            view!{<button class="btn secondary xs" on:click=move |_|queue_adoption(vec![source.clone()],false,take_over.get())>
+                                            view!{<button class="btn secondary xs" disabled=move||take_over.get()&&!eligible on:click=move |_|queue_adoption(vec![source.clone()],false,take_over.get())>
                                                 {move||if take_over.get(){t("导入并接管","Import and link")}else{t("导入","Import")}}
                                             </button>}.into_any()
                                         }}

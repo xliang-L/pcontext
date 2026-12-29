@@ -1,8 +1,7 @@
 //! Per-project projections update only an instruction fence. They never register a
 //! global MCP server, grant vault access or move any skills.
 use pcontext_core::{
-    compile_for_binding, files::write_atomic, HarnessBinding, PContextStore, ProjectBinding,
-    VaultAccess, WritePolicy,
+    files::write_atomic, HarnessBinding, PContextStore, ProjectBinding, VaultAccess, WritePolicy,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -163,10 +162,15 @@ fn project_inner(
         binding.projection.skills = false;
         target.max_tokens = target.max_tokens.clamp(200, 16_000);
         binding.projection.max_static_tokens = target.max_tokens;
-        let c = match snapshot {
-            Some(view) => view.compile(&binding)?,
-            None => compile_for_binding(store, &binding)?,
+        let loaded;
+        let view = match snapshot {
+            Some(view) => view,
+            None => {
+                loaded = pcontext_core::CompilationSnapshot::load(store)?;
+                &loaded
+            }
         };
+        let c = view.compile_with_handwritten(&binding, &remove_managed_fence(&before).0)?;
         let after = upsert_managed_fence(&before, &id, &c.resolved_scenes, &c.static_markdown);
         check_fence(&after)?;
         (

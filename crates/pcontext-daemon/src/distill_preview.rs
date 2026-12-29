@@ -307,6 +307,7 @@ pub struct Queue {
 }
 
 pub async fn queue(State(state): State<AppState>, Json(input): Json<Queue>) -> Reply {
+    let mut op = pcontext_core::operations::Operation::start(&state.store, "queue");
     let mut slot = state.distill_preview.lock().await;
     let preview = current(&mut slot, &input.preview_id)?;
     if input.indices.is_empty()
@@ -335,6 +336,7 @@ pub async fn queue(State(state): State<AppState>, Json(input): Json<Queue>) -> R
             .validate_scenes(&item.scenes)
             .map_err(conflict)?;
     }
+    let total = selected.len();
     for mut item in selected {
         if seen.reserve(&mut item) {
             state.store.add_inbox_candidate(&item).map_err(conflict)?;
@@ -344,5 +346,6 @@ pub async fn queue(State(state): State<AppState>, Json(input): Json<Queue>) -> R
     *slot = None;
     let pending_count = state.store.list_inbox(true).map_err(conflict)?.len();
     state.emit(crate::state::DaemonEvent::InboxUpdated { pending_count });
+    op.finish(false, &[("added", queued), ("duplicates", total - queued)]);
     Ok(Json(json!({"queued":queued})))
 }

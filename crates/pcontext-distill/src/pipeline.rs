@@ -53,6 +53,8 @@ pub fn run_sync(
     opts: &SyncOptions,
 ) -> Result<SyncReport> {
     store.ensure_initialized()?;
+    let mut op =
+        (!opts.dry_run).then(|| pcontext_core::operations::Operation::start(store, "distill"));
     let cfg = store.load_config()?.distill;
     let llm_cfg = if let Some(model) = &opts.llm_config {
         model.clone()
@@ -115,7 +117,7 @@ pub fn run_sync(
         candidates: Vec::new(),
     };
 
-    for harness_id in &target_harnesses {
+    'sources: for harness_id in &target_harnesses {
         let spec = registry.get(harness_id)?;
         match store.get_binding(harness_id) {
             Ok(binding) if !binding.harvest.enabled || !binding.enabled => {
@@ -188,7 +190,7 @@ pub fn run_sync(
                     // Do not repeatedly launch a disconnected or failing tool.
                     if let Some(mount) = &llm_cfg.binding {
                         mount.check(llm_cfg.provider)?;
-                        return Ok(report);
+                        break 'sources;
                     }
                     continue;
                 }
@@ -272,6 +274,19 @@ pub fn run_sync(
         }
     }
 
+    if let Some(op) = op.as_mut() {
+        op.finish(
+            report.llm_failed_sessions > 0 || report.rejected > 0,
+            &[
+                ("sessions", report.sessions_scanned),
+                ("added", report.candidates_queued),
+                ("duplicates", report.duplicates_skipped),
+                ("failed", report.llm_failed_sessions),
+                ("filtered", report.filtered),
+                ("rejected", report.rejected),
+            ],
+        );
+    }
     Ok(report)
 }
 

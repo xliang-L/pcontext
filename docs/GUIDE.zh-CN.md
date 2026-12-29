@@ -39,6 +39,8 @@
 3. 按 `⌘K` 或 `Ctrl+K`，搜索「备份」。支持中文短词、句中词和中英混排。「路由诊断」能查看某个工具的可见范围。
 4. 如已有 `CLAUDE.md`、`AGENTS.md`、`GEMINI.md` 或 `.mdc`，直接进入「指令文件」。登记工作区后可以查看手写部分、托管区块、修改差异和历史快照。切换文件时草稿在当前页面会话内保留。刷新或关闭页面前请保存。
 
+同步时，手写区已有的完整规则不会重复写入托管区。每条规则会完整写入，超出预算的整条留在资料库。全局指令文件若是链接，目标在个人目录的非隐藏路径或已登记的工作区内，且文件名可识别，就能只读预览。请在原文件中修改。
+
 **查找其他工具**　「工具与挂载」下方可搜索全部 53 个工具和版本入口，包括本机未检测到的工具。用名称或 ID 搜索即可，例如 `gemini`、`kimi`、`pi` 或 `qoder-cn`。卡片列出指令文件、按需指令包、技能、MCP 和会话提炼等能力。「添加其他工具」可以自定义路径。完整清单见[接入说明](HARNESS-ADAPTERS.md#optional-presets)。
 
 **同时使用 Gemini CLI 和 Antigravity**　两个宿主可能都读取 `~/.gemini/GEMINI.md`。若场景需要隔离，在 Gemini CLI 卡片的「配置」里取消「写入指令文件」，或运行 `pcontext attach gemini --scenes coding --instructions false`。这会保留技能和 MCP。旧版用户先预览并重新同步 Antigravity，再挂载 Gemini CLI。
@@ -80,7 +82,8 @@ demo_pc web --port 0 --no-open
 | 只给一个仓库添加规则 | `pcontext project attach "$HOME/work/demo/AGENTS.md" --scenes coding --dry-run`。检查差异后去掉 `--dry-run`。只更新这个文件的托管区块，不开启全局 MCP、保险库或技能链接。用 `project list` 查看，`project detach <文件>` 解除。 |
 | 接入或断开工具 | `pcontext attach codex --scenes coding --dry-run`，确认后去掉 `--dry-run`。`pcontext doctor` 检查配置，`pcontext reapply` 更新已有挂载，`pcontext detach codex` 清理托管内容。 |
 | 判断工具能读什么 | `pcontext mcp test --binding codex` 拉起当前 CLI 的真实 stdio 子进程，检查工具列表、场景和磁盘配置，并列出实际与配置的程序路径。第三方客户端是否成功重载还需在其内部确认。 |
-| 仅复制外部技能 | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding`。源目录保持独立，同名冲突会显示在工具卡片上。 |
+| 查看最近操作 | 「设置」里的「最近操作」或 `pcontext activity --json` 可查看本机最近 200 条操作的时间、结果、耗时和计数。记录不含对话、路径和密钥。 |
+| 仅复制外部技能 | `pcontext skill adopt --source "$HOME/.claude/skills/review" --scenes coding`。同步时沿用内容一致的同名目录或链接，内容不同则提示冲突。外部链接和异名目录仅可复制，批量接管会跳过它们。 |
 | 让源工具跟随资料库更新 | 给上一条命令加 `--take-over`。源目录先移入 `runtime/backups/skill-sources/`，再创建链接。已有资料库版本优先。仅当要用源文件替换它时才加 `--overwrite`。 |
 | 修改技能或恢复原目录 | `pcontext skill edit review --body-file ./review.md` 修改正文并保留扩展字段与附属文件。`pcontext skill release "$HOME/.claude/skills/review"` 恢复接管前的原件。断开时也会尝试恢复原件。 |
 | 用已启用的本机模型预览 | `pcontext sync --offline --from codex,dsh --dry-run` 只预览。去掉 `--dry-run` 才入收件箱并推进进度。`--rescan` 会重新读取最近会话，保留已做的审核决定。 |
@@ -98,6 +101,8 @@ demo_pc web --port 0 --no-open
 4. 点「加入待审」会把勾选的建议和各自的原话明文写入本地收件箱，再由你修改、批准或忽略。预览只在服务端内存暂存一份，十分钟内有效，重新提炼会替换上一次预览。
 
 ### 接入真实会话
+
+读取 Codex 会话时会过滤客户端注入的 AGENTS.md 指令、环境说明等内容。同一条消息中随后出现的用户请求仍会保留。
 
 选择一个来源，查看即将发送的范围，确认后再提炼。跟随挂载时默认处理最近 1 个有变动的会话，可在界面选择 5 或 20 个。其他方式每个来源默认最多处理 20 个变动会话，每个会话最多发送最近 80 条合计 14,000 字节的完整用户消息。助手回复和命中敏感信息过滤的消息会跳过。会话提炼会把有效建议直接写入**明文待审区**。仅想预览时用命令行的 `--dry-run`，它仍会调用模型。
 

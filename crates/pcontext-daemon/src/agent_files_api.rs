@@ -10,7 +10,7 @@ use pcontext_adapters::{
     restore_file_backup, save_agent_file_safely, scan_agent_files, scan_external_skills,
     starter_agent_template, validate_agent_file_path, AdapterRegistry,
 };
-use pcontext_core::{compile_for_binding, resolve_scenes, SearchIndex};
+use pcontext_core::{resolve_scenes, SearchIndex};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -52,20 +52,27 @@ pub async fn inspect_file(
     State(state): State<AppState>,
     Json(req): Json<PathReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut op = pcontext_core::operations::Operation::start(&state.store, "inspect");
     let cfg = state.store.load_config().unwrap_or_default();
     let registry = load_registry(&state)?;
-    let validated = validate_agent_file_path(
+    let inspected = pcontext_adapters::discovery::preview_agent_file(
         &PathBuf::from(&req.path),
         &registry,
         &state.home_dir,
         &cfg.workspace_roots,
+        &state.store.backups_dir(),
     )
     .map_err(|e| err(StatusCode::FORBIDDEN, e.to_string()))?;
 
-    let inspected = inspect_agent_file(&validated, &state.home_dir, &state.store.backups_dir())
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let full_path = validated.canonicalize().unwrap_or(validated);
-    let project = cfg.projects.iter().find(|p| p.path == full_path);
+    let full_path = inspected
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| inspected.path.clone());
+    let project = cfg
+        .projects
+        .iter()
+        .find(|p| !inspected.read_only && p.path == full_path);
+    op.finish(false, &[("readonly", usize::from(inspected.read_only))]);
     Ok(Json(json!({ "file": inspected, "project":project })))
 }
 
@@ -354,7 +361,8 @@ pub async fn route_check(
     };
     let resolved_scenes = resolve_scenes(&state.store, &binding.scenes)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let compiled = compile_for_binding(&state.store, &binding)
+    let compiled = load_registry(&state)?
+        .compile(&state.store, &binding)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let mut idx = SearchIndex::open_for_store(&state.store)
@@ -398,6 +406,7 @@ pub async fn route_check(
             "used": compiled.estimated_tokens,
             "max": binding.projection.max_static_tokens,
             "included_items": compiled.included_items,
+            "existing_items": compiled.existing_items,
             "omitted_items": compiled.omitted_items,
         },
         "matched_items": hits,

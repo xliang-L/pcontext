@@ -19,6 +19,9 @@ pub struct CompiledContext {
     pub skills: Vec<SkillMeta>,
     pub estimated_tokens: usize,
     pub included_items: usize,
+    /// Complete rules already present in the destination's hand-written section.
+    #[serde(default)]
+    pub existing_items: usize,
     pub omitted_items: usize,
     /// Deterministic fingerprint over resolved scenes, compiled markdown, and mounted skills.
     pub content_fingerprint: String,
@@ -187,7 +190,15 @@ impl CompilationSnapshot {
     }
 
     pub fn compile(&self, binding: &HarnessBinding) -> Result<CompiledContext> {
-        compile_snapshot(self, binding)
+        self.compile_with_handwritten(binding, "")
+    }
+
+    pub fn compile_with_handwritten(
+        &self,
+        binding: &HarnessBinding,
+        handwritten: &str,
+    ) -> Result<CompiledContext> {
+        compile_snapshot(self, binding, handwritten)
     }
 }
 
@@ -202,6 +213,7 @@ pub fn compile_for_binding(
 fn compile_snapshot(
     snapshot: &CompilationSnapshot,
     binding: &HarnessBinding,
+    handwritten: &str,
 ) -> Result<CompiledContext> {
     let resolved_scenes = resolve_graph(&snapshot.scenes, &binding.scenes)?;
     let vault_scope = crate::VaultScope::from_catalog(&snapshot.scenes, binding)?;
@@ -225,6 +237,10 @@ fn compile_snapshot(
     };
     let mut methodologies = Vec::new();
     let mut memories = Vec::new();
+    let mut existing_items = 0;
+    // Match complete lines only. A substring like "deploy" in "never deploy"
+    // must not suppress a rule. Keep case, indentation and exception clauses.
+    let original = format!("\n{}\n", handwritten.replace("\r\n", "\n"));
 
     for item in &snapshot.items {
         // A project-scoped lesson must never appear in a global file, nor in a
@@ -240,6 +256,21 @@ fn compile_snapshot(
         }
         if !item.scenes.iter().any(|s| scene_set.contains(s.as_str())) {
             continue;
+        }
+        if !handwritten.is_empty()
+            && item.guidance.trigger.is_empty()
+            && item.guidance.except.is_empty()
+        {
+            let body = item.body.trim().replace("\r\n", "\n");
+            if original.contains(&format!("\n{body}\n"))
+                || (!body.contains('\n')
+                    && ["- ", "* "]
+                        .iter()
+                        .any(|prefix| original.contains(&format!("\n{prefix}{body}\n"))))
+            {
+                existing_items += 1;
+                continue;
+            }
         }
         match item.kind {
             ContextKind::Methodology => methodologies.push(item),
@@ -319,7 +350,7 @@ fn compile_snapshot(
                 "- **{}** _{}_: {}\n",
                 item.title,
                 item.scenes.join(", "),
-                format_rule(item, 280)
+                format_rule(item)
             );
             let etok = estimate_tokens(&entry);
             if body_tokens + sec_tokens + etok <= budget_for_body_tokens
@@ -351,7 +382,7 @@ fn compile_snapshot(
                 "- **{}** _{}_: {}\n",
                 item.title,
                 item.scenes.join(", "),
-                format_rule(item, 220)
+                format_rule(item)
             );
             let etok = estimate_tokens(&entry);
             if body_tokens + sec_tokens + etok <= budget_for_body_tokens
@@ -419,12 +450,13 @@ fn compile_snapshot(
         skills,
         estimated_tokens,
         included_items,
+        existing_items,
         omitted_items,
         content_fingerprint,
     })
 }
 
-fn format_rule(item: &ContextItem, max: usize) -> String {
+fn format_rule(item: &ContextItem) -> String {
     let mut line = String::new();
     if !item.guidance.trigger.is_empty() {
         line.push_str(&format!("[{}] ", item.guidance.trigger));
@@ -432,7 +464,13 @@ fn format_rule(item: &ContextItem, max: usize) -> String {
     if !item.guidance.except.is_empty() {
         line.push_str(&format!("(except: {}) ", item.guidance.except));
     }
-    line.push_str(&condense_line(&item.body, max));
+    // Preserve complete paragraphs and code. The token budget admits or defers
+    // the whole rule, so a trailing qualification can never be cut off.
+    let body = item.body.trim().replace("\r\n", "\n");
+    if body.contains('\n') {
+        line.push_str("\n  ");
+    }
+    line.push_str(&body.replace('\n', "\n  "));
     line
 }
 

@@ -63,9 +63,73 @@ fn message(v: &Value) -> Option<Turn> {
     turn(v["role"].as_str()?, &v["content"])
 }
 
+// Codex stores client-injected context as user-role input_text, sometimes alongside
+// a real request. Strip only leading protocol blocks, never mentions in prose.
+fn codex_input(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim_start();
+        if text.lines().next().is_some_and(|line| {
+            line.trim_end() == "# AGENTS.md instructions"
+                || line.starts_with("# AGENTS.md instructions for ")
+        }) {
+            text = text.split_once('\n')?.1.trim_start();
+            if !text.starts_with("<INSTRUCTIONS>") {
+                return None;
+            }
+        }
+        let Some((_, end)) = [
+            ("<INSTRUCTIONS>", "</INSTRUCTIONS>"),
+            ("<environment_context>", "</environment_context>"),
+            ("<user_instructions>", "</user_instructions>"),
+            ("<turn_aborted>", "</turn_aborted>"),
+            ("<skill>", "</skill>"),
+            ("<system>", "</system>"),
+            ("<developer_instructions>", "</developer_instructions>"),
+            ("<system-reminder>", "</system-reminder>"),
+            ("<hook_context>", "</hook_context>"),
+            ("<session_context>", "</session_context>"),
+            ("<subagent_notification>", "</subagent_notification>"),
+        ]
+        .into_iter()
+        .find(|(start, _)| text.starts_with(start)) else {
+            return (!text.is_empty() && !text.starts_with("<!-- pcontext:start")).then_some(text);
+        };
+        text = text.split_once(end)?.1;
+    }
+}
+
+fn codex_message(v: &Value) -> Option<Turn> {
+    // event_msg mirrors response_item. Do not recurse into tool results or
+    // harvest the same prompt from both channels.
+    let msg = match v["type"].as_str() {
+        Some("response_item") => &v["payload"],
+        None | Some("message") => v,
+        _ => return None,
+    };
+    if !matches!(msg["type"].as_str(), None | Some("message")) {
+        return None;
+    }
+    if msg["role"] != "user" && msg["role"] != "human" {
+        return message(msg);
+    }
+    let content = msg.get("content").or_else(|| msg.get("text"))?;
+    let text = match content {
+        Value::String(s) => codex_input(s)?.to_owned(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(text_part)
+            .filter_map(codex_input)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.is_empty()).then(|| ("user".into(), text))
+}
+
 fn linear(id: &str, v: &Value) -> Option<Turn> {
     let event = v["type"].as_str().unwrap_or_default();
     match id {
+        "codex" => codex_message(v),
         "copilot" => {
             let data = &v["data"];
             if !data["parentToolCallId"].is_null() {

@@ -248,6 +248,15 @@ pub struct VaultSecretPayloadDto {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct OperationDto {
+    pub at: String,
+    pub action: String,
+    pub outcome: String,
+    pub elapsed_ms: u64,
+    pub counts: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuditEventDto {
     pub id: String,
     pub timestamp: String,
@@ -268,6 +277,8 @@ pub struct CompiledPreviewDto {
     pub static_markdown: String,
     pub estimated_tokens: usize,
     pub included_items: usize,
+    #[serde(default)]
+    pub existing_items: usize,
     pub omitted_items: usize,
 }
 
@@ -319,6 +330,8 @@ pub struct TokenBudgetDto {
     pub used: usize,
     pub max: usize,
     pub included_items: usize,
+    #[serde(default)]
+    pub existing_items: usize,
     pub omitted_items: usize,
     #[serde(default)]
     pub out_of_sync: bool,
@@ -329,6 +342,7 @@ pub struct TokenBudgetDto {
 #[derive(Debug, Clone, Deserialize)]
 pub struct DiscoveredAgentFileDto {
     pub path: String,
+    pub is_link: bool,
     pub display_path: String,
     pub harness: String,
     pub scope: String,
@@ -348,6 +362,7 @@ pub struct BackupSnapshotDto {
 #[derive(Debug, Clone, Deserialize)]
 pub struct InspectedAgentFileDto {
     pub path: String,
+    pub link_target: Option<String>,
     pub display_path: String,
     pub exists: bool,
     pub user_content: String,
@@ -382,6 +397,7 @@ pub struct DiscoveredExternalSkillDto {
     pub source_dir: String,
     pub display_path: String,
     pub already_in_pcontext: bool,
+    pub can_take_over: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -14,8 +14,8 @@ use pcontext_adapters::{
 };
 use pcontext_core::endpoint::Endpoint;
 use pcontext_core::{
-    compile_for_binding, new_context_item, slugify, ContextKind, HarnessBinding, ItemStatus,
-    PContextStore, Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
+    new_context_item, slugify, ContextKind, HarnessBinding, ItemStatus, PContextStore, Priority,
+    Scene, SceneDefaults, SearchIndex, VaultAccess,
 };
 use pcontext_daemon::{
     launch::{launch_url, LocalDaemon},
@@ -73,6 +73,9 @@ enum Commands {
 
     /// Inspect local environment, detect installed harnesses, and verify bindings
     Doctor,
+
+    /// Show recent local operations and counts without prompts or file names.
+    Activity,
 
     /// Create an encrypted portable backup. Prompts for a new backup passphrase.
     Export {
@@ -835,8 +838,8 @@ fn test_mcp(store: &PContextStore, binding: &str, as_json: bool) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
     let b = store.get_binding(binding)?;
-    let compiled = compile_for_binding(store, &b)?;
     let registry = AdapterRegistry::load_default(store)?;
+    let compiled = registry.compile(store, &b)?;
     let mut issues = registry.projection_issues(store, &b, &compiled)?;
     if !b.projection.mcp || registry.get(binding)?.mcp.is_none() {
         issues.push("MCP projection is disabled or has no configuration path".into());
@@ -956,6 +959,25 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Demo { .. } => unreachable!(),
+        Commands::Activity => {
+            let rows = pcontext_core::operations::recent(&store)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                for row in rows {
+                    let counts = row
+                        .counts
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!(
+                        "{}  {}  {}  {}ms  {}",
+                        row.at, row.action, row.outcome, row.elapsed_ms, counts
+                    );
+                }
+            }
+        }
         Commands::Init => {
             let created = store.init()?;
             let mut idx = SearchIndex::open_for_store(&store)?;
@@ -1077,8 +1099,8 @@ fn main() -> Result<()> {
                     println!("  (none — run `pcontext attach <harness> --scenes core,coding`)");
                 } else {
                     for b in &bindings {
-                        let (sync_tag, effective_vault) = snapshot
-                            .compile(b)
+                        let (sync_tag, effective_vault) = registry
+                            .compile_snapshot(&snapshot, b)
                             .map(|c| {
                                 let status = if b.last_projected_fingerprint.as_deref()
                                     == Some(c.content_fingerprint.as_str())
@@ -1147,10 +1169,8 @@ fn main() -> Result<()> {
                 );
             }
             for b in &bindings {
-                match snapshot
-                    .as_ref()
-                    .context("Missing initialized profile")?
-                    .compile(b)
+                match registry
+                    .compile_snapshot(snapshot.as_ref().context("Missing initialized profile")?, b)
                 {
                     Err(e) => issues.push(format!("{}: {e}", b.harness)),
                     Ok(comp) => {
@@ -1711,6 +1731,9 @@ fn main() -> Result<()> {
                 } else {
                     for p in &report.linked {
                         println!("Linked {}", p.display());
+                    }
+                    if take_over && !report.skipped.is_empty() {
+                        println!("Copy only (link or alias): {}", report.skipped.join(", "));
                     }
                     for p in &report.backups {
                         println!("Backup {}", p.display());
@@ -2335,7 +2358,7 @@ fn main() -> Result<()> {
             if binding.harness == "gemini" && binding.projection.static_instructions && !cli.json {
                 eprintln!("GEMINI.md can also be read by Antigravity. Use --instructions false to skip it.");
             }
-            let compiled = compile_for_binding(&store, &binding)?;
+            let compiled = registry.compile(&store, &binding)?;
             if args.dry_run {
                 let plan = registry.plan_attach(&store, &binding, &compiled)?;
                 if cli.json {
@@ -2371,6 +2394,9 @@ fn main() -> Result<()> {
                             PlannedAction::LinkSkill {
                                 name, link_path, ..
                             } => println!("  - Link skill '{name}' -> {}", link_path.display()),
+                            PlannedAction::ReuseSkill { name, path } => {
+                                println!("  - Keep matching skill '{name}' at {}", path.display())
+                            }
                             PlannedAction::SkipSkillConflict { name, path } => println!(
                                 "  - Skip skill '{name}' (existing non-managed path: {})",
                                 path.display()
@@ -2414,6 +2440,12 @@ fn main() -> Result<()> {
                 if !report.skills_linked.is_empty() {
                     println!("  Skills linked: {}", report.skills_linked.join(", "));
                 }
+                if !report.skills_reused.is_empty() {
+                    println!(
+                        "  Matching skills kept in place: {}",
+                        report.skills_reused.join(", ")
+                    );
+                }
                 if !report.skills_skipped_conflicts.is_empty() {
                     println!(
                         "  Skills skipped (user-owned conflict): {}",
@@ -2453,8 +2485,8 @@ fn main() -> Result<()> {
             let mut reprojected = Vec::new();
             let mut errors = Vec::new();
             for mut b in bindings.into_iter().filter(|b| b.enabled) {
-                let result = compile_for_binding(&store, &b)
-                    .map_err(pcontext_adapters::AdapterError::from)
+                let result = registry
+                    .compile(&store, &b)
                     .and_then(|c| registry.attach_and_save(&store, &mut b, &c));
                 match result {
                     Ok(rep) if rep.skills_skipped_conflicts.is_empty() => {

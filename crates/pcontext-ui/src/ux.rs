@@ -5,6 +5,57 @@ use serde_json::Value;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlElement;
 
+pub fn operation_row(row: crate::api::OperationDto, lang: Lang) -> impl IntoView {
+    let action = match row.action.as_str() {
+        "project" => lang.t("同步工具", "Sync tool"),
+        "inspect" => lang.t("查看指令", "View instructions"),
+        "adopt" => lang.t("复制技能", "Import skills"),
+        "takeover" => lang.t("接管技能", "Link skills"),
+        "absorb" => lang.t("吸收规则", "Import rules"),
+        "distill" => lang.t("会话提炼", "Distill sessions"),
+        "queue" => lang.t("预览加入收件箱", "Queue preview suggestions"),
+        "approve" => lang.t("批准候选", "Approve"),
+        "dismiss" => lang.t("忽略候选", "Dismiss"),
+        _ => lang.t("其他", "Other"),
+    };
+    let (state, class) = match row.outcome.as_str() {
+        "ok" => (lang.t("完成", "Done"), "pill ok"),
+        "partial" => (lang.t("部分完成", "Partial"), "pill warn"),
+        _ => (lang.t("失败", "Failed"), "pill danger"),
+    };
+    let counts = row
+        .counts
+        .iter()
+        .map(|(key, value)| {
+            let label = match key.as_str() {
+                "added" => "新增",
+                "sessions" => "会话",
+                "imported" => "导入",
+                "skipped" => "跳过",
+                "linked" => "链接",
+                "reused" => "沿用",
+                "conflicts" => "冲突",
+                "duplicates" => "重复",
+                "failed" => "失败",
+                "filtered" => "过滤",
+                "rejected" => "未通过",
+                "existing" => "手写已有",
+                "inline" => "写入",
+                "deferred" => "按需",
+                "readonly" => "只读",
+                _ => key,
+            };
+            format!("{} {value}", lang.t(label, key))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    view! {<div style="padding:8px 0;border-bottom:1px solid var(--border-subtle)">
+        <div class="row-start"><strong>{action}</strong><span class=class>{state}</span>
+            <span class="subtle">{format!("{} · {} ms",row.at,row.elapsed_ms)}</span></div>
+        <div class="subtle">{counts}</div>
+    </div>}
+}
+
 pub fn preference(key: &str) -> Option<String> {
     window().local_storage().ok()??.get_item(key).ok()?
 }

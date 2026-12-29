@@ -17,9 +17,9 @@ use pcontext_adapters::{
     AdapterRegistry, AdapterSource, AdapterSpec, ConfigFormat, InstructionMode,
 };
 use pcontext_core::{
-    compile_for_binding, new_context_item, slugify, ApprovedOutcome, ContextKind, CoreError,
-    DistillSettings, HarnessBinding, ItemStatus, Priority, Scene, SceneDefaults, SearchIndex,
-    VaultAccess, VaultScope, WritePolicy,
+    new_context_item, slugify, ApprovedOutcome, ContextKind, CoreError, DistillSettings,
+    HarnessBinding, ItemStatus, Priority, Scene, SceneDefaults, SearchIndex, VaultAccess,
+    VaultScope, WritePolicy,
 };
 use pcontext_distill::{run_sync, test_llm_connection, LlmDistillConfig, SyncOptions};
 use pcontext_vault::{zeroize_and_remove_file, AuditLog, AuditOutcome, VaultItemKind, VaultStore};
@@ -433,7 +433,7 @@ pub(crate) fn directory_changed(state: &AppState, affected: &[String]) {
                 .into_iter()
                 .filter(|b| b.enabled && b.projection.mcp)
             {
-                let Ok(compiled) = snapshot.compile(&b) else {
+                let Ok(compiled) = registry.compile_snapshot(&snapshot, &b) else {
                     continue;
                 };
                 if b.last_projected_fingerprint.as_deref() == Some(&compiled.content_fingerprint)
@@ -471,7 +471,7 @@ fn reproject_all_sync(
     let mut errors = Vec::new();
 
     for mut b in bindings.into_iter().filter(|b| b.enabled) {
-        match compile_for_binding(store, &b) {
+        match registry.compile(store, &b) {
             Ok(compiled) => match registry.attach_and_save(store, &mut b, &compiled) {
                 Ok(report) if report.skills_skipped_conflicts.is_empty() => {
                     reprojected.push(b.harness)
@@ -577,7 +577,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
     let mut binding_budgets = serde_json::Map::new();
     let mut out_of_sync_harnesses = Vec::new();
     for b in &bindings {
-        match snapshot.compile(b) {
+        match registry.compile_snapshot(&snapshot, b) {
             Err(e) => {
                 out_of_sync_harnesses.push(b.harness.clone());
                 binding_budgets.insert(b.harness.clone(),json!({"used":0,"max":b.projection.max_static_tokens,"included_items":0,"omitted_items":0,"out_of_sync":true,"issues":[e.to_string()]}));
@@ -620,6 +620,7 @@ async fn overview(State(state): State<AppState>) -> Result<Json<Value>, (StatusC
                         "used": comp.estimated_tokens,
                         "max": b.projection.max_static_tokens,
                         "included_items": comp.included_items,
+                        "existing_items": comp.existing_items,
                         "omitted_items": comp.omitted_items,
                         "out_of_sync": is_stale,
                         "issues": issues,
@@ -678,8 +679,14 @@ async fn get_settings(
         && std::env::var(&cfg.distill.api_key_env)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
+    let operations = pcontext_core::operations::recent(&state.store)
+        .map_err(|e| {
+            eprintln!("PContext operation history unavailable: {e}");
+        })
+        .ok();
     Ok(Json(json!({
         "config": cfg,
+        "operations": operations,
         "env_key_present": env_key_present,
         "installed_cli": pcontext_core::ModelSource::CLI.into_iter()
             .map(|p|(p.id(),pcontext_distill::native::cli_path(p).is_some())).collect::<BTreeMap<_,_>>(),
@@ -1417,7 +1424,8 @@ async fn preview_harness(
     registry
         .constrain_binding(&mut binding)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let compiled = compile_for_binding(&state.store, &binding)
+    let compiled = registry
+        .compile(&state.store, &binding)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     let plan = registry
         .plan_attach(&state.store, &binding, &compiled)
@@ -1443,7 +1451,8 @@ async fn attach_harness(
     registry
         .constrain_binding(&mut binding)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let compiled = compile_for_binding(&state.store, &binding)
+    let compiled = registry
+        .compile(&state.store, &binding)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
     if req.dry_run {
         let plan = registry

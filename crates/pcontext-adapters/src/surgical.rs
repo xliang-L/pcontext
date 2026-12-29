@@ -552,6 +552,7 @@ pub fn is_managed_skill_link(link_path: &Path, pcontext_skills_root: &Path) -> b
 #[derive(Debug, Default)]
 pub struct SkillSyncOutcome {
     pub linked: Vec<String>,
+    pub reused: Vec<String>,
     pub skipped_conflicts: Vec<String>,
     pub stale_removed: Vec<String>,
 }
@@ -559,8 +560,86 @@ pub struct SkillSyncOutcome {
 #[derive(Debug, Default)]
 pub struct SkillSyncPlan {
     pub to_link: Vec<(String, PathBuf, PathBuf)>,
+    pub reused: Vec<(String, PathBuf)>,
     pub conflicts: Vec<(String, PathBuf)>,
     pub stale: Vec<(String, PathBuf)>,
+}
+
+// Adoption rewrites YAML formatting and adds routing fields. All other metadata
+// (including allowed-tools), the full body and every companion file must agree.
+fn skill_document(path: &Path) -> Result<(YamlMap, String)> {
+    let raw = fs::read_to_string(path)?;
+    let (mut fields, body) = match pcontext_core::markdown::split_frontmatter(&raw, path) {
+        Ok((yaml, body)) => (serde_yaml::from_str::<YamlMap>(yaml)?, body),
+        Err(_) => (YamlMap::new(), raw.trim()),
+    };
+    fields.remove("scenes");
+    fields.remove("pcontext");
+    let dir = path.parent().unwrap();
+    let meta = pcontext_core::markdown::parse_skill_md(&raw, dir, path)?;
+    fields.insert("name".into(), meta.name.into());
+    fields.insert("description".into(), meta.description.into());
+    Ok((fields, body.to_owned()))
+}
+
+fn bundle_files(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
+    let mut files = HashSet::new();
+    for entry in walkdir::WalkDir::new(root).min_depth(1) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            return Err(std::io::Error::other("Nested link or special file"));
+        }
+        files.insert(entry.path().strip_prefix(root).unwrap().to_owned());
+    }
+    Ok(files)
+}
+
+fn same_skill(existing: &Path, library: &Path) -> Result<bool> {
+    use std::io::Read;
+    let existing = existing.canonicalize()?;
+    if !existing.join("SKILL.md").symlink_metadata()?.is_file() {
+        return Ok(false);
+    }
+    let files = bundle_files(library)?;
+    if !files.contains(Path::new("SKILL.md")) || files != bundle_files(&existing)? {
+        return Ok(false);
+    }
+    for file in files {
+        let (a, b) = (existing.join(&file), library.join(&file));
+        if file == Path::new("SKILL.md") {
+            if skill_document(&a)? != skill_document(&b)? {
+                return Ok(false);
+            }
+            continue;
+        }
+        let (mut a, mut b) = (fs::File::open(a)?, fs::File::open(b)?);
+        let (ma, mb) = (a.metadata()?, b.metadata()?);
+        if ma.len() != mb.len() {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if ma.permissions().mode() & 0o111 != mb.permissions().mode() & 0o111 {
+                return Ok(false);
+            }
+        }
+        let (mut left, mut right) = ([0; 8192], [0; 8192]);
+        loop {
+            let n = a.read(&mut left)?;
+            if n == 0 {
+                break;
+            }
+            b.read_exact(&mut right[..n])?;
+            if left[..n] != right[..n] {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Inspect existing skill directory and compute which links to add, skip, or prune.
@@ -579,7 +658,10 @@ pub fn inspect_skill_sync(
             if is_managed_skill_link(&link_path, pcontext_skills_root) {
                 plan.to_link
                     .push((skill.name.clone(), link_path, skill.dir.clone()));
+            } else if matches!(same_skill(&link_path, &skill.dir), Ok(true)) {
+                plan.reused.push((skill.name.clone(), link_path));
             } else {
+                // A missing or unreadable file is never proof of equivalence.
                 plan.conflicts.push((skill.name.clone(), link_path));
             }
         } else {
@@ -674,6 +756,7 @@ pub(crate) fn sync_skill_links(
         fs::read_dir(dir)?;
     }
     let plan = inspect_skill_sync(dir, desired, root);
+    outcome.reused = plan.reused.into_iter().map(|(name, _)| name).collect();
     let mut undo = Vec::new();
     let result = (|| {
         for (name, path) in plan.stale {

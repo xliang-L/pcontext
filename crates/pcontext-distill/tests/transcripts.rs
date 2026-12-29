@@ -53,6 +53,28 @@ impl Home {
 }
 
 #[test]
+fn codex_removes_injected_rules_before_selecting_sessions_and_keeps_real_text() {
+    let home = Home::new();
+    home.put(".codex/sessions/automation.jsonl", r##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nOld rules\n</INSTRUCTIONS>"},{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":"done"}}
+{"type":"response_item","payload":{"type":"function_call_output","role":"user","content":"not a request"}}
+{"role":"user","content":"# AGENTS.md instructions for /work\n<INSTRUCTIONS>incomplete"}"##);
+    assert!(home.read("codex").unwrap().is_empty());
+    home.put(".codex/sessions/user.jsonl", r##"{"type":"event_msg","payload":{"type":"user_message","message":"genuine"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"},{"type":"input_text","text":"genuine"},{"type":"input_text","text":"<skill>injected</skill>"}]}}
+{"role":"user","content":"# AGENTS.md instructions for /work\r\n\r\n<INSTRUCTIONS>injected</INSTRUCTIONS>\n<environment_context>cwd</environment_context>\n真正的问题"}
+{"role":"user","content":"Please explain <INSTRUCTIONS> in AGENTS.md"}"##);
+    home.check(
+        "codex",
+        &[
+            ("user", "genuine"),
+            ("user", "真正的问题"),
+            ("user", "Please explain <INSTRUCTIONS> in AGENTS.md"),
+        ],
+    );
+}
+
+#[test]
 fn pi_family_uses_the_last_branch_and_ignores_nested_workers() {
     let home = Home::new();
     for (id, dir) in [("pi", ".pi"), ("omp", ".omp"), ("stepcode", ".stepcode")] {

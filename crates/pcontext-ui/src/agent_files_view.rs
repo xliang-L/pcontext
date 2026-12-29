@@ -94,7 +94,8 @@ pub fn AgentFilesView(
                         );
                         set_project_budget
                             .set(v["project"]["max_tokens"].as_u64().unwrap_or(2400) as usize);
-                        let draft = drafts.with_untracked(|d| d.get(&f.path).cloned());
+                        let draft = drafts
+                            .with_untracked(|d| d.get(&f.path).filter(|_| !f.read_only).cloned());
                         if let Some((original, value)) = draft {
                             if f.raw_content != original && f.user_content != value {
                                 set_toast.set(Some(
@@ -394,7 +395,7 @@ pub fn AgentFilesView(
                             let path=create_path.get().trim().to_string();
                             let kind=path.rsplit('/').next().unwrap_or("AGENTS.md").to_owned();
                             open_file(DiscoveredAgentFileDto{display_path:path.clone(),path,harness:"project".into(),scope:"project".into(),
-                                kind,exists:false,has_managed_block:false,project_name:None,estimated_tokens:0});
+                                kind,is_link:false,exists:false,has_managed_block:false,project_name:None,estimated_tokens:0});
                         }>{move||t("打开或新建","Open or create")}</button>
                     </div>
                 </div>
@@ -407,13 +408,14 @@ pub fn AgentFilesView(
                     </Show>
                     <For
                         each=filtered
-                        key=|f| (f.path.clone(),f.exists,f.estimated_tokens,f.has_managed_block)
+                        key=|f| (f.path.clone(),f.exists,f.estimated_tokens,f.has_managed_block,f.is_link)
                         children=move |f| {
                             let f_click = f.clone();
                             let draft_path=f.path.clone();
                             let p_check = f.path.clone();
                             let is_global = f.scope == "global";
                             let exists = f.exists;
+                            let link = f.is_link;
                             let has_managed = f.has_managed_block;
                             view! {
                                 <button
@@ -430,7 +432,9 @@ pub fn AgentFilesView(
                                         <strong style="font-size:13px;">{f.kind.clone()}</strong>
                                         <Show when=move||drafts.with(|d|d.contains_key(&draft_path))><span class="pill warn">{move||t("草稿","Draft")}</span></Show>
                                         <span class=if !exists { "pill" } else if has_managed { "pill ok" } else { "pill accent" }>
-                                            {move || if !exists {
+                                            {move || if link {
+                                                t("链接 · 只读", "Link · read only")
+                                            } else if !exists {
                                                 t("未创建", "Missing")
                                             } else if has_managed {
                                                 t("已托管", "Managed")
@@ -446,7 +450,7 @@ pub fn AgentFilesView(
                                     </div>
                                     <div class="subtle mono" style="font-size:11px;overflow-wrap:anywhere;">
                                         {f.display_path.clone()}
-                                        {if exists { format!(" · ~{} tok", f.estimated_tokens) } else { String::new() }}
+                                        {if exists && !link { format!(" · ~{} tok", f.estimated_tokens) } else { String::new() }}
                                     </div>
                                 </button>
                             }
@@ -484,10 +488,11 @@ pub fn AgentFilesView(
                             let is_project=selected_meta.get().is_some_and(|m|m.scope=="project");
                             let original=file.raw_content.clone();
                             let readonly=file.read_only;
+                            let linked=file.link_target.is_some();
                             let discard_path=fpath.clone();
                             let changed=move||inspected.with(|f|f.as_ref().is_some_and(|x| x.user_content!=editor_text.get()));
                             view! {
-                                {is_project.then(||view!{
+                                {(is_project && !readonly).then(||view!{
                                     <div class="card project-panel">
                                         <div class="row"><h3>{move||t("仅在此项目使用","Use only in this project")}</h3>
                                             <span class="pill accent">{move||if attached.get(){t("已挂载","Attached")}else{t("未挂载","Not attached")}}</span>
@@ -628,8 +633,12 @@ pub fn AgentFilesView(
                                     </div>
 
                                     <div class="subtle" style="margin-bottom:6px;">
-                                        {move || if readonly {t("此文件由工具挂载自动生成。请在知识与技能中修改来源。","Generated bundle. Edit the source in Context & Skills.")}else if changed(){t("手写规则 · 有未保存的更改","Your rules · Unsaved changes")}else{t("手写规则 · 保存时保留托管区","Your rules · Managed content stays intact")}}
+                                        {move || if linked {t("链接目标只读，请在原文件中修改。","Read-only link. Edit the original file.")}else if readonly {t("此文件由工具挂载自动生成。请在知识与技能中修改来源。","Generated bundle. Edit the source in Context & Skills.")}else if changed(){t("手写规则 · 有未保存的更改","Your rules · Unsaved changes")}else{t("手写规则 · 保存时保留托管区","Your rules · Managed content stays intact")}}
                                     </div>
+                                    {file.link_target.map(|target|view!{
+                                        <div class="mono subtle" style="overflow-wrap:anywhere">{format!("→ {target}")}</div>
+                                        <div class="code-block">{file.user_content}</div>
+                                    })}
                                     <textarea
                                         class="code-editor"
                                         prop:value=move || editor_text.get()
@@ -687,7 +696,7 @@ pub fn AgentFilesView(
                                     </div>
                                 })}
 
-                                <div class="card card-flush">
+                                <div class="card card-flush" hidden=linked>
                                     <div class="card-header">
                                         <h3>{move || t("历史快照", "Backup Snapshots")}</h3>
                                         <span class="subtle">{format!("{}", backups.len())}</span>

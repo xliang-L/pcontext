@@ -38,6 +38,7 @@ pub enum AgentFileScope {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredAgentFile {
     pub path: PathBuf,
+    pub is_link: bool,
     pub display_path: String,
     pub harness: String,
     pub scope: AgentFileScope,
@@ -63,6 +64,7 @@ pub struct BackupSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectedAgentFile {
     pub path: PathBuf,
+    pub link_target: Option<String>,
     pub display_path: String,
     pub exists: bool,
     pub user_content: String,
@@ -230,7 +232,7 @@ pub fn validate_agent_file_path(
         if let Ok(spec) = registry.get(&det.id) {
             if let Some(ref instr) = spec.instructions {
                 let target = expand_home(&instr.path, home_dir);
-                if paths_match(&expanded, &target) {
+                if !target.is_symlink() && paths_match(&expanded, &target) {
                     return Ok(target);
                 }
             }
@@ -272,6 +274,62 @@ pub fn validate_agent_file_path(
     ))
 }
 
+/// A registered global alias grants preview of that one instruction document,
+/// never access to arbitrary neighbours, backups or edits through the link.
+pub fn preview_agent_file(
+    path: &Path,
+    registry: &AdapterRegistry,
+    home: &Path,
+    roots: &[String],
+    backups: &Path,
+) -> Result<InspectedAgentFile> {
+    let path = expand_home(path.to_string_lossy().as_ref(), home);
+    if !path.is_symlink() {
+        let checked = validate_agent_file_path(&path, registry, home, roots)?;
+        return inspect_agent_file(&checked, home, backups);
+    }
+    let registered = registry.list_specs().iter().any(|(spec, _)| {
+        spec.instructions
+            .as_ref()
+            .is_some_and(|i| expand_home(&i.path, home) == path)
+    });
+    if !registered || path.components().any(|c| c == Component::ParentDir) {
+        return Err(AdapterError::InvalidConfig(
+            "agent-file".into(),
+            "Unregistered link".into(),
+        ));
+    }
+    let target = path.canonicalize().map_err(|_| {
+        AdapterError::InvalidConfig(
+            "agent-file".into(),
+            "链接目标不可用，请检查原文件 / Broken or inaccessible link".into(),
+        )
+    })?;
+    let visible_home_file = target.strip_prefix(home.canonicalize()?).is_ok_and(|rel| {
+        rel.components()
+            .all(|part| !part.as_os_str().to_string_lossy().starts_with('.'))
+    });
+    let allowed = roots.iter().any(|root| {
+        expand_home(root, home)
+            .canonicalize()
+            .is_ok_and(|p| p.is_dir() && target.starts_with(p))
+    });
+    if !target.is_file()
+        || classify_agent_filename(&target).is_none()
+        || !(visible_home_file || allowed)
+    {
+        return Err(AdapterError::InvalidConfig("agent-file".into(),
+            "仅可预览个人目录下的公开指令路径或已登记工作区内的指令文件 / Link target outside allowed instruction paths".into()));
+    }
+    let raw = crate::surgical::read_optional(&target)?.ok_or_else(|| {
+        AdapterError::InvalidConfig("agent-file".into(), "Link target disappeared".into())
+    })?;
+    let mut file = describe_file(&path, home, true, raw, vec![]);
+    file.read_only = true;
+    file.link_target = Some(shorten_home(&target, home));
+    Ok(file)
+}
+
 /// Inspect an agent file, splitting hand-written user rules from PContext's managed block,
 /// detecting duplicate lines, and listing available backup snapshots.
 pub fn inspect_agent_file(
@@ -281,17 +339,27 @@ pub fn inspect_agent_file(
 ) -> Result<InspectedAgentFile> {
     let exists = path.is_file();
     let raw_content = crate::surgical::read_optional(path)?.unwrap_or_default();
+    import_legacy_snapshots(path, home_dir, backups_root)?;
+    let backups = list_file_backups(path, backups_root);
+    Ok(describe_file(path, home_dir, exists, raw_content, backups))
+}
+
+fn describe_file(
+    path: &Path,
+    home_dir: &Path,
+    exists: bool,
+    raw_content: String,
+    backups: Vec<BackupSnapshot>,
+) -> InspectedAgentFile {
     let (user_content, managed_block, managed_scenes) = split_user_and_managed(&raw_content);
     let duplicate_lines = match managed_block.as_deref() {
         Some(block) => find_duplicate_lines(&user_content, block),
         None => Vec::new(),
     };
     let estimated_tokens = estimate_tokens(&raw_content);
-    import_legacy_snapshots(path, home_dir, backups_root)?;
-    let backups = list_file_backups(path, backups_root);
-
-    Ok(InspectedAgentFile {
+    InspectedAgentFile {
         path: path.to_path_buf(),
+        link_target: None,
         display_path: shorten_home(path, home_dir),
         exists,
         user_content,
@@ -302,7 +370,7 @@ pub fn inspect_agent_file(
         estimated_tokens,
         duplicate_lines,
         backups,
-    })
+    }
 }
 
 /// Compute a line-level unified diff preview between current content and proposed content.
@@ -601,6 +669,7 @@ pub fn absorb_agent_file(
     auto_approve: bool,
 ) -> Result<AbsorbReport> {
     store.ensure_initialized()?;
+    let mut op = pcontext_core::operations::Operation::start(store, "absorb");
     let raw = fs::read_to_string(path)?;
     let (user_only, _, _) = split_user_and_managed(&raw);
     let scrubbed = scrub_secrets(&user_only);
@@ -658,6 +727,10 @@ pub fn absorb_agent_file(
         created.push(cand);
     }
 
+    op.finish(
+        false,
+        &[("added", created.len()), ("duplicates", duplicates_skipped)],
+    );
     Ok(AbsorbReport {
         source_path: path.to_path_buf(),
         secrets_scrubbed: scrubbed.total_redactions(),
@@ -800,9 +873,10 @@ fn build_discovered_entry(
     project_name: Option<String>,
     kind: String,
 ) -> DiscoveredAgentFile {
+    let is_link = path.is_symlink();
     let exists = path.is_file();
     let (line_count, byte_size, estimated_tokens, has_managed_block, managed_scenes, modified_at) =
-        if exists {
+        if exists && !is_link {
             let raw = fs::read_to_string(&path).unwrap_or_default();
             let meta = fs::metadata(&path).ok();
             let byte_size = meta.as_ref().map(|m| m.len()).unwrap_or(raw.len() as u64);
@@ -823,6 +897,7 @@ fn build_discovered_entry(
         };
 
     DiscoveredAgentFile {
+        is_link,
         display_path: shorten_home(&path, home_dir),
         path,
         harness,

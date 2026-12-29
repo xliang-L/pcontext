@@ -14,6 +14,7 @@ pub use guidance::{Guidance, ProjectScope};
 pub use model::ModelSource;
 pub mod markdown;
 pub mod model;
+pub mod operations;
 pub mod review;
 pub use review::{ReviewAction, ReviewEdit};
 pub mod scrubber;

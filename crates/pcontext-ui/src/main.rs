@@ -239,6 +239,7 @@ fn App() -> impl IntoView {
     let (ext_skills, set_ext_skills) = signal(Vec::<DiscoveredExternalSkillDto>::new());
     let (vault_items, set_vault_items) = signal(Vec::<VaultItemMetaDto>::new());
     let (audit_events, set_audit_events) = signal(Vec::<AuditEventDto>::new());
+    let operations = RwSignal::new(None::<Vec<OperationDto>>);
     let (vault_prefill_hint, set_vault_prefill_hint) = signal(Option::<(String, String)>::None);
 
     // Overview UX controls
@@ -620,6 +621,7 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             if let Ok(resp) = Request::get("/api/settings").send().await {
                 if let Ok(v) = resp.json::<Value>().await {
+                    operations.set(serde_json::from_value(v["operations"].clone()).ok());
                     if let Ok(status) = serde_json::from_value(v["installed_cli"].clone()) {
                         native_status.set(status);
                     }
@@ -841,6 +843,7 @@ fn App() -> impl IntoView {
             set_pending_harness.set(None);
             match result {
                 Ok(v) => {
+                    let reused = v["report"]["skills_reused"].as_array().map_or(0, Vec::len);
                     let conflicts: Vec<String> =
                         serde_json::from_value(v["report"]["skills_skipped_conflicts"].clone())
                             .unwrap_or_default();
@@ -864,6 +867,12 @@ fn App() -> impl IntoView {
                                 "{id}: {} skill conflicts. Review in Context & Skills.",
                                 conflicts.len()
                             )
+                        }
+                    } else if reused > 0 {
+                        if is_zh {
+                            format!("已同步到 {id}，沿用 {reused} 个内容一致的本机技能。")
+                        } else {
+                            format!("Synced {id}. Kept {reused} matching local skills in place.")
                         }
                     } else if is_zh {
                         format!("已同步到 {id}。新接入的工具请开启新会话。")
@@ -1796,9 +1805,9 @@ fn App() -> impl IntoView {
                                                                         format!("Static budget: {} / {} tok ({}%)", bud.used, bud.max, pct)
                                                                     }}</span>
                                                                     <span>{if is_zh {
-                                                                        format!("首屏 {} · 按需 {}", bud.included_items, bud.omitted_items)
+                                                                        format!("首屏 {} · 手写已有 {} · 按需 {}", bud.included_items, bud.existing_items, bud.omitted_items)
                                                                     } else {
-                                                                        format!("Inline {} · MCP {}", bud.included_items, bud.omitted_items)
+                                                                        format!("Inline {} · Existing {} · MCP {}", bud.included_items, bud.existing_items, bud.omitted_items)
                                                                     }}</span>
                                                                 </div>
                                                                 <div class="budget-bar">
@@ -2709,6 +2718,17 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
                                 </div>
+                                <details class="card" id="operation-history">
+                                    <summary style="cursor:pointer">{move||t("最近操作","Recent operations")}</summary>
+                                    <p class="subtle">{move||t("仅在本机保留最近 200 条记录。不会记录对话、文件路径和密钥。","Last 200 operations on this device. No messages, file paths or credentials.")}</p>
+                                    <div style="max-height:340px;overflow:auto;">
+                                        {move||match operations.get() {
+                                            None=>view!{<p class="muted">{t("操作记录暂不可用","History unavailable")}</p>}.into_any(),
+                                            Some(rows) if rows.is_empty()=>view!{<p class="muted">{t("暂无操作记录","No operations yet")}</p>}.into_any(),
+                                            Some(rows)=>rows.into_iter().map(|row|ux::operation_row(row,lang.get())).collect_view().into_any()
+                                        }}
+                                    </div>
+                                </details>
                                 <button class="btn secondary sm" on:click=move |_|{incoming_transfer.set(false);set_active_tab.set(Tab::Transfer)}>{move||t("备份与换机","Backup and migration")}</button>
                             </Show>
                             <Show when=move||active_tab.get()==Tab::Transfer && !demo.get()>
@@ -2938,6 +2958,7 @@ fn App() -> impl IntoView {
                                     {pv.vault_scope.iter().map(|(id,policy)|view!{<span class="pill">{id.clone()}" · "{vault_policy_badge(policy,lang.get())}</span>}).collect_view()}
                                     <span class="pill ok">{format!("~{} tokens", pv.estimated_tokens)}</span>
                                     <span class="pill">{format!("{} {} · {} {}",t("直接写入","Inline"),pv.included_items,t("按需读取","On demand"),pv.omitted_items)}</span>
+                                    {(pv.existing_items>0).then(||view!{<span class="pill ok">{format!("{} {}",t("手写已有，保留原文","Already in file"),pv.existing_items)}</span>})}
                                 </div>
                                 <h4 class="mini-heading">{move||t("将更新的位置","Files and links")}</h4>
                                 <div class="planned-changes">
@@ -2950,6 +2971,7 @@ fn App() -> impl IntoView {
                                             "remove-legacy-instructions"=>(t("移除托管指令","Remove managed rules"),true),
                                             "remove-legacy-mcp"=>(t("移除旧 MCP 项","Remove old MCP entry"),true),
                                             "link-skill"=>(t("链接技能","Link skill"),false),
+                                            "reuse-skill"=>(t("内容一致，沿用本机","Keep matching skill"),false),
                                             "skip-skill-conflict"=>(t("同名，跳过","Conflict · skip"),true),
                                             _=>(t("移除旧链接","Remove link"),true)
                                         };

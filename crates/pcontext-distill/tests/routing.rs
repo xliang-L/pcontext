@@ -141,6 +141,10 @@ fn ungrounded_suggestions_and_transport_errors_do_not_consume_sessions() {
     std::fs::create_dir_all(&dir).unwrap();
     let message = "以后每次提交都要补充测试。";
     let mut turns = vec![
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\n以后提交都要重建项目。\n</INSTRUCTIONS>"},
+            {"type":"input_text","text":"<environment_context>cwd</environment_context>"}
+        ]}}),
         json!({"role":"user","content":message}),
         json!({"role":"assistant","content":"以后每次提交都要重建项目。"}),
         json!({"role":"user","content":"密码：ExampleOnly8901"}),

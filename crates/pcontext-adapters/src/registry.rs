@@ -299,6 +299,34 @@ impl AdapterRegistry {
         ]
     }
 
+    /// Use the destination's hand-written rules in both previews and actual
+    /// projection. Never count an earlier managed block as hand-written.
+    pub fn compile(
+        &self,
+        store: &PContextStore,
+        binding: &HarnessBinding,
+    ) -> Result<CompiledContext> {
+        self.compile_snapshot(&pcontext_core::CompilationSnapshot::load(store)?, binding)
+    }
+
+    pub fn compile_snapshot(
+        &self,
+        snapshot: &pcontext_core::CompilationSnapshot,
+        binding: &HarnessBinding,
+    ) -> Result<CompiledContext> {
+        let spec = self.get(&binding.harness)?;
+        let mut handwritten = String::new();
+        if let Some(instr) = spec.instructions.as_ref().filter(|i| {
+            binding.projection.static_instructions && i.mode == InstructionMode::ManagedFence
+        }) {
+            let path = expand_home(&instr.path, &self.home_dir);
+            if let Some(raw) = read_optional(&path)? {
+                handwritten = remove_managed_fence(&raw).0;
+            }
+        }
+        Ok(snapshot.compile_with_handwritten(binding, &handwritten)?)
+    }
+
     pub fn plan_attach(
         &self,
         store: &PContextStore,
@@ -349,6 +377,9 @@ impl AdapterRegistry {
                         link_path,
                         target,
                     });
+                }
+                for (name, path) in sync_plan.reused {
+                    actions.push(PlannedAction::ReuseSkill { name, path });
                 }
                 for (name, path) in sync_plan.conflicts {
                     actions.push(PlannedAction::SkipSkillConflict { name, path });
@@ -736,6 +767,7 @@ impl AdapterRegistry {
         binding: &mut HarnessBinding,
         compiled: &CompiledContext,
     ) -> Result<AttachReport> {
+        let mut op = pcontext_core::operations::Operation::start(store, "project");
         let _guard = store.lock("projection")?;
         let _skills = store.lock("skills")?;
         let prior = store.get_binding(&binding.harness).ok();
@@ -779,6 +811,17 @@ impl AdapterRegistry {
             Ok(())
         })?;
         *binding = next;
+        op.finish(
+            !report.skills_skipped_conflicts.is_empty(),
+            &[
+                ("linked", report.skills_linked.len()),
+                ("reused", report.skills_reused.len()),
+                ("conflicts", report.skills_skipped_conflicts.len()),
+                ("existing", compiled.existing_items),
+                ("inline", compiled.included_items),
+                ("deferred", compiled.omitted_items),
+            ],
+        );
         Ok(report)
     }
 
@@ -819,6 +862,7 @@ impl AdapterRegistry {
                 .filter(|_| binding.projection.static_instructions)
                 .map(|i| expand_home(&i.path, &self.home_dir)),
             skills_linked: outcome.linked,
+            skills_reused: outcome.reused,
             skills_skipped_conflicts: outcome.skipped_conflicts,
             stale_skills_removed: outcome.stale_removed,
             mcp_config_path: spec
