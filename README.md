@@ -3,7 +3,7 @@
   <h1>PContext</h1>
   <p><strong>Local-first personal context hub for AI tools</strong></p>
   <p>
-    <img src="docs/media/badge-release.svg" alt="Release v0.6.0-rc.1">&nbsp;
+    <img src="docs/media/badge-release.svg" alt="Release v0.6.0-rc.2">&nbsp;
     <img src="docs/media/badge-stack.svg" alt="Rust + Tauri v2">&nbsp;
     <img src="docs/media/badge-profiles.svg" alt="53 Tool Profiles">&nbsp;
     <img src="docs/media/badge-vault.svg" alt="XChaCha20-Poly1305">&nbsp;
@@ -35,6 +35,7 @@ When you work across Claude Code, Codex, Antigravity, Cursor, Kimi Code, and oth
   <img src="docs/media/arch-en-dark.png" width="100%" alt="PContext workflow: quote-grounded distillation across 21 session sources, ~/.pcontext layered store, and sync/recall across 53 tool profiles">
 </picture>
 
+- **[Custom scenes](docs/GUIDE.md#customize-scenes)** let you separate writing, development or travel photography. Name a scene in your own language and choose its rules, skills and private access. Renaming keeps mounts intact. Check linked items before deleting.
 - **Quote-grounded distillation via signed-in CLIs or local models**: Distill passages or local session logs using your already signed-in **Codex, Claude Code, or Antigravity** CLI (no separate API key required), or connect local `MLX`, `Ollama`, or OpenAI-compatible endpoints. Secrets are scrubbed locally first, and every proposed item is verified verbatim against your words (with optional 2-pass review). Work rules go to the plaintext **Review Inbox** for diffing, while private habits can be saved straight into the encrypted vault (demos in Chinese: [39s cross-tool CLI distillation](docs/media/connected-tools-zh.mp4) · [local Qwen3 4B walkthrough](docs/media/local-model-zh.mp4)).
 - **Task-aware recall & opt-in workflow learning**: Coding lessons distilled from a repository default to **that specific Git repository** (even folders sharing the same basename stay isolated). With task-aware recall enabled for **Codex** or **Claude Code**, PContext matches up to three relevant notes (~900 tokens) before prompt submission or tool execution, and can optionally learn repeatable workflows from allowlisted command outcomes.
 - **Encrypted Personal Memories & Personal Vault**: Keeps reusable work instructions separate from lived experiences. Your **Personal Memories** timeline stores dated stories, places, companions, up to eight encrypted photos per entry, and source-linked recaps inside the `XChaCha20-Poly1305` encrypted vault alongside credentials, images/PDFs, and private habits — never inside static prompts ([Chinese local model demo](docs/media/personal-memories-zh.mp4)).

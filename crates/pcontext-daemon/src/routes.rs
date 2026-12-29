@@ -98,6 +98,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/backup/receive", post(crate::transfer::receive))
         // Scenes (Full CRUD)
         .route("/scenes", get(list_scenes).post(create_scene))
+        .route("/scenes/:id/usage", get(scene_usage))
         .route("/scenes/:id", put(update_scene).delete(delete_scene))
         // Memories & Methodologies (L1 / L2 Full CRUD + Archive)
         .route("/items", get(list_items).post(create_item))
@@ -944,55 +945,89 @@ async fn list_scenes(
     Ok(Json(json!({ "scenes": scenes })))
 }
 
+/// An owner-only preview. Deletion repeats the check under writer locks.
+async fn scene_usage(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let scene = state.store.get_scene(&id).map_err(scene_error)?;
+    let references = state
+        .store
+        .scene_reference_labels(&id)
+        .map_err(scene_error)?;
+    Ok(Json(json!({ "scene": scene, "references": references })))
+}
+
+fn scene_error(err: CoreError) -> (StatusCode, Json<Value>) {
+    let status = match err {
+        CoreError::SceneNotFound(_) => StatusCode::NOT_FOUND,
+        CoreError::Conflict(_) => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    api_err(status, err.to_string())
+}
+
 #[derive(Deserialize)]
 struct CreateSceneReq {
+    #[serde(default)]
     id: String,
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    inherits: Vec<String>,
-    #[serde(default = "default_budget")]
-    token_budget: usize,
-    #[serde(default)]
-    vault_access: VaultAccess,
+    #[serde(flatten)]
+    fields: UpdateSceneReq,
 }
 
 #[derive(Deserialize)]
 struct UpdateSceneReq {
+    #[serde(default)]
+    expected: Option<Scene>,
     name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    inherits: Vec<String>,
-    #[serde(default = "default_budget")]
-    token_budget: usize,
-    #[serde(default)]
-    vault_access: VaultAccess,
+    description: Option<String>,
+    inherits: Option<Vec<String>>,
+    token_budget: Option<usize>,
+    vault_access: Option<VaultAccess>,
 }
 
-fn default_budget() -> usize {
-    1800
+impl UpdateSceneReq {
+    /// A rename should not reset the parents, budget or private access limit.
+    fn apply(self, mut scene: Scene) -> Scene {
+        scene.name = self.name.trim().to_owned();
+        if let Some(description) = self.description {
+            scene.description = description.trim().to_owned();
+        }
+        if let Some(parents) = self.inherits {
+            let mut seen = std::collections::HashSet::new();
+            scene.inherits = parents
+                .into_iter()
+                .filter(|p| seen.insert(p.clone()))
+                .collect();
+        }
+        if let Some(budget) = self.token_budget {
+            scene.token_budget = budget;
+        }
+        if let Some(limit) = self.vault_access {
+            scene.defaults.vault_access = limit;
+        }
+        scene
+    }
 }
 
 async fn create_scene(
     State(state): State<AppState>,
     Json(req): Json<CreateSceneReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let scene = Scene {
-        id: req.id,
-        name: req.name,
-        description: req.description,
-        inherits: req.inherits,
-        token_budget: req.token_budget,
-        defaults: SceneDefaults {
-            vault_access: req.vault_access,
-        },
+    let id = if req.id.trim().is_empty() {
+        slugify(req.fields.name.trim())
+    } else {
+        req.id.trim().to_owned()
     };
-    state
-        .store
-        .create_scene(&scene)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let scene = req.fields.apply(Scene {
+        id,
+        name: String::new(),
+        description: String::new(),
+        inherits: Vec::new(),
+        token_budget: 1800,
+        defaults: SceneDefaults::default(),
+    });
+    state.store.create_scene(&scene).map_err(scene_error)?;
     maybe_auto_reproject(&state);
     Ok(Json(json!({ "scene": scene })))
 }
@@ -1000,28 +1035,20 @@ async fn create_scene(
 async fn update_scene(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    Json(req): Json<UpdateSceneReq>,
+    Json(mut req): Json<UpdateSceneReq>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Ensure scene exists first
-    let _ = state
-        .store
-        .get_scene(&id)
-        .map_err(|e| api_err(StatusCode::NOT_FOUND, e.to_string()))?;
-    let inherits = req.inherits;
-    let scene = Scene {
-        id: id.clone(),
-        name: req.name,
-        description: req.description,
-        inherits,
-        token_budget: req.token_budget,
-        defaults: SceneDefaults {
-            vault_access: req.vault_access,
-        },
+    let expected = match req.expected.take() {
+        Some(scene) => scene,
+        None => state.store.get_scene(&id).map_err(scene_error)?,
     };
+    if expected.id != id {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Mismatched scene ID"));
+    }
+    let scene = req.apply(expected.clone());
     state
         .store
-        .save_scene(&scene)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, e.to_string()))?;
+        .update_scene(&scene, &expected)
+        .map_err(scene_error)?;
     maybe_auto_reproject(&state);
     Ok(Json(json!({ "scene": scene })))
 }
@@ -1029,8 +1056,19 @@ async fn update_scene(
 async fn delete_scene(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match VaultStore::delete_scene_if_unused(&state.store, &id) {
+    // Older clients send an empty DELETE. Never downgrade a malformed
+    // conditional request to an unconditional one.
+    let expected = if body.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_slice::<Scene>(&body)
+                .map_err(|_| api_err(StatusCode::BAD_REQUEST, "Invalid scene snapshot"))?,
+        )
+    };
+    match state.store.delete_scene_checked(&id, expected.as_ref()) {
         Ok(deleted) => {
             maybe_auto_reproject(&state);
             Ok(Json(json!({ "deleted": deleted, "id": id })))
@@ -1042,7 +1080,7 @@ async fn delete_scene(
                 "references": references,
             })),
         )),
-        Err(e) => Err(api_err(StatusCode::BAD_REQUEST, e.to_string())),
+        Err(e) => Err(scene_error(e)),
     }
 }
 
@@ -1379,7 +1417,7 @@ pub(crate) fn build_merged_binding(
     let mut binding = store
         .get_binding(id)
         .unwrap_or_else(|_| HarnessBinding::new(id.to_string(), req.scenes.clone(), req.vault));
-    binding.scenes = req.scenes.clone();
+    binding.set_scene_scope(req.scenes.clone(), req.vault, req.allowed_scenes.clone());
     if let Some(value) = req.recall {
         binding.recall = value;
     }
@@ -1388,14 +1426,6 @@ pub(crate) fn build_merged_binding(
     }
     if let Some(enabled) = req.static_instructions {
         binding.projection.static_instructions = enabled;
-    }
-    binding.vault.policy = req.vault;
-    if req.vault == VaultAccess::Deny {
-        binding.vault.allowed_scenes.clear();
-    } else if let Some(ref allowed) = req.allowed_scenes {
-        binding.vault.allowed_scenes = allowed.clone();
-    } else if binding.vault.allowed_scenes.is_empty() {
-        binding.vault.allowed_scenes = req.scenes.clone();
     }
     if let Some(max_tok) = req.max_tokens {
         binding.projection.max_static_tokens = max_tok.clamp(200, 16_000);

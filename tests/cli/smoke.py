@@ -81,6 +81,18 @@ def test(root):
     assert not home.exists(), 'doctor changed the empty profile'
     cli('init')
     assert len(request('scene', 'list')) == 3
+    custom = request('scene', 'add', '--name', '旅行摄影', '--inherits', 'core')
+    key = custom['id']
+    assert custom['defaults']['vault_access'] == 'deny'
+    cli('scene', 'add', key, '--name', 'Collision', ok=False)
+    cli('scene', 'edit', key, '--inherits', key, ok=False)
+    renamed = request('scene', 'edit', key, '--name', '旅拍', '--clear-inherits', '--token-budget', '920')
+    assert renamed['name'] == '旅拍' and renamed['id'] == key and renamed['inherits'] == []
+    assert renamed['token_budget'] == 920 and renamed['defaults']['vault_access'] == 'deny'
+    assert request('scene', 'delete', key)['deleted']
+    cli('scene', 'delete', 'core', ok=False)
+    assert len(request('scene', 'list')) == 3
+    passed('named scenes, stable IDs, inheritance validation, rename and safe deletion')
     rule = ('methodology', 'add', '--id', 'db-migration', '--title', '数据库迁移',
             '--body', '任何生产环境迁移前都要验证备份，并演练回滚。', '--scenes', 'coding')
     cli(*rule)
@@ -103,6 +115,15 @@ def test(root):
     instructions.write_bytes(original)
     cli('attach', 'codex', '--scenes', 'coding', '--dry-run')
     assert instructions.read_bytes() == original and 'pcontext' not in config.read_text()
+    cli('scene', 'add', 'film', '--name', '旅拍', '--vault', 'ask-each-time')
+    cli('attach', 'codex', '--scenes', 'coding', '--vault', 'ask-each-time',
+        '--vault-scenes', 'film', ok=False)
+    cli('attach', 'codex', '--scenes', 'coding,film', '--vault', 'ask-each-time',
+        '--vault-scenes', 'film')
+    cli('scene', 'delete', 'film', ok=False)
+    cli('attach', 'codex', '--scenes', 'coding', '--vault', 'ask-each-time')
+    assert request('scene', 'delete', 'film')['deleted']
+    passed('CLI grants require a direct mount and disconnecting releases scene dependencies')
     cli('attach', 'codex', '--scenes', 'coding')
     assert str(binary) in config.read_text() and 'keep this comment' in config.read_text()
     assert '数据库迁移' in instructions.read_text()

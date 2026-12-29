@@ -3,7 +3,7 @@
   <h1>PContext</h1>
   <p><strong>面向多 AI 工具的本地个人 Context 仓库</strong></p>
   <p>
-    <img src="docs/media/badge-release.svg" alt="Release v0.6.0-rc.1">&nbsp;
+    <img src="docs/media/badge-release.svg" alt="Release v0.6.0-rc.2">&nbsp;
     <img src="docs/media/badge-stack.svg" alt="Rust + Tauri v2">&nbsp;
     <img src="docs/media/badge-profiles.svg" alt="53 Tool Profiles">&nbsp;
     <img src="docs/media/badge-vault.svg" alt="XChaCha20-Poly1305">&nbsp;
@@ -35,6 +35,7 @@
   <img src="docs/media/arch-zh-dark.png" width="100%" alt="PContext 工作流：21 类会话源原话提炼、~/.pcontext 公私分层存储与跨 53 类工具挂载及动态召回">
 </picture>
 
+- **[自定义场景](docs/GUIDE.zh-CN.md#自定义场景)**　给写作、开发或旅行摄影分别配置规则、技能和资料权限。用中文名称即可新建，改名保留已有挂载，删除前会列出关联。
 - **原话溯源提炼与公私分流**：支持直接调用本机已登录的 **Codex、Claude Code、Antigravity** 客户端提炼（无需另填 API 密钥），或连接本地 `MLX`、`Ollama` 及兼容模型接口。发送前先在本机剥离密钥，模型输出需逐字核对用户原话并支持独立二次复核；研发规则进入明文收件箱对照合并，私人偏好可直接加密存入保险库（实录：[39 秒跨工具提炼](docs/media/connected-tools-zh.mp4) · [本地 Qwen3 4B 提炼](docs/media/local-model-zh.mp4)）。
 - **按任务动态调用经验与流程学习**：从仓库会话中提炼的开发经验默认只对**当前 Git 仓库**生效（同名异处目录互相隔离）。为 Codex 与 Claude Code 开启「按任务调用经验」后，会在提问或执行操作前按当前目录与任务自动匹配最多 3 条相关规范；还可按独立开关从已确认成功的命令序列中归纳候选流程。
 - **加密个人记忆时间线与个人保险库**：区分「给工具复用的工作指令」与「属于自己的生活经历」——带时间、地点、同行人与加密相册的**个人记忆**（支持按地点/年份检索及生成带出处编号的回顾，见[个人记忆模型实录](docs/media/personal-memories-zh.mp4)），同账号密码、图片/PDF 附件、生活习惯一并加密保存在个人保险库内，绝不写入系统提示词。

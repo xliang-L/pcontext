@@ -371,7 +371,7 @@ fn LessonRow(w: Workspace, item: Lesson) -> impl IntoView {
                 <span class="pc-stats">{format!("{} {}  ·  {} {}  ·  {} {}",t("送达","Shown"),stats.shown,t("有用","Helpful"),stats.helpful,t("不合适","Off target"),stats.harmful)}</span>
             </div>
             <div class="pc-evidence">
-                <span class="pill">{item.scenes.join(" · ")}</span>
+                <span class="pill">{crate::scenes::display_names(&item.scenes)}</span>
                 {g.project.map(|p|view!{<span class="pill accent">{if p.unassigned(){t("仅收藏 · 编辑以指定项目","Saved only · edit to assign a project").to_string()}else{p.label()}}</span>})}
                 {g.reviewed.then(||view!{<span class="pill">{t("已复核","Reviewed")}</span>})}
                 {paused.then(||view!{<span class="pill warn">{t("已暂停","Paused")}</span>})}

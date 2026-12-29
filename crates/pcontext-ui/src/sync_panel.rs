@@ -82,6 +82,7 @@ pub fn ToolTrial(
 
 #[component]
 pub fn SyncPanel(
+    scenes: ReadSignal<Vec<crate::api::SceneDto>>,
     lang: ReadSignal<Lang>,
     sources: ReadSignal<Vec<(String, String)>>,
     saved: ReadSignal<DistillSettingsDto>,
@@ -467,7 +468,7 @@ pub fn SyncPanel(
                     <Show when=move||provider.get().via_binding>
                         <div class="pc-dispatch-line pc-dispatch-meta">
                             <span>{move||if via.get().is_empty(){t("跟随挂载","Uses connection")}else{t("仅本次 · 不修改默认设置","This run only · defaults unchanged")}}</span>
-                            <span class="pc-binding-info">{move||scope_names().join(" · ")}</span>
+                            <span class="pc-binding-info">{move||crate::scenes::names(scenes,&scope_names(),lang.get())}</span>
                             <Show when=move||!provider.get().cli_model.is_empty()>
                                 <span class="pill">{move||provider.get().display()}</span>
                             </Show>
@@ -570,7 +571,7 @@ pub fn SyncPanel(
                                                 prop:checked=move||checked.with(|rows|rows.get(index).copied().unwrap_or(false))
                                                 on:change=move|ev|checked.update(|rows|if let Some(row)=rows.get_mut(index){*row=event_target_checked(&ev)})/>
                                             <span class="pill accent">{if c.skill_name.is_some(){"Skill"}else if c.kind=="methodology"{t("规则","Rule")}else{t("偏好","Preference")}}</span>
-                                            <strong>{c.title}</strong><span class="pill">{c.scenes.join(", ")}</span></label>
+                                            <strong>{c.title}</strong><span class="pill">{crate::scenes::display_names(&c.scenes)}</span></label>
                                         <p>{c.body}</p>
                                         {c.guidance.reviewed.then(||view!{<span class="pill ok">{t("模型已复核","Model reviewed")}</span>})}
                                         {c.guidance.project.as_ref().map(|_|view!{<span class="pill accent">{t("待确认项目范围","Check project scope in review")}</span>})}

@@ -165,7 +165,7 @@ fn default_pending() -> String {
     "pending".to_string()
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SceneDefaultsDto {
     #[serde(default = "default_deny")]
     pub vault_access: String,
@@ -175,7 +175,7 @@ fn default_deny() -> String {
     "deny".to_string()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SceneDto {
     pub id: String,
     pub name: String,

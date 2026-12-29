@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [简体中文指南](GUIDE.zh-CN.md) · [Adapter reference](HARNESS-ADAPTERS.md) · [Testing and packaging](TESTING.md)
 
-This guide covers **0.6.0-rc.1**. If you already use PContext, read [Upgrading](#upgrading) first.
+This guide covers **0.6.0-rc.2**. If you already use PContext, read [Upgrading](#upgrading) first.
 
 ## Try before connecting your tools
 
@@ -65,6 +65,29 @@ demo_pc web --port 0 --no-open
 ```
 
 The last command prints a single-use sign-in link valid for 90 seconds. Keep it private. Stop the temporary service with `Ctrl+C`.
+
+## Customize scenes
+
+Use a **Travel photography** scene for your photo tools and a **Writing** scene for your editor. Both can inherit shared preferences while keeping their own skills and private access settings.
+
+1. Open **Scenes → New scene** and enter a name. Names can use any language. You can also create a scene from a tool card or while editing a rule, skill, vault item or personal memory. The underlying draft stays open.
+2. Select parents to inherit their rules and skills. Deselect all parents for an independent scene. Private access never passes through inheritance and starts disabled. Models may receive scene names and descriptions during extraction, so keep sensitive details out.
+3. Assign the scene to your content. In **Workspace**, select it on the intended tool, preview and apply. Creating a scene never mounts it or grants access automatically. [Tool, scene and item permissions](#privacy-and-the-vault) apply to private content.
+4. Use **Edit** to rename a scene or adjust its parents, budget or access limit. To choose a CLI ID, open **Advanced** during creation. Renaming preserves the ID and existing mounts. Sync any affected instruction files when prompted.
+5. **Delete** checks for links first. Reassign the listed content or disconnect the associated tools before confirming. Private records appear as counts only. No content is moved or deleted. You can remove the software and personal presets. The base scene `core` can be renamed and is always retained.
+
+**Help the model route suggestions.** Describe your travel photography scene with a scope such as “shooting checklists, camera settings and editing preferences.” Only available scenes are offered. For JSON-only model APIs, long IDs get temporary short handles that map back exactly. With second review enabled, the reviewer also checks whether a suggestion fits the custom scene. This can use an extra model call. Check the scene in the inbox before approving.
+
+The CLI can generate an ID with `pcontext scene add --name "Travel photography" --inherits core`. The example below chooses a specific ID, renames the scene, clears its parent and removes it while unused. Pass `--scenes` explicitly to commands whose original preset you removed.
+
+```sh
+pcontext scene add travel --name "Trip photos" --inherits core
+pcontext scene edit travel --name "Film photography" --clear-inherits
+pcontext scene list
+pcontext scene delete travel
+```
+
+Removing a scene from a tool removes its vault grant as well. Select it explicitly when granting access again. The CLI accepts a subset of directly mounted scenes via `--vault-scenes`. For an existing `travel` scene, try `pcontext attach codex --scenes core,travel --vault metadata-only --vault-scenes travel --dry-run`.
 
 ## Upgrading
 
@@ -243,7 +266,7 @@ A personal memory can be private, counted only or available by request. To reque
 - The default home is `~/.pcontext`. Work preferences, rules, skills, ordinary candidates and projected instructions are local plaintext. Personal memory titles, dates, places, people, stories, tags, evidence, originals and thumbnails are encrypted. Record IDs, revisions, scenes, grants and review status are local metadata. Vault fields and attachments are encrypted. Labels, field names, scenes and local audit details can be stored as plaintext metadata. Keep secrets out of names.
 - Models and background scans are disabled by default. When enabled, the provider receives user messages and scene descriptions. Local filtering can miss private data. Remote APIs may charge for requests. Store a key using the OS credential service or name an environment variable. Set the scheduled scan interval to zero to turn it off.
 - **Vault → Add item** handles passwords, images and PDFs, personal preferences and custom fields. The UI accepts PNG, JPEG, WebP and PDF attachments up to 16 MiB each. New items are private by default. Legacy identity records remain readable. Labels, field names, scene names and legacy filenames may be visible to tools allowed to list the catalog.
-- Set a scene limit in **Context & Skills**, choose direct scenes and vault grants in **Workspace → Configure**, and set each item's policy. All three limits apply to each access path. If an item belongs to multiple scenes, any authorized direct path may grant access. Check the tool list on the item. Inherited scenes never grant vault access. Catalog-only tools cannot read fields. An approved request is checked again before data is delivered.
+- Set a scene limit in **Scenes**, choose direct scenes and vault grants in **Workspace → Configure**, and set each item's policy. All three limits apply to each access path. If an item belongs to multiple scenes, any authorized direct path may grant access. Check the tool list on the item. Inherited scenes never grant vault access. Catalog-only tools cannot read fields. An approved request is checked again before data is delivered.
 - `pcontext vault init` uses a hidden interactive prompt. Alternatively, `pcontext vault init --keychain` requires an available native credential service. `pcontext vault add-record demo --label Demo --field account` and `pcontext vault edit demo --field account` prompt without echoing values. Avoid putting credentials in command arguments or logs.
 - `pcontext vault reveal demo --field account` displays plaintext on your terminal. Piping also requires `--allow-non-tty`. Tool bindings default to deny. Set `--vault metadata-only` or `--vault ask-each-time` explicitly. Individual approvals require a running service and cover only requested fields or attachments. Expiry cannot retract copies or guarantee physical erasure.
 - The console binds to loopback. Reserve `daemon --show-token` for trusted local integrations. Programs running under your OS account can launch the console and read local files. Treat those programs as trusted. Local audit history is editable by the account owner.

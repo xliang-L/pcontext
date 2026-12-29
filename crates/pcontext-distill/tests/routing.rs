@@ -286,3 +286,41 @@ fn exact_quotes_do_not_authorize_turning_optional_conditions_into_bans() {
     }
     worker.join().unwrap();
 }
+
+#[test]
+fn json_model_scene_handles_resolve_only_against_the_current_request() {
+    use pcontext_core::{slugify, PContextStore};
+    use pcontext_distill::distill_text;
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let store = PContextStore::new(root.path().join("hub"));
+    store.init().unwrap();
+    let mut custom = store.get_scene("coding").unwrap();
+    custom.name = "旅行摄影".into();
+    custom.id = slugify(&custom.name);
+    let original = custom.id.clone();
+    let (cfg, worker) = support::provider(2, |idx, turns| {
+        let suggestion = |scene: &str| json!({"evidence":turns[0],"title":"拍摄","body":turns[0],"kind":"memory","scenes":[scene]});
+        let rows = if idx == 0 {
+            vec![
+                suggestion("@2"),
+                suggestion("@20"),
+                suggestion("life-admin"),
+            ]
+        } else {
+            vec![suggestion("@2")]
+        };
+        (200, json!({"candidates":rows}))
+    });
+    let text = "每次旅行拍摄，我都只保留原片。";
+    let base = store.get_scene("core").unwrap();
+    let result = distill_text(text, &[base.clone(), custom.clone()], &cfg).unwrap();
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].scenes, [original]);
+    assert_eq!(result.rejected, 2);
+    let second = distill_text(text, &[base], &cfg).unwrap();
+    assert_eq!(second.rejected, 1);
+    assert!(second.candidates.is_empty());
+    worker.join().unwrap();
+    assert!(distill_text(text, &[], &cfg).unwrap().candidates.is_empty());
+}

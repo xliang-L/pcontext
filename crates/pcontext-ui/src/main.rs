@@ -8,6 +8,8 @@ mod i18n;
 mod icons;
 mod learning_view;
 mod moments_view;
+mod scenes;
+use scenes::{NewScene, SceneDialogs, SceneUi};
 mod sync_panel;
 mod ux;
 mod vault_view;
@@ -89,7 +91,7 @@ impl Default for HarnessDraft {
             recall: false,
             learn_workflows: false,
             static_instructions: true,
-            scenes: vec!["core".into(), "coding".into()],
+            scenes: vec!["core".into()],
             vault_policy: "deny".into(),
             max_tokens: 2400,
             write_policy: "propose".into(),
@@ -108,7 +110,7 @@ struct InboxEditDraft {
     project_dir: String,
     title: String,
     body: String,
-    scenes_csv: String,
+    scenes: Vec<String>,
     kind: String,
     priority: String,
     skill_slug: String,
@@ -169,6 +171,7 @@ fn App() -> impl IntoView {
 
     let (active_tab, set_active_tab) = signal(Tab::Overview);
     let (assets_subtab, set_assets_subtab) = signal(AssetsSubTab::Context);
+    let asset_scene = RwSignal::new(String::new());
     let (vault_subtab, set_vault_subtab) = signal(VaultSubTab::Items);
     let (toast, set_toast) = signal(Option::<String>::None);
     let (demo, set_demo) = signal(false);
@@ -246,6 +249,17 @@ fn App() -> impl IntoView {
     let (onboarding_dismissed, set_onboarding_dismissed) =
         signal(ux::preference("pc-start-hidden").as_deref() == Some("yes"));
     let (quick_rule, set_quick_rule) = signal(String::new());
+    let quick_target = RwSignal::new(String::new());
+    let quick_scene = move || {
+        scenes.with(|list| {
+            let target = quick_target.get();
+            if list.iter().any(|s| s.id == target) {
+                target
+            } else {
+                scenes::work_default(list)
+            }
+        })
+    };
     let (rule_form, set_rule_form) = signal(false);
     let (saving_rule, set_saving_rule) = signal(false);
     let (show_all_tools, set_show_all_tools) = signal(false);
@@ -312,6 +326,7 @@ fn App() -> impl IntoView {
         if !authenticated.get_untracked() {
             return;
         }
+        asset_scene.set(String::new());
         set_assets_subtab.set(AssetsSubTab::Context);
         set_active_tab.set(Tab::Assets);
         request_animation_frame(|| ux::focus("context-query"));
@@ -532,11 +547,44 @@ fn App() -> impl IntoView {
         set_batch_confirm.set(None);
     });
 
+    let scene_request = RwSignal::new(0usize);
     let fetch_scenes = move || {
+        scene_request.update(|n| *n += 1);
+        let request = scene_request.get_untracked();
         spawn_local(async move {
             if let Ok(resp) = Request::get("/api/scenes").send().await {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Ok(s) = serde_json::from_value::<Vec<SceneDto>>(v["scenes"].clone()) {
+                        if scene_request.get_untracked() != request
+                            || scenes.with_untracked(|old| *old == s)
+                        {
+                            return;
+                        }
+                        let valid = |id: &String| s.iter().any(|sc| sc.id == *id);
+                        if scenes.with_untracked(|old| old.iter().any(|sc| !valid(&sc.id))) {
+                            set_harness_drafts.update(|drafts| {
+                                for draft in drafts.values_mut() {
+                                    draft.scenes.retain(valid);
+                                    draft.allowed_scenes.retain(valid);
+                                }
+                            });
+                            set_config_snapshot.update(|snapshot| {
+                                if let Some((_, draft)) = snapshot {
+                                    draft.scenes.retain(valid);
+                                    draft.allowed_scenes.retain(valid);
+                                }
+                            });
+                            set_inbox_edits.update(|edits| {
+                                for draft in edits.values_mut() {
+                                    draft.scenes.retain(valid);
+                                }
+                            });
+                            if !valid(&quick_target.get_untracked()) {
+                                quick_target.set(String::new());
+                            }
+                            set_preview_modal.set(None);
+                            set_route_result.set(None);
+                        }
                         set_scenes.set(s);
                     }
                 }
@@ -677,6 +725,40 @@ fn App() -> impl IntoView {
         }
     };
 
+    let open_scenes = move || {
+        set_assets_subtab.set(AssetsSubTab::Scenes);
+        set_active_tab.set(Tab::Assets);
+    };
+    SceneUi::install(
+        lang,
+        scenes,
+        set_toast,
+        Callback::new(move |_| refresh_active()),
+        Callback::new(
+            move |(kind, scene_id): (String, String)| match kind.as_str() {
+                "binding" => {
+                    set_tool_query.set(String::new());
+                    set_active_tab.set(Tab::Overview);
+                }
+                "inbox" => set_active_tab.set(Tab::Inbox),
+                "project" => set_active_tab.set(Tab::AgentFiles),
+                "moments" => set_active_tab.set(Tab::Moments),
+                "vault" => {
+                    set_vault_subtab.set(VaultSubTab::Items);
+                    set_active_tab.set(Tab::Vault);
+                }
+                "skill" => set_assets_subtab.set(AssetsSubTab::Skills),
+                "memory" | "methodology" => {
+                    asset_scene.set(scene_id);
+                    set_include_archived.set(true);
+                    set_assets_subtab.set(AssetsSubTab::Context);
+                    fetch_items();
+                }
+                _ => open_scenes(),
+            },
+        ),
+    );
+
     let start_sse_once = move || {
         if sse_started.get_untracked() {
             return;
@@ -752,6 +834,9 @@ fn App() -> impl IntoView {
             set_remove_key.set(false);
             set_settings_dirty.set(false);
         }
+        if tab != Tab::Assets {
+            asset_scene.set(String::new());
+        }
         if tab != Tab::Vault {
             set_vault_items.set(vec![]);
             set_vault_prefill_hint.set(None);
@@ -789,8 +874,17 @@ fn App() -> impl IntoView {
         }
     });
 
+    let new_draft = move || {
+        let mut draft = HarnessDraft::default();
+        if scenes.with(|list| list.iter().any(|s| s.id == "coding")) {
+            draft.scenes.push("coding".into());
+        }
+        draft
+    };
     let get_draft = move |id: &str| -> HarnessDraft {
-        harness_drafts.get().get(id).cloned().unwrap_or_default()
+        harness_drafts
+            .with(|drafts| drafts.get(id).cloned())
+            .unwrap_or_else(new_draft)
     };
 
     let primary_tool = move |h: &HarnessDto| {
@@ -897,11 +991,7 @@ fn App() -> impl IntoView {
             .chars()
             .take(24)
             .collect::<String>();
-        let scene = if scenes.get().iter().any(|s| s.id == "coding") {
-            "coding"
-        } else {
-            "core"
-        };
+        let scene = quick_scene();
         let msg = t(
             "规则已保存。点击下方工具的「预览」查看效果。",
             "Rule saved. Preview it on a tool below.",
@@ -1151,9 +1241,14 @@ fn App() -> impl IntoView {
                             </button>
                         </Show>
 
+                        <button class=move||if active_tab.get()==Tab::Assets && assets_subtab.get()==AssetsSubTab::Scenes{"nav-btn active"}else{"nav-btn"}
+                            on:click=move |_|open_scenes()>
+                            <span class="nav-btn-left">{icon_scenes()}<span>{move||t("场景管理","Scenes")}</span></span>
+                            <span class="pill">{move||scenes.with(Vec::len)}</span>
+                        </button>
                         <button
-                            class=move || if active_tab.get() == Tab::Assets { "nav-btn active" } else { "nav-btn" }
-                            on:click=move |_| set_active_tab.set(Tab::Assets)
+                            class=move || if active_tab.get() == Tab::Assets && assets_subtab.get()!=AssetsSubTab::Scenes { "nav-btn active" } else { "nav-btn" }
+                            on:click=move |_|{if assets_subtab.get_untracked()==AssetsSubTab::Scenes{set_assets_subtab.set(AssetsSubTab::Context);}set_active_tab.set(Tab::Assets);}
                         >
                             <span class="nav-btn-left">
                                 {icon_layers()}
@@ -1322,7 +1417,7 @@ fn App() -> impl IntoView {
                                             <h3>{move || t("敏感资料即时授权请求（JIT Approval）", "Just-in-Time Vault Approval Required")}</h3>
                                             <div style="margin-bottom:6px;">
                                                 <strong>{ap.harness.clone()}</strong>
-                                                " ("<span class="mono">{ap.scene.clone()}</span>") → "
+                                                " ("<span>{scenes::display_names(std::slice::from_ref(&ap.scene))}</span>") → "
                                                 <strong>{ap.item_label.clone()}</strong>
                                                 " "<span class="subtle mono">{ap.item_id.clone()}</span>
                                             </div>
@@ -1498,7 +1593,7 @@ fn App() -> impl IntoView {
                                         <h3>{move||if counts.get().memories+counts.get().methodologies>0{
                                             t("已有规则可以使用，先看看工具会读到什么","Preview the rules your tools will receive")
                                         }else{t("从一条常用规则开始","Start with one rule you use often")}}</h3>
-                                        <p>{move||t("先查看现有指令，或添加一条开发规则。预览后再决定接入哪些工具。","Import existing instructions or add a rule. Preview the result before connecting a tool.")}</p>
+                                        <p>{move||t("先查看现有指令，或给常用场景添加一条规则。预览后再决定接入哪些工具。","Import existing instructions or add a rule. Preview the result before connecting a tool.")}</p>
                                         <div class="row-start">
                                             <button class="btn sm" on:click=move |_|set_active_tab.set(Tab::AgentFiles)>{icon_file_code()}{move||t("查看本机指令","Open Agent Files")}</button>
                                             <button class="btn secondary sm" on:click=move |_|{
@@ -1522,9 +1617,18 @@ fn App() -> impl IntoView {
                                         </div>
                                         <Show when=move||rule_form.get()>
                                             <div class="quick-rule">
-                                                <label for="quick-rule">{move||t("常用开发规则","Coding rule")}</label>
+                                                <div class="scene-field-head quick-scene">
+                                                    <label for="quick-scene">{move||t("规则归属","Scene for this rule")}</label>
+                                                    <select id="quick-scene" prop:value=quick_scene on:change=move|e|quick_target.set(event_target_value(&e))>
+                                                        <For each=move||scenes.get() key=SceneDto::key children=move|s|{
+                                                            let id=s.id.clone();
+                                                            view!{<option value=s.id.clone() selected=move||quick_scene()==id>{s.display(lang)}</option>}
+                                                        }/>
+                                                    </select>
+                                                    <NewScene/>
+                                                </div>
                                                 <div class="row-start">
-                                                    <input id="quick-rule" data-enter="quick-save" type="text" maxlength="600"
+                                                    <input id="quick-rule" aria-label=move||t("常用规则","Rule") data-enter="quick-save" type="text" maxlength="600"
                                                         prop:value=move||quick_rule.get() on:input=move |ev|set_quick_rule.set(event_target_value(&ev))
                                                         placeholder=move||t("例如，修改数据库前先备份并验证回滚。","For example, back up the database before every migration.")/>
                                                     <button class="btn sm" id="quick-save" disabled=move||saving_rule.get()||quick_rule.get().trim().is_empty()
@@ -1589,7 +1693,7 @@ fn App() -> impl IntoView {
                                             {move || route_result.get().map(|res| view! {
                                                 <div style="border-top:1px solid var(--border-subtle); padding-top:12px;">
                                                     <div class="row-start" style="margin-bottom:8px;">
-                                                        <span class="pill accent">{format!("Scenes: {}", res.resolved_scenes.join(" → "))}</span>
+                                                        <span class="pill accent">{format!("Scenes: {}", scenes::names(scenes,&res.resolved_scenes,lang.get()))}</span>
                                                         <span class="pill ok">{format!("{} / {} tok", res.token_budget.used, res.token_budget.max)}</span>
                                                         <span class="pill">{vault_policy_badge(&res.vault_policy,lang.get())}</span>
                                                         {res.vault_scope.into_iter().map(|(id,policy)|view!{<span class="pill">{id}" · "{vault_policy_badge(&policy,lang.get())}</span>}).collect_view()}
@@ -1728,13 +1832,14 @@ fn App() -> impl IntoView {
                                                     {is_gemini.then(||view!{<div class="issue-text">{move||t("Antigravity 也可能读取 GEMINI.md。需要隔离时，在配置中关闭写入指令文件。","Antigravity may also read GEMINI.md. Disable the instruction file in Configure for separate scopes.")}</div>})}
                                                     // Scene selection
                                                     <div>
-                                                        <div class="subtle" style="margin-bottom:6px;">
-                                                            {move || t("允许读取的场景", "Allowed scenes")}
+                                                        <div class="scene-field-head">
+                                                            <span class="subtle">{move || t("允许读取的场景", "Allowed scenes")}</span>
+                                                            <NewScene/>
                                                         </div>
                                                         <div class="chips">
                                                             <For
                                                                 each=move || scenes.get()
-                                                                key=|s| s.id.clone()
+                                                                key=SceneDto::key
                                                                 children=move |sc| {
                                                                     let sc_id = sc.id.clone();
                                                                     let sc_id_cls = sc_id.clone();
@@ -1749,7 +1854,7 @@ fn App() -> impl IntoView {
                                                                                 let sid = sc_id.clone();
                                                                                 let hkey = hc2.clone();
                                                                                 set_harness_drafts.update(|map| {
-                                                                                    let entry = map.entry(hkey).or_default();
+                                                                                    let entry = map.entry(hkey).or_insert_with(new_draft);
                                                                                     if let Some(pos) = entry.scenes.iter().position(|x| x == &sid) {
                                                                                         if entry.scenes.len() > 1 {
                                                                                             entry.scenes.remove(pos);
@@ -1761,7 +1866,7 @@ fn App() -> impl IntoView {
                                                                                 });
                                                                             }
                                                                             title=sc.description.clone()
-                                                                        >{sc.id}</button>
+                                                                         data-scene=sc.id.clone()>{sc.display(lang)}</button>
                                                                     }
                                                                 }
                                                             />
@@ -1973,7 +2078,7 @@ fn App() -> impl IntoView {
                                         </div>
                                     </div>
                                 </div>
-                                <sync_panel::SyncPanel lang=lang sources=harvest_sources saved=saved_distill demo=demo demo_tools=demo_tools vault_unlocked=vault_unlocked
+                                <sync_panel::SyncPanel lang=lang scenes=scenes sources=harvest_sources saved=saved_distill demo=demo demo_tools=demo_tools vault_unlocked=vault_unlocked
                                     bindings=bindings budgets=binding_budgets shortcut=shortcut native_status=native_status
                                     on_settings=Callback::new(move |_|set_active_tab.set(Tab::Settings))
                                     on_done=Callback::new(move |_|{fetch_inbox();fetch_overview();}) />
@@ -2048,7 +2153,7 @@ fn App() -> impl IntoView {
                                                 share_across_projects:false,project_dir:String::new(),
                                                 title: c.title.clone(),
                                                 body: c.body.clone(),
-                                                scenes_csv: c.scenes.join(","),
+                                                scenes: c.scenes.clone(),
                                                 kind: c.kind.clone(),
                                                 priority: c.priority.clone(),
                                                 skill_slug: c.skill_name.clone().unwrap_or_default(),
@@ -2115,7 +2220,7 @@ fn App() -> impl IntoView {
                                                                     view!{<ReadMore text=c.body.clone() lang=lang/>}.into_any()
                                                                 }else{().into_any()}}
                                                                 <div class="subtle mono" style="margin-top:5px;">
-                                                                    {format!("{} · {}{}", c.scenes.join(", "), if c.proposed_by=="distill:preview" {t("试提炼","Passage")} else {c.proposed_by.trim_start_matches("distill:")}, c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
+                                                                    {format!("{} · {}{}", scenes::names(scenes,&c.scenes,lang.get()), if c.proposed_by=="distill:preview" {t("试提炼","Passage")} else {c.proposed_by.trim_start_matches("distill:")}, c.source_model.as_ref().map(|m|format!(" · {m}")).unwrap_or_default())}
                                                                 </div>
                                                                 <div class="pc-evidence">
                                                                     {c.guidance.project.as_ref().filter(|p|!p.unassigned()).map(|project|view!{<span class="pill accent">{t("仅项目","Project only")} " · " {project.label()}</span>})}
@@ -2154,13 +2259,12 @@ fn App() -> impl IntoView {
                                                                         <div class="row-start" style="gap:5px;">
                                                                             <button class="btn ok xs" on:click=move |_| {
                                                                                 let ed = get_ed(&ca, &da);
-                                                                                let scs: Vec<String> = ed.scenes_csv.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
                                                                                 let id = ca.clone();
                                                                                 let msg = if library_only(){t("已收藏。可在「经验与调用」里指定项目。","Saved. Assign a project under Experience.")}
                                                                                 else if ed.skill_slug.is_empty(){t("已批准入库","Approved")}else{t("已保存为 Skill","Saved as Skill")}.to_string();
                                                                                 spawn_local(async move {
                                                                                     if let Err(e)=crate::ux::read_response(Request::post(&format!("/api/inbox/{id}/approve"))
-                                                                                        .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": scs, "kind": ed.kind, "priority": ed.priority,"promote_as_skill":ed.skill_slug}))
+                                                                                        .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": ed.scenes, "kind": ed.kind, "priority": ed.priority,"promote_as_skill":ed.skill_slug}))
                                                                                         .unwrap()
                                                                                         .send()
                                                                                         .await).await{set_toast.set(Some(e));return;}
@@ -2182,13 +2286,12 @@ fn App() -> impl IntoView {
                                                                             }>{move || t("编辑", "Edit")}</button>
                                                                             <button class="btn ghost xs" on:click=move |_| {
                                                                                 let ed = get_ed(&cs, &ds);
-                                                                                let scs: Vec<String> = ed.scenes_csv.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
                                                                                 let slug = if ed.skill_slug.trim().is_empty() { ed.title.clone() } else { ed.skill_slug.clone() };
                                                                                 let id = cs.clone();
                                                                                 let msg = t("已沉淀为 Skill", "Saved as Skill").to_string();
                                                                                 spawn_local(async move {
                                                                                     if let Err(e)=crate::ux::read_response(Request::post(&format!("/api/inbox/{id}/approve"))
-                                                                                        .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": scs, "promote_as_skill": slug}))
+                                                                                        .json(&json!({"trigger":ed.trigger,"except":ed.except,"rationale":ed.rationale,"project_dir":ed.assigned_project(),"share_across_projects":ed.share_across_projects,"title": ed.title, "body": ed.body, "scenes": ed.scenes, "promote_as_skill": slug}))
                                                                                         .unwrap()
                                                                                         .send()
                                                                                         .await).await{set_toast.set(Some(e));return;}
@@ -2238,7 +2341,7 @@ fn App() -> impl IntoView {
                                                                     <input type="checkbox" prop:checked=move||scope_draft().share_across_projects
                                                                         on:change=move|ev|set_inbox_edits.update(|m|m.entry(scope_key.get_value()).or_insert_with(||scope_default.get_value()).share_across_projects=event_target_checked(&ev))/>
                                                                     {move||t("允许跨项目共享","Share across projects")}
-                                                                    <span class="pill">{move||scope_draft().scenes_csv}</span>
+                                                                    <span class="pill">{move||scenes::names(scenes,&scope_draft().scenes,lang.get())}</span>
                                                                 </label>
                                                             </div>
                                                         </div>
@@ -2253,7 +2356,7 @@ fn App() -> impl IntoView {
                                                         let draft=d_replace.clone();
                                                         let review=move|action:&str|{
                                                             let edit=get_ed(&target,&draft);
-                                                            let scenes=edit.scenes_csv.split(',').map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>();
+                                                            let scenes=&edit.scenes;
                                                             let data=json!({"target_id":old_id,"expected_updated_at":when,"action":action,"project_dir":edit.assigned_project(),"share_across_projects":edit.share_across_projects,
                                                                 "trigger":edit.trigger,"except":edit.except,"rationale":edit.rationale,"title":edit.title,"kind":edit.kind,"priority":edit.priority,"body":edit.body,"scenes":scenes});
                                                             let id=target.clone();
@@ -2284,12 +2387,12 @@ fn App() -> impl IntoView {
                                                             let id_k = cid.clone(); let fb_k = init_draft.clone();
                                                             let id_p = cid.clone(); let fb_p = init_draft.clone();
                                                             let id_t = cid.clone(); let fb_t = init_draft.clone();
-                                                            let id_s = cid.clone(); let fb_s = init_draft.clone();
+
                                                             let id_b = cid.clone(); let fb_b = init_draft.clone();
                                                             let id_k2 = id_k.clone(); let fb_k2 = fb_k.clone();
                                                             let id_p2 = id_p.clone(); let fb_p2 = fb_p.clone();
                                                             let id_t2 = id_t.clone(); let fb_t2 = fb_t.clone();
-                                                            let id_s2 = id_s.clone(); let fb_s2 = fb_s.clone();
+
                                                             let id_b2 = id_b.clone(); let fb_b2 = fb_b.clone();
                                                             let edit_key=StoredValue::new(cid.clone());
                                                             let fallback=StoredValue::new(init_draft.clone());
@@ -2329,15 +2432,26 @@ fn App() -> impl IntoView {
                                                                                 set_inbox_edits.update(|m| { m.entry(id_t2.clone()).or_insert_with(|| fb_t2.clone()).title = v; });
                                                                             }
                                                                         />
-                                                                        <input
-                                                                            type="text"
-                                                                            placeholder="coding,core"
-                                                                            prop:value=move || get_ed(&id_s, &fb_s).scenes_csv
-                                                                            on:input=move |ev| {
-                                                                                let v = event_target_value(&ev);
-                                                                                set_inbox_edits.update(|m| { m.entry(id_s2.clone()).or_insert_with(|| fb_s2.clone()).scenes_csv = v; });
+                                                                    </div>
+                                                                    <div class="scene-field-head">
+                                                                        <span class="field-label">{move||t("归属场景","Scenes")}</span>
+                                                                        <NewScene/>
+                                                                    </div>
+                                                                    <div class="chips inbox-scenes">
+                                                                        <For each=move||scenes.get() key=SceneDto::key children=move|s|{
+                                                                            let sid=s.id.clone();
+                                                                            let active=Signal::derive(move||draft().scenes.contains(&sid));
+                                                                            let choose=s.id.clone();
+                                                                            view!{
+                                                                                <button class="chip" class:selected=move||active.get() aria-pressed=move||active.get()
+                                                                                    on:click=move |_|set_inbox_edits.update(|m|{
+                                                                                        let edit=m.entry(edit_key.get_value()).or_insert_with(||fallback.get_value());
+                                                                                        if edit.scenes.contains(&choose){
+                                                                                            if edit.scenes.len()>1 {edit.scenes.retain(|id|id!=&choose);}
+                                                                                        }else{edit.scenes.push(choose.clone());}
+                                                                                    })>{s.display(lang)}</button>
                                                                             }
-                                                                        />
+                                                                        }/>
                                                                     </div>
                                                                     <textarea
                                                                         rows="3"
@@ -2400,6 +2514,7 @@ fn App() -> impl IntoView {
                                 <AssetsView
                                     lang=lang
                                     subtab=assets_subtab
+                                    filter_scene=asset_scene
                                     set_subtab=set_assets_subtab
                                     scenes=scenes
                                     items=items
@@ -2779,11 +2894,11 @@ fn App() -> impl IntoView {
                                     </div>
 
                                     <div class="field-group" style="margin-bottom:14px;">
-                                        <label class="field-label">{move || t("选择挂载场景", "Mounted Scenes")}</label>
+                                        <div class="scene-field-head"><span class="field-label">{move || t("选择挂载场景", "Mounted Scenes")}</span><NewScene/></div>
                                         <div class="chips">
                                             <For
                                                 each=move || scenes.get()
-                                                key=|s| s.id.clone()
+                                                key=SceneDto::key
                                                 children=move |sc| {
                                                     let sid = sc.id.clone();
                                                     let sid_c = sid.clone();
@@ -2796,7 +2911,7 @@ fn App() -> impl IntoView {
                                                                 let s = sid.clone();
                                                                 let hk = h2.clone();
                                                                 set_harness_drafts.update(|m| {
-                                                                    let e = m.entry(hk).or_default();
+                                                                    let e = m.entry(hk).or_insert_with(new_draft);
                                                                     if let Some(p) = e.scenes.iter().position(|x| x == &s) {
                                                                         if e.scenes.len() > 1 { e.scenes.remove(p); e.allowed_scenes.retain(|id|id!=&s); }
                                                                     } else {
@@ -2804,7 +2919,7 @@ fn App() -> impl IntoView {
                                                                     }
                                                                 });
                                                             }
-                                                        >{sc.id}</button>
+                                                         data-scene=sc.id.clone()>{sc.display(lang)}</button>
                                                     }
                                                 }
                                             />
@@ -2816,7 +2931,7 @@ fn App() -> impl IntoView {
                                             <label class="pc-review-opt">
                                                 <input id="pc-recall" type="checkbox" prop:checked=move||hook_draft().recall
                                                     on:change=move|ev|set_harness_drafts.update(|m|{
-                                                        let d=m.entry(hook_id.get_value()).or_default();
+                                                        let d=m.entry(hook_id.get_value()).or_insert_with(new_draft);
                                                         d.recall=event_target_checked(&ev);
                                                         if !d.recall{d.learn_workflows=false;}
                                                     })/>
@@ -2827,7 +2942,7 @@ fn App() -> impl IntoView {
                                             <Show when=move||hook_draft().recall>
                                                 <label class="pc-review-opt">
                                                     <input id="pc-workflows" type="checkbox" prop:checked=move||hook_draft().learn_workflows
-                                                        on:change=move|ev|set_harness_drafts.update(|m|m.entry(hook_id.get_value()).or_default().learn_workflows=event_target_checked(&ev))/>
+                                                        on:change=move|ev|set_harness_drafts.update(|m|m.entry(hook_id.get_value()).or_insert_with(new_draft).learn_workflows=event_target_checked(&ev))/>
                                                     <span><strong>{move||t("从成功操作中学习","Learn from completed work")}</strong>
                                                         <small>{move||t("仅限开发场景。记录允许的命令步骤及成败，随下一次提炼发给模型。建议需人工批准。关闭后清除待处理步骤。","Coding only. Allowlisted steps and outcomes go to the model on the next sync. Suggestions need approval. Turning off removes queued steps.")}</small>
                                                     </span>
@@ -2838,7 +2953,7 @@ fn App() -> impl IntoView {
                                     {has_rules.then(||view!{
                                         <label class="row-start muted" style="margin-bottom:14px;">
                                             <input type="checkbox" prop:checked=move||get_draft(&h_file).static_instructions
-                                                on:change=move|ev|set_harness_drafts.update(|m|m.entry(h_toggle.clone()).or_default().static_instructions=event_target_checked(&ev)) />
+                                                on:change=move|ev|set_harness_drafts.update(|m|m.entry(h_toggle.clone()).or_insert_with(new_draft).static_instructions=event_target_checked(&ev)) />
                                             {move||t("写入指令文件","Write instruction file")}
                                         </label>
                                     })}
@@ -2850,7 +2965,7 @@ fn App() -> impl IntoView {
                                                 on:change=move |ev| {
                                                     let v = event_target_value(&ev);
                                                     set_harness_drafts.update(|m| {
-                                                        let draft=m.entry(h_vp2.clone()).or_default();
+                                                        let draft=m.entry(h_vp2.clone()).or_insert_with(new_draft);
                                                         if v=="deny"{draft.allowed_scenes.clear();}
                                                         draft.vault_policy=v;
                                                     });
@@ -2868,7 +2983,7 @@ fn App() -> impl IntoView {
                                                 disabled=!has_rules prop:value=move || get_draft(&h_tok).max_tokens.to_string()
                                                 on:input=move |ev| {
                                                     let v: usize = event_target_value(&ev).parse().unwrap_or(2400);
-                                                    set_harness_drafts.update(|m| m.entry(h_tok2.clone()).or_default().max_tokens = v);
+                                                    set_harness_drafts.update(|m| m.entry(h_tok2.clone()).or_insert_with(new_draft).max_tokens = v);
                                                 }
                                             />
                                         </div>
@@ -2878,7 +2993,7 @@ fn App() -> impl IntoView {
                                                 disabled=!has_mcp prop:value=move || current_write.get()
                                                 on:change=move |ev| {
                                                     let v = event_target_value(&ev);
-                                                    set_harness_drafts.update(|m| m.entry(h_wp2.clone()).or_default().write_policy = v);
+                                                    set_harness_drafts.update(|m| m.entry(h_wp2.clone()).or_insert_with(new_draft).write_policy = v);
                                                 }
                                             >
                                                 <option value="propose" selected=move||current_write.get()=="propose">{move || t("允许提议进收件箱 (propose)", "Propose to Review Inbox")}</option>
@@ -2892,7 +3007,7 @@ fn App() -> impl IntoView {
                                                 prop:value=move || get_draft(&h_ttl).ephemeral_ttl_seconds.to_string()
                                                 on:input=move |ev| {
                                                     let v: u64 = event_target_value(&ev).parse().unwrap_or(60);
-                                                    set_harness_drafts.update(|m| m.entry(h_ttl2.clone()).or_default().ephemeral_ttl_seconds = v);
+                                                    set_harness_drafts.update(|m| m.entry(h_ttl2.clone()).or_insert_with(new_draft).ephemeral_ttl_seconds = v);
                                                 }
                                             />
                                         </div>
@@ -2913,13 +3028,13 @@ fn App() -> impl IntoView {
                                                 let text=vault_policy_badge(access,lang.get());
                                                 view!{<button class="chip" class:selected=selected disabled=!enabled && !selected aria-pressed=selected
                                                     on:click=move |_|set_harness_drafts.update(|map|{
-                                                        let draft=map.entry(key.clone()).or_default();
+                                                        let draft=map.entry(key.clone()).or_insert_with(new_draft);
                                                         if draft.allowed_scenes.contains(&id){draft.allowed_scenes.retain(|x|x!=&id)}else{draft.allowed_scenes.push(id.clone());}
-                                                    })>{s.id}" · "{text}</button>}
+                                                    })>{s.label(lang.get())}" · "{text}</button>}
                                             }).collect_view()
                                         }}
                                         </div>
-                                        <p class="subtle">{move||t("未选中即隔离。场景上限可在「知识与技能 → 场景」中修改。普通技能可继承，保险库必须直接授权。","Unselected scenes stay isolated. Edit limits in Context & Skills → Scenes. Inherited skills never grant vault access.")}</p>
+                                        <p class="subtle">{move||t("未选中即隔离。场景上限可在「场景管理」中修改。普通技能可继承，保险库必须直接授权。","Unselected scenes stay isolated. Edit limits in Scenes. Inherited skills never grant vault access.")}</p>
                                     </div>
 
                                     <div class="modal-footer">
@@ -2954,7 +3069,7 @@ fn App() -> impl IntoView {
                                     <button class="btn ghost sm" on:click=move |ev|{ev.stop_propagation();set_preview_modal.set(None)}>"×"</button>
                                 </div>
                                 <div class="row-start" style="margin-bottom:12px;">
-                                    <span class="pill accent">{format!("{} · {}", t("场景","Scenes"),pv.resolved_scenes.join(" → "))}</span>
+                                    <span class="pill accent">{format!("{} · {}", t("场景","Scenes"),scenes::names(scenes,&pv.resolved_scenes,lang.get()))}</span>
                                     {pv.vault_scope.iter().map(|(id,policy)|view!{<span class="pill">{id.clone()}" · "{vault_policy_badge(policy,lang.get())}</span>}).collect_view()}
                                     <span class="pill ok">{format!("~{} tokens", pv.estimated_tokens)}</span>
                                     <span class="pill">{format!("{} {} · {} {}",t("直接写入","Inline"),pv.included_items,t("按需读取","On demand"),pv.omitted_items)}</span>
@@ -3169,6 +3284,7 @@ fn App() -> impl IntoView {
                         </div>
                     </div>
                 </Show>
+                <SceneDialogs/>
             </Show>
         </div>
     }

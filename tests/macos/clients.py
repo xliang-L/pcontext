@@ -66,6 +66,26 @@ def codex_tools(options):
             child.wait(timeout=5)
 
 
+def has_dsh_command(output, expected):
+    # DSH's YAML dumper folds long paths at spaces. Compare the reconstructed
+    # command exactly, without collapsing whitespace inside the path.
+    if expected in output:
+        return True
+    lines = output.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() != 'command: >-':
+            continue
+        prefix = ' ' * (len(line) - len(line.lstrip()) + 2)
+        chunks = []
+        for part in lines[index+1:]:
+            if not part.startswith(prefix):
+                break
+            chunks.append(part[len(prefix):])
+        if ' '.join(chunks) == expected:
+            return True
+    return False
+
+
 def verify(home):
     for name in ['.codex', '.claude', '.dsh', 'work', 'tmp']:
         (home / name).mkdir()
@@ -147,7 +167,7 @@ def verify(home):
         for profile in ['web', 'headless']:
             result = run(DSH, '--profile', profile, '--dump-config')
             assert result.count('serverName: pcontext') == 1
-            assert '@deepseek-ai/dsh-mcp-client' in result and PC in result
+            assert '@deepseek-ai/dsh-mcp-client' in result and has_dsh_command(result, PC)
             print('OK dsh', profile, 'composed overlay contains one PContext stdio client')
         run(PC, 'detach', 'dsh')
         assert patch.read_text() == original

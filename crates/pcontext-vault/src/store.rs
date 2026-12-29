@@ -111,32 +111,6 @@ impl VaultStore {
 
     /// Check only scene IDs in the catalog. This also protects records while the vault is locked.
     pub fn delete_scene_if_unused(store: &PContextStore, id: &str) -> pcontext_core::Result<bool> {
-        let _guard = store.lock("vault-write")?;
-        let path = Self::db_path(&store.vault_dir());
-        if path.try_exists()? {
-            let conn =
-                Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let count:u64=conn.query_row(
-                "SELECT COUNT(*) FROM vault_items WHERE EXISTS (SELECT 1 FROM json_each(vault_items.scenes_json) WHERE value=?1)",
-                [id], |row|row.get(0))?;
-            let has_moments:bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_moments')", [], |r|r.get(0))?;
-            let count = count
-                + if has_moments {
-                    conn.query_row(
-                        "SELECT COUNT(*) FROM personal_moments WHERE scene=?1",
-                        [id],
-                        |r| r.get::<_, u64>(0),
-                    )?
-                } else {
-                    0
-                };
-            if count > 0 {
-                return Err(pcontext_core::CoreError::SceneInUse {
-                    id: id.to_string(),
-                    references: vec![format!("vault ({count})")],
-                });
-            }
-        }
         store.delete_scene(id)
     }
 

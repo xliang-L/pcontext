@@ -37,6 +37,7 @@ The default Chrome path is `/Applications/Google Chrome.app/Contents/MacOS/Googl
 - The catalog suite mounts every adapter in one disposable home, checks the 20 CC Switch application IDs, tests every configured stdio binding and detaches all clients. It seeds both TRAE editor files. This tests PContext and its output, independently of the host applications.
 - The CLI suite creates a temporary home, runs real child processes and drives a pseudoterminal to check hidden input. It verifies the original instruction bytes after detach, scene scope, project isolation, skill recovery, review decisions, encrypted export and restore.
 - Chrome tests the embedded release assets, sign-in, setup, file history, error recovery, keyboard controls, responsive layouts, skills, vault reminders and backup. Intentional invalid sign-ins and stale writes return 401 and 409. The model fixture runs a one-use HTTP service on loopback. It checks consent, source selection, exact quotes, per-suggestion selection, private saves, 503 failure and retry without using the OS keychain. The transfer fixture exercises a second temporary home, wrong passphrase, non-overwrite restore, activation and post-import search and vault unlock.
+- The scene cases exercise Chinese names, inline creation, dependency checks, editing without changing grants, stale updates, deleting optional presets, inheritance in real projected files and narrow English layouts. Run one with `PCONTEXT_TEST_CASE=scenes`, `reducedScenes`, `sceneSafety` or `scenePrivacy`. The migration suite also checks locked private references and deleted presets after restore.
 - The connected suite uses local executable fixtures to test all three CLI protocols, scene restrictions, stop during verification, reload during extraction or review, stale connections, cross-tool consent, project assignment and safe retries. It never calls a paid service. To test the real client separately, create a disposable connection and use the [single-passage guide](GUIDE.md#use-an-installed-cli) with synthetic data. A passing fixture does not confirm a live account.
 - `toolDemo` runs `demo --with-tools` with local client fixtures, checks that the inbox is initially empty, approves a rule, verifies all three disposable instruction files and ends a trial during extraction to verify child cleanup.
 - `memories` starts with an empty vault. It exercises a two-photo edit, an explicit message selection, a native protocol fixture, evidence, a recap, actual instruction files, a live stdio MCP approval and lock/unlock. `memoryDemo` visits a disposable timeline, place and year filters, keyboard album navigation, pending examples and per-tool directory preview. The CLI suite checks private defaults, scope, revocation, stale records, locks during native and API calls, independent image copies and an encrypted backup round trip.
@@ -90,7 +91,7 @@ Run `python3 tests/cli/scale.py target/release/pcontext` for a 1,001-document pr
 
 ```bash
 ./scripts/package-macos.sh
-PACKAGE="$PWD/artifacts/PContext-0.6.0-rc.1-macos-$(uname -m)"
+PACKAGE="$PWD/artifacts/PContext-0.6.0-rc.2-macos-$(uname -m)"
 python3 tests/macos/desktop.py "$PACKAGE" "$PWD/artifacts/desktop-checks"
 python3 tests/macos/clients.py "$PACKAGE/pcontext"
 (cd artifacts && shasum -a 256 -c *.sha256)

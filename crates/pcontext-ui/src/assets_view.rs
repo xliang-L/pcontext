@@ -8,6 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::api::*;
 use crate::i18n::Lang;
 use crate::icons::*;
+use crate::scenes::{names, work_default, NewScene, SceneList};
 use crate::ux::{self, ReadMore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,7 @@ pub enum AssetsSubTab {
 pub fn AssetsView(
     lang: ReadSignal<Lang>,
     subtab: ReadSignal<AssetsSubTab>,
+    filter_scene: RwSignal<String>,
     set_subtab: WriteSignal<AssetsSubTab>,
     scenes: ReadSignal<Vec<SceneDto>>,
     items: ReadSignal<Vec<ContextItemDto>>,
@@ -39,7 +41,6 @@ pub fn AssetsView(
     let (adopting, set_adopting) = signal(false);
     let (search_query, set_search_query) = signal(String::new());
     let (search_hits, set_search_hits) = signal(Option::<Vec<SearchHitDto>>::None);
-    let (filter_scene, set_filter_scene) = signal(String::new());
     let (radar_filter, set_radar_filter) = signal(String::new());
 
     // Create / Edit Item modal state (List-first UX!)
@@ -48,7 +49,7 @@ pub fn AssetsView(
     let (item_kind, set_item_kind) = signal("methodology".to_string());
     let (item_priority, set_item_priority) = signal("high".to_string());
     let (item_title, set_item_title) = signal(String::new());
-    let (item_scenes, set_item_scenes) = signal(vec!["coding".to_string()]);
+    let (item_scenes, set_item_scenes) = signal(Vec::<String>::new());
     let (item_body, set_item_body) = signal(String::new());
 
     // 2-step delete confirmation key
@@ -64,25 +65,36 @@ pub fn AssetsView(
     let (editing_skill_name, set_editing_skill_name) = signal(Option::<String>::None);
     let (sk_name, set_sk_name) = signal(String::new());
     let (sk_desc, set_sk_desc) = signal(String::new());
-    let (sk_scenes, set_sk_scenes) = signal(vec!["coding".to_string()]);
+    let (sk_scenes, set_sk_scenes) = signal(Vec::<String>::new());
     let (sk_body, set_sk_body) = signal(String::new());
 
-    // Create / Edit Scene modal
-    let (show_scene_modal, set_show_scene_modal) = signal(false);
-    let (editing_scene_id, set_editing_scene_id) = signal(Option::<String>::None);
-    let (sc_id, set_sc_id) = signal(String::new());
-    let (sc_name, set_sc_name) = signal(String::new());
-    let (sc_desc, set_sc_desc) = signal(String::new());
-    let (sc_inherits, set_sc_inherits) = signal("core".to_string());
-    let (sc_budget, set_sc_budget) = signal("1800".to_string());
-    let (sc_vault, set_sc_vault) = signal("deny".to_string());
+    let default_scene = move || scenes.with_untracked(|list| work_default(list));
+    Effect::new(move |_| {
+        let list = scenes.get();
+        if list.is_empty() {
+            return;
+        }
+        if !list.iter().any(|s| s.id == adopt_scene.get_untracked()) {
+            set_adopt_scene.set(work_default(&list));
+        }
+        if !list.iter().any(|s| s.id == filter_scene.get_untracked())
+            && !filter_scene.get_untracked().is_empty()
+        {
+            filter_scene.set(String::new());
+        }
+    });
 
     let open_new_item_modal = move || {
         set_editing_item.set(None);
         set_item_kind.set("methodology".into());
         set_item_priority.set("high".into());
         set_item_title.set(String::new());
-        set_item_scenes.set(vec!["coding".into()]);
+        let filtered = filter_scene.get_untracked();
+        set_item_scenes.set(vec![if filtered.is_empty() {
+            default_scene()
+        } else {
+            filtered
+        }]);
         set_item_body.set(String::new());
         set_show_item_modal.set(true);
     };
@@ -91,20 +103,9 @@ pub fn AssetsView(
         set_editing_skill_name.set(None);
         set_sk_name.set(String::new());
         set_sk_desc.set(String::new());
-        set_sk_scenes.set(vec!["coding".into()]);
+        set_sk_scenes.set(vec![default_scene()]);
         set_sk_body.set(String::new());
         set_show_skill_modal.set(true);
-    };
-
-    let open_new_scene_modal = move || {
-        set_editing_scene_id.set(None);
-        set_sc_id.set(String::new());
-        set_sc_name.set(String::new());
-        set_sc_desc.set(String::new());
-        set_sc_inherits.set("core".into());
-        set_sc_budget.set("1800".into());
-        set_sc_vault.set("deny".into());
-        set_show_scene_modal.set(true);
     };
 
     Effect::new(move |_| {
@@ -171,12 +172,12 @@ pub fn AssetsView(
             // Page Header with Contextual Primary CTA
             <div class="page-header">
                 <div>
-                    <h2 class="page-title">{move || t("知识与技能", "Context & Skills")}</h2>
+                    <h2 class="page-title">{move || if subtab.get()==AssetsSubTab::Scenes {t("场景管理","Scenes")}else{t("知识与技能", "Context & Skills")}}</h2>
                     <div class="page-desc">
-                        {move || t(
-                            "管理长期偏好、工作准则和技能，按场景同步到工具。经历和照片请放在「个人记忆」。",
-                            "Manage preferences, rules and skills by scene. Keep experiences and photos in Personal memories."
-                        )}
+                        {move || if subtab.get()==AssetsSubTab::Scenes {
+                            t("按任务整理规则、技能和私密资料。创建后，在「工具与挂载」中选择哪些工具可以使用它。","Group rules, skills and private content by task. Choose which tools can use each scene in Workspace.")
+                        }else{t("管理长期偏好、工作准则和技能，按场景同步到工具。经历和照片请放在「个人记忆」。",
+                            "Manage preferences, rules and skills by scene. Keep experiences and photos in Personal memories.")}}
                     </div>
                 </div>
                 <div>
@@ -193,17 +194,12 @@ pub fn AssetsView(
                                 <span>{move || t("新建 Skill", "New Skill")}</span>
                             </button>
                         }.into_any(),
-                        AssetsSubTab::Scenes => view! {
-                            <button class="btn sm" on:click=move |_| open_new_scene_modal()>
-                                {icon_plus()}
-                                <span>{move || t("新建场景", "New Scene")}</span>
-                            </button>
-                        }.into_any(),
+                        AssetsSubTab::Scenes => view! {<NewScene primary=true/>}.into_any(),
                     }}
                 </div>
             </div>
 
-            // Crisp Segmented Subtabs
+            <Show when=move||subtab.get()!=AssetsSubTab::Scenes>
             <div class="segmented">
                 <button
                     class=move || if subtab.get() == AssetsSubTab::Context { "seg-btn active" } else { "seg-btn" }
@@ -220,13 +216,15 @@ pub fn AssetsView(
                     <span class="pill">{move || skills.get().len()}</span>
                 </button>
                 <button
-                    class=move || if subtab.get() == AssetsSubTab::Scenes { "seg-btn active" } else { "seg-btn" }
+                    class="seg-btn"
                     on:click=move |_| set_subtab.set(AssetsSubTab::Scenes)
                 >
                     <span>{move || t("场景隔离", "Scenes")}</span>
                     <span class="pill">{move || scenes.get().len()}</span>
                 </button>
             </div>
+
+            </Show>
 
             // =================================================================
             // SUBTAB 1: MEMORIES & RULES (Pure Search + List!)
@@ -280,19 +278,19 @@ pub fn AssetsView(
                 <div class="chips" style="margin-bottom:14px;">
                     <button
                         class=move || if filter_scene.get().is_empty() { "chip selected" } else { "chip" }
-                        on:click=move |_| set_filter_scene.set(String::new())
+                        on:click=move |_| filter_scene.set(String::new())
                     >{move || t("全部场景", "All")}</button>
                     <For
                         each=move || scenes.get()
-                        key=|s| s.id.clone()
+                        key=SceneDto::key
                         children=move |s| {
                             let sid = s.id.clone();
                             let sid2 = sid.clone();
                             view! {
                                 <button
                                     class=move || if filter_scene.get() == sid2 { "chip selected" } else { "chip" }
-                                    on:click=move |_| set_filter_scene.set(sid.clone())
-                                >{s.id}</button>
+                                    on:click=move |_| filter_scene.set(sid.clone())
+                                 data-scene=s.id.clone()>{s.display(lang)}</button>
                             }
                         }
                     />
@@ -319,7 +317,7 @@ pub fn AssetsView(
                                             <span class="pill accent">{h.kind}</span>
                                             <span class="pill">{h.priority}</span>
                                             <strong>{h.title}</strong>
-                                            <span class="subtle mono">{format!("[{}]", h.scenes.join(", "))}</span>
+                                            <span class="subtle mono">{format!("[{}]", names(scenes,&h.scenes,lang.get()))}</span>
                                         </div>
                                         <ReadMore text=h.snippet lang=lang/>
                                     </div>
@@ -387,7 +385,7 @@ pub fn AssetsView(
                                         </div>
                                         <ReadMore text=i.body lang=lang/>
                                         <div class="subtle mono" style="margin-top:5px;">
-                                            {format!("[{}]", i.scenes.join(", "))}
+                                            {move||format!("[{}]", names(scenes,&i.scenes,lang.get()))}
                                         </div>
                                     </div>
                                     <div class="list-row-actions">
@@ -489,7 +487,7 @@ pub fn AssetsView(
                                     <div class="list-row-body">
                                         <div class="row-start" style="gap:6px; margin-bottom:3px;">
                                             <strong>{s.name.clone()}</strong>
-                                            <span class="pill accent">{s.scenes.join(", ")}</span>
+                                            <span class="pill accent">{move||names(scenes,&s.scenes,lang.get())}</span>
                                         </div>
                                         <ReadMore text=s.description lang=lang/>
                                     </div>
@@ -564,10 +562,10 @@ pub fn AssetsView(
                             >
                                 <For
                                     each=move || scenes.get()
-                                    key=|s| s.id.clone()
+                                    key=SceneDto::key
                                     children=move |s| {
                                         let val = s.id.clone();
-                                        let id=val.clone(); view! { <option value=val selected=move||adopt_scene.get()==id>{s.id}</option> }
+                                        let id=val.clone(); view! { <option value=val selected=move||adopt_scene.get()==id>{s.display(lang)}</option> }
                                     }
                                 />
                             </select>
@@ -713,96 +711,8 @@ pub fn AssetsView(
             </Show>
 
             // =================================================================
-            // SUBTAB 3: SCENES (Clean List + Modal CRUD + Reference Guard)
-            // =================================================================
-            <Show when=move || subtab.get() == AssetsSubTab::Scenes>
-                <div class="card card-flush">
-                    <div class="card-header">
-                        <h3>{move || t("隔离场景列表", "Isolation Scenes")}</h3>
-                        <span class="subtle">{move || t("删除场景时自动检查引用关系，防止破坏已挂载配置。", "Deletion checks references automatically.")}</span>
-                    </div>
-                    <For
-                        each=move || scenes.get()
-                        key=|s| format!("{}:{}:{}:{}:{}:{}", s.id, s.name, s.token_budget, s.inherits.join(","),s.defaults.vault_access,s.description)
-                        children=move |s| {
-                            let sid_del = s.id.clone();
-                            let s_edit = s.clone();
-                            let is_core = s.id == "core";
-                            let ck = format!("scene:{}", s.id);
-                            let ck_chk = ck.clone();
-                            let ck_set = ck.clone();
-                            view! {
-                                <div class="list-row">
-                                    <div class="list-row-body">
-                                        <div class="row-start" style="gap:6px; margin-bottom:4px;">
-                                            <strong style="font-size:13.5px;">{s.name}</strong>
-                                            <span class="pill accent">{s.id}</span>
-                                            <span class="pill">{format!("{} tok", s.token_budget)}</span>
-                                            <span class="pill">{super::vault_policy_badge(&s.defaults.vault_access,lang.get())}</span>
-                                            {(!s.inherits.is_empty()).then(|| view! {
-                                                <span class="subtle">{format!("↳ {}", s.inherits.join(", "))}</span>
-                                            })}
-                                        </div>
-                                        <div class="muted">{s.description}</div>
-                                    </div>
-                                    <div class="list-row-actions">
-                                        <button class="btn secondary xs" on:click=move |_| {
-                                            set_editing_scene_id.set(Some(s_edit.id.clone()));
-                                            set_sc_id.set(s_edit.id.clone());
-                                            set_sc_name.set(s_edit.name.clone());
-                                            set_sc_desc.set(s_edit.description.clone());
-                                            set_sc_inherits.set(s_edit.inherits.join(","));
-                                            set_sc_budget.set(s_edit.token_budget.to_string());
-                                            set_sc_vault.set(s_edit.defaults.vault_access.clone());
-                                            set_show_scene_modal.set(true);
-                                        }>{move || t("编辑", "Edit")}</button>
+            <Show when=move||subtab.get()==AssetsSubTab::Scenes><SceneList/></Show>
 
-                                        {(!is_core).then(|| view! {
-                                            {move || if confirm_del_key.get().as_deref() == Some(ck_chk.as_str()) {
-                                                let id = sid_del.clone();
-                                                let ok_msg = t("场景已删除", "Scene deleted").to_string();
-                                                view! {
-                                                    <div class="row-start" style="gap:4px;">
-                                                        <button class="btn danger xs" on:click=move |_| {
-                                                            let id2 = id.clone();
-                                                            let ok = ok_msg.clone();
-                                                            set_confirm_del_key.set(None);
-                                                            spawn_local(async move {
-                                                                if let Ok(r) = Request::delete(&format!("/api/scenes/{id2}")).send().await {
-                                                                    if r.ok() {
-                                                                        set_toast.set(Some(ok));
-                                                                    } else if let Ok(v) = r.json::<Value>().await {
-                                                                        if let Some(err) = v["error"].as_str() {
-                                                                            set_toast.set(Some(err.to_string()));
-                                                                        }
-                                                                    }
-                                                                }
-                                                                on_hub_changed.run(());
-                                                            });
-                                                        }>{move || t("确认删除", "Confirm")}</button>
-                                                        <button class="btn ghost xs" on:click=move |_| set_confirm_del_key.set(None)>
-                                                            {move || t("取消", "Cancel")}
-                                                        </button>
-                                                    </div>
-                                                }.into_any()
-                                            } else {
-                                                let key = ck_set.clone();
-                                                view! {
-                                                    <button class="btn ghost xs" on:click=move |_| set_confirm_del_key.set(Some(key.clone()))>
-                                                        {move || t("删除", "Delete")}
-                                                    </button>
-                                                }.into_any()
-                                            }}
-                                        })}
-                                    </div>
-                                </div>
-                            }
-                        }
-                    />
-                </div>
-            </Show>
-
-            // =================================================================
             // MODAL: Create / Edit Context Item (L1/L2)
             // =================================================================
             <Show when=move || show_item_modal.get()>
@@ -850,11 +760,11 @@ pub fn AssetsView(
                             />
                         </div>
                         <div class="field-group" style="margin-bottom:12px;">
-                            <label class="field-label">{move || t("归属场景", "Scenes")}</label>
+                            <div class="scene-field-head"><span class="field-label">{move || t("归属场景", "Scenes")}</span><NewScene/></div>
                             <div class="chips">
                                 <For
                                     each=move || scenes.get()
-                                    key=|s| s.id.clone()
+                                    key=SceneDto::key
                                     children=move |s| {
                                         let sid = s.id.clone();
                                         let sid_c = sid.clone();
@@ -868,7 +778,7 @@ pub fn AssetsView(
                                                         v.push(sid.clone());
                                                     }
                                                 })
-                                            >{s.id}</button>
+                                             data-scene=s.id.clone()>{s.display(lang)}</button>
                                         }
                                     }
                                 />
@@ -963,11 +873,11 @@ pub fn AssetsView(
                             </div>
                         </div>
                         <div class="field-group" style="margin-bottom:12px;">
-                            <label class="field-label">{move || t("归属场景", "Scenes")}</label>
+                            <div class="scene-field-head"><span class="field-label">{move || t("归属场景", "Scenes")}</span><NewScene/></div>
                             <div class="chips">
                                 <For
                                     each=move || scenes.get()
-                                    key=|s| s.id.clone()
+                                    key=SceneDto::key
                                     children=move |s| {
                                         let sid = s.id.clone();
                                         let sid_c = sid.clone();
@@ -981,7 +891,7 @@ pub fn AssetsView(
                                                         v.push(sid.clone());
                                                     }
                                                 })
-                                            >{s.id}</button>
+                                             data-scene=s.id.clone()>{s.display(lang)}</button>
                                         }
                                     }
                                 />
@@ -1032,126 +942,6 @@ pub fn AssetsView(
                                         }
                                     });
                                 }>{move || t("保存 Skill", "Save Skill")}</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </Show>
-
-            // =================================================================
-            // MODAL: Create / Edit Scene
-            // =================================================================
-            <Show when=move || show_scene_modal.get()>
-                <div class="modal-backdrop" on:click=move |_| set_show_scene_modal.set(false)>
-                    <div class="modal-panel" role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                        <div class="modal-header">
-                            <h3>
-                                {move || if let Some(eid) = editing_scene_id.get() {
-                                    format!("{} · {eid}", t("编辑场景", "Edit Scene"))
-                                } else {
-                                    t("新建隔离场景", "New Isolation Scene").to_string()
-                                }}
-                            </h3>
-                            <button class="btn ghost sm" on:click=move |_| set_show_scene_modal.set(false)>"×"</button>
-                        </div>
-                        <div class="form-grid">
-                            <div class="field-group">
-                                <label class="field-label">{move || t("场景 ID", "Scene ID")}</label>
-                                <input
-                                    type="text"
-                                    placeholder="indie-dev"
-                                    prop:disabled=move || editing_scene_id.get().is_some()
-                                    prop:value=move || sc_id.get()
-                                    on:input=move |ev| set_sc_id.set(event_target_value(&ev))
-                                />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("显示名称", "Name")}</label>
-                                <input
-                                    type="text"
-                                    placeholder=move || t("独立开发", "Indie Dev")
-                                    prop:value=move || sc_name.get()
-                                    on:input=move |ev| set_sc_name.set(event_target_value(&ev))
-                                />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("继承父场景", "Inherits")}</label>
-                                <input
-                                    type="text"
-                                    placeholder="core"
-                                    prop:disabled=move || editing_scene_id.get().as_deref() == Some("core")
-                                    prop:value=move || sc_inherits.get()
-                                    on:input=move |ev| set_sc_inherits.set(event_target_value(&ev))
-                                />
-                            </div>
-                            <div class="field-group">
-                                <label class="field-label">{move || t("Token 预算", "Token Budget")}</label>
-                                <input
-                                    type="number"
-                                    prop:value=move || sc_budget.get()
-                                    on:input=move |ev| set_sc_budget.set(event_target_value(&ev))
-                                />
-                            </div>
-                        </div>
-                        <div class="field-group" style="margin-bottom:12px;">
-                            <label class="field-label">{move || t("本场景的保险库权限上限", "Vault limit for this scene")}</label>
-                            <select id="scene-vault-limit" prop:value=move || sc_vault.get() on:change=move |ev| set_sc_vault.set(event_target_value(&ev))>
-                                <option value="deny" selected=move||sc_vault.get()=="deny">{move || t("禁止访问 (deny)", "deny")}</option>
-                                <option value="metadata-only" selected=move||sc_vault.get()=="metadata-only">{move || t("仅目录 (metadata-only)", "metadata-only")}</option>
-                                <option value="ask-each-time" selected=move||sc_vault.get()=="ask-each-time">{move || t("每次读取都需批准", "Ask every time")}</option>
-                            </select>
-                            <span class="subtle">{move||t("权限收紧立即生效，包括等待审批的申请。提高上限后仍需工具和资料分别允许。","Tighter limits also apply to pending requests. Tool and item permissions are still required.")}</span>
-                        </div>
-                        <div class="field-group">
-                            <label class="field-label">{move || t("场景说明（用于 AI 提炼自动归类）", "Description")}</label>
-                            <input
-                                type="text"
-                                placeholder=move || t("简要描述该场景包含哪类工作或生活上下文...", "Describe what belongs in this scene...")
-                                prop:value=move || sc_desc.get()
-                                on:input=move |ev| set_sc_desc.set(event_target_value(&ev))
-                            />
-                        </div>
-                        <div class="modal-footer">
-                            <span></span>
-                            <div class="row-start">
-                                <button class="btn ghost sm" on:click=move |_| set_show_scene_modal.set(false)>{move || t("取消", "Cancel")}</button>
-                                <button class="btn sm" on:click=move |_| {
-                                    let edit_id = editing_scene_id.get();
-                                    let id = sc_id.get();
-                                    let name = sc_name.get();
-                                    let desc = sc_desc.get();
-                                    let inh: Vec<String> = sc_inherits.get().split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
-                                    let budget: usize = sc_budget.get().parse().unwrap_or(1800);
-                                    let vault = sc_vault.get();
-                                    let ok_msg = if edit_id.is_some() { t("场景已更新", "Scene updated") } else { t("场景已创建", "Scene created") }.to_string();
-                                    spawn_local(async move {
-                                        let resp = if let Some(eid) = edit_id {
-                                            Request::put(&format!("/api/scenes/{eid}"))
-                                                .json(&json!({"name": name, "description": desc, "inherits": inh, "token_budget": budget, "vault_access": vault}))
-                                                .unwrap()
-                                                .send()
-                                                .await
-                                        } else {
-                                            Request::post("/api/scenes")
-                                                .json(&json!({"id": id, "name": name, "description": desc, "inherits": inh, "token_budget": budget, "vault_access": vault}))
-                                                .unwrap()
-                                                .send()
-                                                .await
-                                        };
-                                        match resp {
-                                            Ok(r) if r.ok() => {
-                                                set_show_scene_modal.set(false);
-                                                set_toast.set(Some(ok_msg));
-                                                on_hub_changed.run(());
-                                            }
-                                            Ok(r) => {
-                                                let err = r.json::<Value>().await.ok().and_then(|v| v["error"].as_str().map(String::from)).unwrap_or_else(|| "Failed".into());
-                                                set_toast.set(Some(err));
-                                            }
-                                            Err(e) => set_toast.set(Some(format!("{e}"))),
-                                        }
-                                    });
-                                }>{move || t("保存场景", "Save Scene")}</button>
                             </div>
                         </div>
                     </div>

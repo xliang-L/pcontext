@@ -58,12 +58,23 @@ if mode == "broken":
 if step == "test":
     result = {"reply": "OK"}
 elif step == "verify":
+    if mode.startswith("custom-scene"):
+        assert data["proposals"][0]["target_scene"] == {"name":"旅行摄影","scope":"出行拍摄计划与摄影偏好"}
+        assert "scene_match" in schema["properties"]["verdicts"]["items"]["required"]
     result = {"verdicts": [dict(index=p["index"], classification="durable", supported=True, project_only=False)
                            for p in data["proposals"]]}
+    if "scene_match" in schema["properties"]["verdicts"]["items"]["required"] and mode != "custom-scene-omitted":
+        for verdict in result["verdicts"]:
+            verdict["scene_match"] = mode != "custom-scene-mismatch"
 else:
     msg = data["user_messages"][0]
     assert len(msg) >= 4
     scene = "life-admin" if mode == "out-of-scope" else "coding"
+    if mode.startswith("custom-scene"):
+        assert schema["properties"]["candidates"]["items"]["properties"]["scenes"]["items"]["enum"] == scenes
+        assert len(scenes)==1 and data["available_scenes"][0]["name"]=="旅行摄影"
+        assert data["available_scenes"][0]["scope"]=="出行拍摄计划与摄影偏好"
+        scene = scenes[0]
     result = {"candidates":[dict(title="检查备份",kind="methodology",body=msg,
                                  evidence=msg,scenes=[scene],scope="project" if mode == "project" else "scene",cues=[])]}
 if tool == "codex":

@@ -1,5 +1,15 @@
 use leptos::prelude::*;
 
+pub fn icon_scenes() -> impl IntoView {
+    view! {
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="8" height="8" rx="2"/>
+            <rect x="13" y="13" width="8" height="8" rx="2"/>
+            <path d="M15 7h6m-3-3v6M7 15v4a2 2 0 0 0 2 2h1"/>
+        </svg>
+    }
+}
+
 pub fn icon_grid() -> impl IntoView {
     view! {
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
